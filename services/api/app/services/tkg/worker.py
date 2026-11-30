@@ -174,6 +174,7 @@ async def deliver(conn, http, settings=None):
 
     receipt = status = processing = code = None
     delay = 0
+    phase = "preview"
     submission_started = time.monotonic()
     try:
         base = f"{binding.origin()}/api/v1/sources/{binding.source_id}/soc"
@@ -194,6 +195,7 @@ async def deliver(conn, http, settings=None):
         if not live:
             metrics.deliveries.labels("fenced").inc()
             return True
+        phase = "ingest"
         try:
             result = await request_json(http, "POST", base + "/ingest", token, payload, timeout=settings.request_timeout_seconds)
         except DeliveryError as exc:
@@ -212,6 +214,8 @@ async def deliver(conn, http, settings=None):
             raise DeliveryError("invalid_receipt", transient=True) from None
     except (DeliveryError, BindingError, ValueError, TypeError) as exc:
         code = getattr(exc, "code", "invalid_binding_or_receipt")
+        if code == "http_422":
+            code = f"{phase}_http_422"
         retry = isinstance(exc, DeliveryError) and exc.transient and attempt < settings.max_attempts
         state = "retry_scheduled" if retry else "quarantined"
         delay = random.uniform(1, min(settings.retry_max_seconds, settings.retry_base_seconds * 2**attempt)) if retry else 0

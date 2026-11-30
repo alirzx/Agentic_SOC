@@ -13,13 +13,18 @@ from __future__ import annotations
 
 import json
 import os
+import hashlib
+import time
 from typing import Any
+from uuid import UUID
 
 import structlog
 
+from app.core.investigation_settings import investigation_settings
+
 logger = structlog.get_logger()
 
-_TTL_SECONDS = int(os.environ.get("AISOC_INVESTIGATION_RUN_TTL_SECONDS", str(86_400)))
+TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "closed"})
 _KEY_PREFIX = "aisoc:agents:inv_run:"
 _MEMORY: dict[str, dict[str, Any]] = {}
 
@@ -36,11 +41,11 @@ try:
         if not url:
             return None
         try:
-            _redis = aioredis.from_url(url, decode_responses=True)
-            await _redis.ping()
+            timeout = investigation_settings().redis_timeout_seconds
+            _redis = aioredis.from_url(url, decode_responses=True, socket_connect_timeout=timeout, socket_timeout=timeout)
             return _redis
         except Exception as exc:  # noqa: BLE001 - fall back to memory
-            logger.debug("investigation_run_store.redis_unavailable", error=str(exc))
+            logger.debug("investigation_run_store.redis_unavailable", error_type=type(exc).__name__)
             return None
 
 except ImportError:
@@ -58,6 +63,85 @@ def clear_memory_for_tests() -> None:
     _MEMORY.clear()
 
 
+_LAUNCH_KEYS: dict[str, tuple[float, str]] = {}
+_CLAIM_LAUNCH = """
+local current = redis.call('GET', KEYS[1])
+if current then return current end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
+return ARGV[1]
+"""
+
+
+# Stage publication is a conditional field update, never a whole-run write.
+_STAGE_ORDER = {"queued": 0, "recon": 1, "forensic": 2, "responder": 3, "report": 4}
+_ADVANCE_STAGE = """
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return false end
+redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+return true
+"""
+
+
+def _next_stage(current: dict[str, Any] | None, tenant_id: str, stage: str) -> dict[str, Any] | None:
+    if (current and current.get("_tenant_owner") == tenant_id
+            and current.get("status") in {"running", "pending"}
+            and _STAGE_ORDER.get(current.get("stage"), 0) < _STAGE_ORDER[stage]):
+        return {**current, "stage": stage}
+    return None
+
+
+async def advance_stage(run_id: str, tenant_id: str, stage: str) -> None:
+    """Publish ordered progress for a single owned active run."""
+    if stage not in _STAGE_ORDER:
+        return
+    client = await _get_redis()
+    if client is not None:
+        try:
+            key = _redis_key(run_id)
+            raw = await client.get(key)
+            if raw is not None:
+                current = json.loads(raw)
+                updated = _next_stage(current, tenant_id, stage) if isinstance(current, dict) else None
+                if not updated or not await client.eval(_ADVANCE_STAGE, 1, key, raw, json.dumps(updated)):
+                    return
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("investigation_run_store.stage_failed", error_type=type(exc).__name__)
+    # Re-read after awaiting Redis so a local terminal write wins too.
+    if updated := _next_stage(_MEMORY.get(run_id), tenant_id, stage):
+        _MEMORY[run_id] = updated
+
+
+async def claim_launch(run_id: str, document: dict[str, Any], resource: str, nonce: UUID | None) -> str:
+    """Atomically associate a retry key with the initial run in its tenant and resource."""
+    if nonce is None:
+        await put_run(run_id, document)
+        return run_id
+    digest = hashlib.sha256(json.dumps([document["_tenant_owner"], resource, str(nonce)]).encode()).hexdigest()
+    key = f"{_KEY_PREFIX}launch:{digest}"
+    ttl = investigation_settings().run_ttl_seconds
+    if os.getenv("REDIS_URL", "").strip():
+        client = await _get_redis()
+        if client is None:
+            raise RuntimeError("investigation_idempotency_unavailable")
+        try:
+            winner = await client.eval(_CLAIM_LAUNCH, 2, key, _redis_key(run_id), run_id,
+                                       json.dumps(document, default=str), ttl)
+        except Exception as exc:
+            raise RuntimeError("investigation_idempotency_unavailable") from exc
+        if winner == run_id:
+            _MEMORY[run_id] = dict(document)
+        return winner
+
+    now = time.monotonic()
+    for expired in [k for k, (expiry, _) in _LAUNCH_KEYS.items() if expiry <= now]:
+        del _LAUNCH_KEYS[expired]
+    if key in _LAUNCH_KEYS:
+        return _LAUNCH_KEYS[key][1]
+    _LAUNCH_KEYS[key] = (now + ttl, run_id)
+    _MEMORY[run_id] = dict(document)
+    return run_id
+
+
 async def put_run(run_id: str, data: dict[str, Any]) -> None:
     """Upsert a run document into memory and Redis."""
     payload = dict(data)
@@ -66,32 +150,32 @@ async def put_run(run_id: str, data: dict[str, Any]) -> None:
     if client is None:
         return
     try:
-        await client.setex(_redis_key(run_id), _TTL_SECONDS, json.dumps(payload, default=str))
+        await client.setex(_redis_key(run_id), investigation_settings().run_ttl_seconds, json.dumps(payload, default=str))
     except Exception as exc:  # noqa: BLE001 - memory remains authoritative
-        logger.warning("investigation_run_store.put_failed", run_id=run_id, error=str(exc))
+        logger.warning("investigation_run_store.put_failed", run_id=run_id, error_type=type(exc).__name__)
 
 
 async def get_run(run_id: str) -> dict[str, Any] | None:
     """Return a run document, hydrating from Redis on memory miss."""
     cached = _MEMORY.get(run_id)
-    if cached is not None:
+    if cached is not None and cached.get("status") in TERMINAL_STATES:
         return cached
     client = await _get_redis()
     if client is None:
-        return None
+        return cached
     try:
         raw = await client.get(_redis_key(run_id))
     except Exception as exc:  # noqa: BLE001
-        logger.warning("investigation_run_store.get_failed", run_id=run_id, error=str(exc))
-        return None
+        logger.warning("investigation_run_store.get_failed", run_id=run_id, error_type=type(exc).__name__)
+        return cached
     if raw is None:
-        return None
+        return cached
     try:
         data = json.loads(raw)
     except (TypeError, ValueError, json.JSONDecodeError):
-        return None
+        return cached
     if not isinstance(data, dict):
-        return None
+        return cached
     _MEMORY[run_id] = data
     return data
 
@@ -101,6 +185,8 @@ async def update_run(run_id: str, patch: dict[str, Any]) -> dict[str, Any] | Non
     current = await get_run(run_id)
     if current is None:
         return None
+    if current.get("status") in TERMINAL_STATES:
+        return current
     merged = {**current, **patch}
     await put_run(run_id, merged)
     return merged

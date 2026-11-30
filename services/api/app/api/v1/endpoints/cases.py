@@ -43,7 +43,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, bindparam, text
@@ -3733,6 +3733,7 @@ async def case_investigate(
     body: InvestigateRequest,
     db: DBSession,
     user: AuthUser,
+    idempotency_key: Annotated[uuid.UUID | None, Header(alias="X-Idempotency-Key")] = None,
 ) -> dict[str, Any]:
     if user.explicit_workspace:
         user.require_permission("cases:read")
@@ -3750,6 +3751,8 @@ async def case_investigate(
     # which the demo seed no longer maps to any tenant (issue #601). The ledger
     # is scoped by tenant_id, so without this the whole run is never persisted.
     headers = {}
+    if idempotency_key is not None:
+        headers["X-Idempotency-Key"] = str(idempotency_key)
     if user.explicit_workspace:
         try:
             headers["X-AiSOC-TKG-Grant"] = tkg_grant(user.tenant_id, uuid.UUID(str(cid)), case=True)

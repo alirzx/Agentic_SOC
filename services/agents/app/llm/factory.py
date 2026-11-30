@@ -28,8 +28,10 @@ import os
 from collections.abc import Iterator
 from typing import Any
 
+import httpx
 from langchain_openai import ChatOpenAI
 
+from app.core.investigation_settings import chat_transport_settings
 from app.llm.contract import DEFAULT_OPENAI_CHAT_COMPLETIONS_URL
 from app.llm.gateway_config import load_api_key, normalize_openai_base_url
 from app.llm.model_pins import get_pin
@@ -100,9 +102,13 @@ def make_chat_model(
     contract. Extra ``kwargs`` pass straight through to ``ChatOpenAI``.
     """
     override = _llm_override.get()
+    transport = chat_transport_settings()
     params: dict[str, Any] = {
         "model": (override or {}).get("model") or resolve_model_alias(role),
         "temperature": temperature,
+        "max_retries": transport.max_retries,
+        "timeout": httpx.Timeout(connect=transport.connect_timeout_seconds, read=transport.read_timeout_seconds,
+                                 write=transport.write_timeout_seconds, pool=transport.pool_timeout_seconds),
     }
     if max_tokens is not None:
         params["max_tokens"] = max_tokens

@@ -102,7 +102,7 @@ def _map_recommendations(responder: dict[str, Any]) -> list[str]:
     out: list[str] = []
     for item in responder.get("recommended_actions") or []:
         if isinstance(item, dict):
-            action = str(item.get("action") or item.get("description") or "").strip()
+            action = str(item.get("description") or item.get("action") or "").strip()
             if action:
                 out.append(action)
         elif isinstance(item, str) and item.strip():
@@ -111,24 +111,24 @@ def _map_recommendations(responder: dict[str, Any]) -> list[str]:
         text = str(step).strip()
         if text and text not in out:
             out.append(text)
-    return out[:20]
+    unique = {}
+    for recommendation in out:
+        unique.setdefault(" ".join(recommendation.split()).casefold(), recommendation)
+    return list(unique.values())[:20]
 
 
 def _map_actions(responder: dict[str, Any]) -> list[AgentActionOut]:
-    actions: list[AgentActionOut] = []
+    proposals = {}
     for item in responder.get("recommended_actions") or []:
         if not isinstance(item, dict):
             continue
-        action_type = str(item.get("action") or item.get("type") or "investigate").strip()
-        target = str(item.get("target") or item.get("rationale") or "alert").strip()
-        actions.append(
-            AgentActionOut(
-                type=action_type[:120],
-                target=target[:200],
-                status="proposed",
-            )
-        )
-    return actions[:15]
+        name, target = item.get("action") or item.get("type"), item.get("target")
+        if not isinstance(name, str) or not isinstance(target, str):
+            continue
+        name, target = name.strip(), target.strip()
+        if 0 < len(name) <= 120 and 0 < len(target) <= 200:
+            proposals.setdefault((name.casefold(), target), AgentActionOut(type=name, target=target, status="proposed"))
+    return list(proposals.values())[:15]
 
 
 def _findings_markdown(state: Any) -> str:
@@ -146,6 +146,16 @@ def _findings_markdown(state: Any) -> str:
     if mitre:
         bits.append("## MITRE\n" + ", ".join(str(t) for t in mitre[:25]))
     return "\n\n".join(bits) if bits else "Investigation completed with no narrative report."
+
+
+_TERMINAL_STAGE = {"completed": "done", "failed": "failed", "cancelled": "cancelled", "closed": "done"}
+
+
+async def _store_result(run_id: str, tenant_id: str, result: AgentInvestigationOut) -> None:
+    # Preserve the launch's Case association, related alerts and pivot metadata.
+    fields = result.model_dump(exclude={"relatedAlertIds", "pivot"})
+    if await run_store.update_run(run_id, fields) is None:
+        await run_store.put_run(run_id, {**fields, "_tenant_owner": tenant_id})
 
 
 async def _run_investigation(
@@ -176,24 +186,25 @@ async def _run_investigation(
             run_id=run_uuid,
         )
         completed_at = datetime.now(UTC).isoformat()
-        status = state.status if state.status in ("completed", "failed", "running") else "completed"
-        if state.error and status != "failed":
+        status = state.status if state.status in ("completed", "failed", "cancelled", "running") else "completed"
+        if state.error and status not in {"failed", "cancelled"}:
             status = "failed"
         responder = state.responder.model_dump(mode="json") if state.responder else {}
         result = AgentInvestigationOut(
             id=run_id,
             alertId=alert_id,
+            caseId=investigation_case_id,
             status=status,
             findings=_findings_markdown(state) if status != "failed" else "Investigation failed",
             recommendations=_map_recommendations(responder) if status != "failed" else [],
-            actions=_map_actions(responder) if status != "failed" else [],
+            actions=_map_actions(responder) if status == "completed" else [],
             startedAt=started_at,
             completedAt=completed_at,
             model=model_name,
             error="Investigation failed" if status == "failed" else None,
-            stage="done" if status == "completed" else ("failed" if status == "failed" else None),
+            stage=_TERMINAL_STAGE.get(status),
         )
-        await run_store.put_run(run_id, {**result.model_dump(), "_tenant_owner": tenant_id})
+        await _store_result(run_id, tenant_id, result)
         logger.info(
             "alert_investigate.done",
             run_id=run_id,
@@ -202,12 +213,16 @@ async def _run_investigation(
             findings_len=len(result.findings or ""),
             recommendations=len(result.recommendations or []),
         )
+    except asyncio.CancelledError:
+        await run_store.mutate_run(run_id, status="cancelled", stage="cancelled", completedAt=datetime.now(UTC).isoformat())
+        raise
     except Exception as exc:  # noqa: BLE001 - persist a sanitized failure for polling
         completed_at = datetime.now(UTC).isoformat()
         logger.error("alert_investigate.failed", run_id=run_id, alert_id=alert_id, error_category=type(exc).__name__)
         result = AgentInvestigationOut(
             id=run_id,
             alertId=alert_id,
+            caseId=investigation_case_id,
             status="failed",
             findings=None,
             recommendations=[],
@@ -218,7 +233,7 @@ async def _run_investigation(
             error="Investigation failed",
             stage="failed",
         )
-        await run_store.put_run(run_id, {**result.model_dump(), "_tenant_owner": tenant_id})
+        await _store_result(run_id, tenant_id, result)
 
 
 @router.post("/investigate", response_model=AgentInvestigationOut)
@@ -263,7 +278,18 @@ async def investigate_alert(req: AlertInvestigateRequest, request: Request) -> A
         pivot=pivot,
         stage="queued",
     )
-    await run_store.put_run(run_id, {**pending.model_dump(), "_tenant_owner": tenant_id})
+    try:
+        raw_nonce = request.headers.get("X-Idempotency-Key")
+        nonce = UUID(raw_nonce) if raw_nonce else None
+        winner = await run_store.claim_launch(
+            run_id, {**pending.model_dump(), "_tenant_owner": tenant_id}, f"alert/{alert_id}", nonce,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid investigation idempotency key") from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, "Investigation launch unavailable") from exc
+    if winner != run_id:
+        return await get_alert_investigation(winner, request)
     logger.info(
         "alert_investigate.start",
         run_id=run_id,
@@ -300,9 +326,10 @@ async def investigate_alert(req: AlertInvestigateRequest, request: Request) -> A
 async def get_alert_investigation(run_id: str, request: Request) -> AgentInvestigationOut:
     """Poll run status only for the authenticated tenant owner."""
     run = await run_store.get_run(run_id)
-    if not run:
-        # Last resort: ledger row written with the same run_id (survives Redis loss).
-        run = await _hydrate_from_ledger(run_id)
+    if run:
+        await require_run_owner(request, run.get("_tenant_owner"))
+    if not run or run.get("status") not in run_store.TERMINAL_STATES:
+        run = await _hydrate_from_ledger(run_id, cached=run) or run
     if not run:
         raise HTTPException(status_code=404, detail="Investigation run not found")
     await require_run_owner(request, run.get("_tenant_owner"))
@@ -313,11 +340,12 @@ async def get_alert_investigation(run_id: str, request: Request) -> AgentInvesti
             status=str(run.get("status") or "running"),
             startedAt=str(run.get("startedAt") or datetime.now(UTC).isoformat()),
             model=run.get("model"),
+            stage=run.get("stage"),
         )
     return AgentInvestigationOut.model_validate(run)
 
 
-async def _hydrate_from_ledger(run_id: str) -> dict[str, Any] | None:
+async def _hydrate_from_ledger(run_id: str, *, cached=None) -> dict[str, Any] | None:
     """Rebuild a poll document from ``investigation_runs`` when the store misses."""
     try:
         from app.investigator import ledger
@@ -329,12 +357,20 @@ async def _hydrate_from_ledger(run_id: str) -> dict[str, Any] | None:
         return None
     if not row:
         return None
+    if cached and (
+        str(row.get("tenant_id")) != cached.get("_tenant_owner")
+        or row.get("status") not in run_store.TERMINAL_STATES
+    ):
+        return None
     started = row.get("started_at")
     completed = row.get("completed_at")
     status = str(row.get("status") or "running")
+    source_alert_id = row.get("source_alert_id")
+    case_id = str(row.get("case_id") or "")
     doc = {
         "id": run_id,
-        "alertId": str(row.get("case_id") or ""),
+        "alertId": source_alert_id or case_id,
+        "caseId": case_id if source_alert_id and case_id != source_alert_id else None,
         "status": status,
         "findings": row.get("report_md") or None,
         "recommendations": [],
@@ -345,10 +381,12 @@ async def _hydrate_from_ledger(run_id: str) -> dict[str, Any] | None:
         ),
         "model": row.get("model_used"),
         "error": row.get("error"),
-        "stage": "done" if status == "completed" else ("failed" if status == "failed" else "recon"),
+        "stage": _TERMINAL_STAGE.get(status),
         "_tenant_owner": str(row["tenant_id"]) if row.get("tenant_id") else None,
     }
-    await run_store.put_run(run_id, doc)
+    if cached:
+        doc = {**cached, **{key: doc[key] for key in ("status", "findings", "completedAt", "model", "error", "stage")}}
+    # The active writer can still publish fuller output. A poll read must never write over it.
     return doc
 
 

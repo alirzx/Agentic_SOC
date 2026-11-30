@@ -16,7 +16,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -42,11 +42,15 @@ _INVESTIGATE_TIMEOUT_SECONDS = float(os.getenv("AISOC_ALERT_INVESTIGATE_TIMEOUT"
 _EXPLAIN_TIMEOUT_SECONDS = float(os.getenv("AISOC_ALERT_EXPLAIN_TIMEOUT", "90"))
 
 
-def _tenant_headers(tenant_id: UUID, *, tkg_alert: UUID | None = None) -> dict[str, str]:
+def _tenant_headers(
+    tenant_id: UUID, *, tkg_alert: UUID | None = None, idempotency_key: UUID | None = None,
+) -> dict[str, str]:
     try:
         headers = signed_tenant_headers(tenant_id)
         if tkg_alert is not None:
             headers["X-AiSOC-TKG-Grant"] = tkg_grant(tenant_id, tkg_alert)
+        if idempotency_key is not None:
+            headers["X-Idempotency-Key"] = str(idempotency_key)
         return headers
     except AgentsTenantAuthError as exc:
         raise HTTPException(status_code=503, detail="Agents tenant authentication is not configured") from exc
@@ -401,6 +405,7 @@ async def investigate_alert(
     body: AlertInvestigateRequest,
     current_user: Annotated[AuthUser, Depends(require_permission("alerts:read"))],
     db: DBSession,
+    idempotency_key: Annotated[UUID | None, Header(alias="X-Idempotency-Key")] = None,
 ) -> AgentInvestigationOut:
     """Run AI Investigation on an alert (Alert Detail → Start AI Investigation)."""
     try:
@@ -472,8 +477,11 @@ async def investigate_alert(
     # GET /investigations/{id}. Keep this proxy snappy so Next.js never 500s.
     try:
         async with httpx.AsyncClient(timeout=_INVESTIGATE_TIMEOUT_SECONDS) as client:
-            resp = await client.post(url, json=payload, headers=_tenant_headers(current_user.tenant_id,
-                tkg_alert=alert.id if current_user.explicit_workspace else None))
+            resp = await client.post(url, json=payload, headers=_tenant_headers(
+                current_user.tenant_id,
+                tkg_alert=alert.id if current_user.explicit_workspace else None,
+                idempotency_key=idempotency_key,
+            ))
     except httpx.HTTPError as exc:
         logger.exception("agents.investigate.proxy_failed alert_id=%s", alert.id)
         raise HTTPException(status_code=503, detail="Agents service unavailable") from exc
@@ -482,9 +490,10 @@ async def investigate_alert(
         raise HTTPException(status_code=resp.status_code, detail="Agents investigation request failed")
 
     out = AgentInvestigationOut.model_validate(resp.json())
-    out.caseId = pivot_result.case_id
-    out.relatedAlertIds = pivot_result.related_alert_ids
-    out.pivot = pivot_result.to_dict()
+    if out.pivot is None and idempotency_key is None:
+        out.caseId = pivot_result.case_id
+        out.relatedAlertIds = pivot_result.related_alert_ids
+        out.pivot = pivot_result.to_dict()
     return out
 
 

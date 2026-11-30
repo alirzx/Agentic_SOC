@@ -11,6 +11,8 @@ This workflow targets the existing `aisoc-demo` Compose project and preserves it
 - Baseline Compose inputs are the demo base, privacy networking, privacy CA and the server-only runtime override. TKG adds its own network and optional CA overlay before that final override.
 - Allow disk and memory for eight application builds, including Correlation. Build one at a time.
 
+For this release, complete the [runtime qualification and selective rollout](SOC_RUNTIME_HARDENING.md#server-55-qualification-sequence) before using the general build stages. Review migrations 096 and 097 against a restored database. The release checklist includes the five-file server patch comparison and the expected API image sharing with TKG Sync and Reconcile.
+
 ## Safe one-command stages
 
 ```bash

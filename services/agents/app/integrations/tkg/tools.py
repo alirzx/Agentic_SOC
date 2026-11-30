@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -14,7 +15,7 @@ from uuid import UUID
 
 import httpx
 import structlog
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.runtime.tools import SOCTool, ToolContext, ToolPermissionDenied
@@ -39,8 +40,10 @@ class Limits(BaseSettings):
     max_iterations: int = Field(8, ge=1, le=20)
     max_llm_calls: int = Field(9, ge=1, le=21)
     max_output_tokens: int = Field(2048, ge=128, le=4096)
-    max_planner_output_tokens: int = Field(512, ge=128, le=1024)
+    max_planner_output_tokens: int = Field(1024, ge=128, le=2048)
     max_assessment_output_tokens: int | None = Field(None, ge=128, le=4096)
+    assessment_input_overhead_tokens: int = Field(5000, ge=1000, le=16000)
+    planner_repair_attempts: int = Field(1, ge=0, le=2)
     max_model_tokens: int = Field(100000, ge=4096, le=500000)
     max_cost_usd: float = Field(0.05, gt=0, le=1)
     unknown_input_usd_per_1k: float | None = Field(None, gt=0, le=1)
@@ -83,10 +86,34 @@ class Limits(BaseSettings):
     def assessment_tokens(self):
         return self.max_assessment_output_tokens or self.max_output_tokens
 
+    @property
+    def assessment_reserved_input(self):
+        return self.history_context_tokens + self.assessment_input_overhead_tokens
+
     def tool_deadline(self, name):
         return {"resolve_entity": self.resolve_timeout_seconds, "search_history": self.search_timeout_seconds}.get(
             name, self.tool_timeout_seconds,
         )
+
+
+def validate_recon_configuration():
+    flag = os.getenv("AISOC_TKG_RECON_ENABLED", "").strip().lower()
+    if flag in {"", "false", "off", "no", "0", "f", "n"}:
+        return
+    try:
+        limits = Limits()
+    except ValidationError as exc:
+        fields = sorted({str(error["loc"][0]) for error in exc.errors(include_input=False) if error["loc"]})
+        raise ValueError("Invalid AISOC_TKG_RECON settings: " + ", ".join(fields)) from None
+    if (limits.unknown_input_usd_per_1k is None) != (limits.unknown_output_usd_per_1k is None):
+        raise ValueError("Configure both AISOC_TKG_RECON_UNKNOWN pricing rates")
+    if limits.loop_enabled:
+        if limits.max_llm_calls < 2 or limits.timeout_seconds <= limits.assessment_timeout_seconds:
+            raise ValueError("Recon loop needs planner and assessment call and time capacity")
+        minimum = limits.max_planner_output_tokens + limits.assessment_reserved_input + limits.assessment_tokens
+        if limits.max_model_tokens <= minimum:
+            raise ValueError("Recon model token limit cannot accommodate the assessment reservation")
+    return limits
 
 
 class Args(BaseModel):

@@ -339,10 +339,11 @@ async def complete_run(
     status: str,
     error: str | None = None,
     iterations: int = 0,
-    total_tokens: int = 0,
-    total_cost_usd: float = 0.0,
+    total_tokens: int | None = None,
+    total_cost_usd: float | None = None,
+    model_used: str | None = None,
 ) -> None:
-    """Finalise the run. Status should be 'completed' or 'failed'."""
+    """Transition a running row to a terminal state once."""
     pool = await get_pool()
     if pool is None:
         return
@@ -350,16 +351,17 @@ async def complete_run(
     try:
         async with pool.acquire() as conn:
             await _set_rls_context(conn, tenant_id)
-            await conn.execute(
+            outcome = await conn.execute(
                 """
                 UPDATE investigation_runs
                    SET status = $2,
                        error = $3,
                        iterations = $4,
-                       total_tokens = $5,
-                       total_cost_usd = $6,
+                       total_tokens = COALESCE($5::integer, total_tokens),
+                       total_cost_usd = COALESCE($6::numeric, total_cost_usd),
+                       model_used = COALESCE($7, model_used),
                        completed_at = now()
-                 WHERE id = $1
+                 WHERE id = $1 AND tenant_id = $8 AND status = 'running'
                 """,
                 run_id,
                 status,
@@ -367,7 +369,11 @@ async def complete_run(
                 iterations,
                 total_tokens,
                 total_cost_usd,
+                model_used,
+                tenant_id,
             )
+            if outcome != "UPDATE 1":
+                return
             logger.info(
                 "ledger.run_completed",
                 run_id=str(run_id),
@@ -378,7 +384,7 @@ async def complete_run(
         logger.warning(
             "ledger.complete_run_failed",
             run_id=str(run_id),
-            error=str(exc),
+            error_type=type(exc).__name__,
         )
 
 
@@ -396,6 +402,7 @@ async def fetch_run(run_id: uuid.UUID) -> dict[str, Any] | None:
             row = await conn.fetchrow(
                 """
                 SELECT id, tenant_id, case_id, alert_summary, model_used,
+                       COALESCE(raw_alert->>'id', raw_alert->>'alert_id') AS source_alert_id,
                        status, error, started_at, completed_at
                   FROM investigation_runs
                  WHERE id = $1
@@ -609,7 +616,7 @@ async def record_suppression(
                 """
                 INSERT INTO aisoc_outcome_suppressions
                     (id, tenant_id, signature, alert_id, disposition, prior_author, created_at)
-                VALUES (uuid_generate_v4(), $1, $2, $3, $4, $5, now())
+                VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, now())
                 """,
                 tenant_id,
                 signature,
@@ -660,7 +667,7 @@ async def create_task_for_needs_review(
                   (id, tenant_id, alert_id, task_type, title, description, status,
                    created_by, created_at, signature)
                 VALUES
-                  (uuid_generate_v4(), $1, $2, 'manual_review',
+                  (gen_random_uuid(), $1, $2, 'manual_review',
                    'Verify Alert Triage (Low AI Confidence)',
                    $3,
                    'pending', 'system', now(), $4)

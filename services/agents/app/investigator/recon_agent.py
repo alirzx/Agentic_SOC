@@ -140,7 +140,16 @@ async def _llm_recon(state: InvestigatorState) -> dict[str, Any]:
         if json_match:
             result = json.loads(json_match.group())
             if session:
-                result["_assessment_outcome"] = "model_output"
+                if (getattr(response, "response_metadata", None) or {}).get("finish_reason") in {"length", "max_tokens"}:
+                    return {"_assessment_outcome": "truncated", "summary": "Historical assessment reached its output limit."}
+                if not isinstance(result.get("summary"), str) or not result["summary"].strip() or any(
+                    not isinstance(result.get(key, []), list) for key in ("iocs", "mitre_techniques", "threat_actors")
+                ) or any(
+                    not isinstance(item, dict) or not isinstance(item.get("value"), str)
+                    or not isinstance(item.get("type"), str) for item in result.get("iocs", [])
+                ):
+                    return {"_assessment_outcome": "invalid_output", "summary": "Historical assessment returned incomplete structured output."}
+                result["_assessment_outcome"] = "validated_output"
             return result
     except (ModelBudgetStop, PrivacyConfigurationError, RemotePrivacyError):
         if session:

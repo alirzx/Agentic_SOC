@@ -27,7 +27,7 @@ import structlog
 
 logger = structlog.get_logger()
 
-_FALLBACK: dict[str, Any] = {}
+_FALLBACK: dict[tuple[str, str], Any] = {}
 
 _POOL: Any = None  # asyncpg.Pool | None
 
@@ -75,7 +75,7 @@ async def _get_pool() -> Any | None:
 
 async def institutional_get(tenant_id: str, key: str) -> Any | None:
     pool = await _get_pool()
-    fk = f"{tenant_id}:{key}"
+    fk = (tenant_id, key)
     if pool is not None:
         try:
             async with pool.acquire() as conn:
@@ -98,9 +98,9 @@ async def institutional_set(
     tags: list[str] | None = None,
     analyst_override: bool = False,
     override_reason: str | None = None,
-) -> None:
+) -> bool:
     pool = await _get_pool()
-    fk = f"{tenant_id}:{key}"
+    fk = (tenant_id, key)
     serialised = json.dumps(value, default=str)
     if pool is not None:
         try:
@@ -108,8 +108,8 @@ async def institutional_set(
                 await conn.execute(
                     """
                     INSERT INTO aisoc_institutional_memory
-                        (tenant_id, key, value, tags, analyst_override, override_reason)
-                    VALUES ($1, $2, $3::jsonb, $4, $5, $6)
+                        (id, tenant_id, key, value, tags, analyst_override, override_reason)
+                    VALUES (gen_random_uuid(), $1, $2, $3::jsonb, $4, $5, $6)
                     ON CONFLICT (tenant_id, key) DO UPDATE
                         SET value            = EXCLUDED.value,
                             tags             = EXCLUDED.tags,
@@ -124,15 +124,17 @@ async def institutional_set(
                     analyst_override,
                     override_reason,
                 )
-            return
+            _FALLBACK.pop(fk, None)
+            return True
         except Exception as exc:
-            logger.warning("memory.institutional.set_error", key=fk, error=str(exc))
+            logger.warning("memory.institutional.set_error", category=type(exc).__name__)
     _FALLBACK[fk] = json.loads(serialised)
+    return False
 
 
 async def institutional_delete(tenant_id: str, key: str) -> None:
     pool = await _get_pool()
-    fk = f"{tenant_id}:{key}"
+    fk = (tenant_id, key)
     if pool is not None:
         try:
             async with pool.acquire() as conn:
@@ -194,7 +196,7 @@ async def institutional_search(
             logger.warning("memory.institutional.search_error", error=str(exc))
     # Fallback: return matching entries from in-process dict
     results = []
-    for fk, val in _FALLBACK.items():
-        if fk.startswith(f"{tenant_id}:"):
-            results.append({"key": fk.split(":", 1)[1], "value": val, "tags": [], "analyst_override": False})
+    for (owner, key), val in _FALLBACK.items():
+        if owner == tenant_id:
+            results.append({"key": key, "value": val, "tags": [], "analyst_override": False})
     return results[:limit]

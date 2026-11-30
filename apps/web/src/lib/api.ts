@@ -1327,8 +1327,10 @@ export const alertsApi = {
   saveInvestigationReport: (
     alertId: string,
     payload: { markdown: string; investigation_id?: string | null },
+    options?: Pick<FetchOptions, 'headers' | 'signal'>,
   ) =>
     request<unknown>(`/api/v1/alerts/${alertId}/investigation-report`, {
+      ...options,
       method: 'POST',
       body: JSON.stringify({
         markdown: payload.markdown,
@@ -2388,16 +2390,17 @@ export const casesApi = {
       body: JSON.stringify(task),
     }),
 
-  investigate: (caseId: string, alertSummary?: string) =>
+  investigate: (caseId: string, alertSummary?: string, headers?: Record<string, string>) =>
     request<{ run_id: string; case_id: string; status: string; message: string }>(
       `/api/v1/cases/${caseId}/investigate`,
       {
         method: 'POST',
+        headers,
         body: JSON.stringify({ alert_summary: alertSummary ?? '' }),
       },
     ),
 
-  getInvestigation: (caseId: string, runId: string) =>
+  getInvestigation: (caseId: string, runId: string, options?: FetchOptions) =>
     request<{
       run_id: string;
       case_id: string;
@@ -2407,7 +2410,7 @@ export const casesApi = {
       forensic?: Record<string, unknown>;
       responder?: Record<string, unknown>;
       error?: string;
-    }>(`/api/v1/cases/${caseId}/investigations/${runId}`),
+    }>(`/api/v1/cases/${caseId}/investigations/${runId}`, options),
 
   /**
    * Attack-chain timeline visualization (T3.3 — v8.0).
@@ -3782,7 +3785,7 @@ export const threatIntelApi = {
 export interface AgentInvestigation {
   id: string;
   alertId: string;
-  status: 'pending' | 'running' | 'completed' | 'failed';
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'closed';
   findings?: string;
   recommendations?: string[];
   actions?: Array<{ type: string; target: string; status: string }>;
@@ -3805,14 +3808,16 @@ export interface AgentInvestigation {
 }
 
 export const agentsApi = {
-  investigate: (alertId: string) =>
+  investigate: (alertId: string, headers?: Record<string, string>, signal?: AbortSignal) =>
     request<AgentInvestigation>('/api/v1/agents/investigate', {
       method: 'POST',
+      headers,
+      signal,
       body: JSON.stringify({ alertId }),
     }),
 
-  getInvestigation: (id: string) =>
-    request<AgentInvestigation>(`/api/v1/agents/investigations/${id}`),
+  getInvestigation: (id: string, options?: FetchOptions) =>
+    request<AgentInvestigation>(`/api/v1/agents/investigations/${id}`, options),
 
   /**
    * Stream an investigation as Server-Sent Events / NDJSON. Returns the

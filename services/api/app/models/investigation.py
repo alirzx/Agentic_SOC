@@ -60,7 +60,7 @@ class InvestigationRun(Base):
     # these columns — ORM ``default=`` alone does not create a Postgres DEFAULT.
     total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     total_cost_usd: Mapped[float] = mapped_column(
-        Numeric(10, 4), nullable=False, default=0, server_default="0"
+        Numeric(16, 8), nullable=False, default=0, server_default="0"
     )
     iterations: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

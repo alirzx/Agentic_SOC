@@ -15,12 +15,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
 import structlog
+
+from app.core.investigation_settings import investigation_settings
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel
@@ -36,7 +38,7 @@ router = APIRouter(prefix="/api/v1", tags=["investigations"])
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-_REALTIME_URL = os.environ.get("REALTIME_URL", "http://realtime:8086")
+_REALTIME_URL = os.environ.get("REALTIME_URL", "http://realtime:4000")
 _INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "")
 
 # ---------------------------------------------------------------------------
@@ -138,10 +140,11 @@ async def _emit_event(run_id: str, tenant_id: str, event: dict[str, Any]) -> Non
         "data": event.get("data"),
     }
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            await client.post(url, json=payload, headers=headers)
+        async with httpx.AsyncClient(timeout=investigation_settings().realtime_timeout_seconds) as client:
+            response = await client.post(url, json=payload, headers=headers)
+            response.raise_for_status()
     except Exception as exc:  # noqa: BLE001
-        logger.debug("realtime_emit_skipped", error_category=type(exc).__name__)
+        logger.warning("realtime_emit_skipped", error_category=type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +236,9 @@ async def _run_and_store(run_id: str, case_id: str, req: InvestigateRequest) -> 
                     },
                 )
 
+    except asyncio.CancelledError:
+        await run_store.mutate_run(run_id, status="cancelled")
+        raise
     except Exception as exc:  # noqa: BLE001
         err_msg = _safe_error_message(exc) or "Investigation failed"
         logger.error(
@@ -270,16 +276,26 @@ async def launch_investigation(
     trusted_tenant = trusted_workflow_tenant(request, body.tenant_id)
     tenant_owner = await resolve_tenant_for_llm(trusted_tenant, allow_default=True)
     run_id = str(uuid4())
-    await run_store.put_run(
-        run_id,
-        {
-            "run_id": run_id,
-            "case_id": case_id,
-            "_tenant_owner": tenant_owner,
-            "status": "running",
-            "started_at": datetime.utcnow().isoformat(),
-        },
-    )
+    document = {
+        "run_id": run_id,
+        "case_id": case_id,
+        "_tenant_owner": tenant_owner,
+        "status": "running",
+        "started_at": datetime.now(UTC).isoformat(),
+    }
+    try:
+        raw_nonce = request.headers.get("X-Idempotency-Key")
+        nonce = UUID(raw_nonce) if raw_nonce else None
+        winner = await run_store.claim_launch(run_id, document, f"case/{case_id}", nonce)
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid investigation idempotency key") from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, "Investigation launch unavailable") from exc
+    if winner != run_id:
+        existing = await _load_run_or_404(winner)
+        await require_run_owner(request, existing.get("_tenant_owner"))
+        return InvestigateResponse(run_id=winner, case_id=case_id,
+                                  status=existing["status"], message="Investigation already launched.")
     trusted_body = body.model_copy(update={"tenant_id": tenant_owner})
     from app.integrations.tkg.recon import verify_grant
 
@@ -299,15 +315,20 @@ async def launch_investigation(
 
 async def _load_run_or_404(run_id: str) -> dict[str, Any]:
     run = await run_store.get_run(run_id)
-    if run:
+    if run and run.get("status") in run_store.TERMINAL_STATES:
         return run
-    # Ledger fallback after Redis eviction / cold start mid-poll.
+    # A running cache entry may outlive a missed terminal write.
     try:
         from app.investigator import ledger
 
         row = await ledger.fetch_run(UUID(run_id))
     except (ValueError, TypeError, ImportError):
         row = None
+    if run and (
+        not row or str(row.get("tenant_id")) != run.get("_tenant_owner")
+        or row.get("status") not in run_store.TERMINAL_STATES
+    ):
+        return run
     if not row:
         raise HTTPException(status_code=404, detail="Investigation run not found")
     started = row.get("started_at")
@@ -326,8 +347,7 @@ async def _load_run_or_404(run_id: str) -> dict[str, Any]:
         "report_html": "",
         "audit_log": [],
     }
-    await run_store.put_run(run_id, hydrated)
-    return hydrated
+    return {**(run or {}), **hydrated, "audit_log": (run or {}).get("audit_log", [])}
 
 
 @router.get("/investigations/{run_id}")

@@ -17,6 +17,7 @@ import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.cost_telemetry import last_llm_call_record
+from app.core.investigation_settings import investigation_settings
 from app.llm import safe_ainvoke
 from app.llm.factory import make_chat_model, resolve_model_alias
 from app.prompt_serialization import summarize_structure_for_llm
@@ -176,7 +177,7 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
     logger.info("report_writer.start", case_id=state.case_id)
 
     model = resolve_model_alias("report")
-    llm = make_chat_model("report", temperature=0)
+    llm = make_chat_model("report", temperature=0, max_tokens=investigation_settings().report_output_tokens)
 
     context = _build_context(state)
     from app.integrations.tkg.recon import history_prompt
@@ -206,7 +207,15 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
     t_llm = time.monotonic()
     try:
         response = await safe_ainvoke(llm, messages)
-        state.report_md = response.content
+        if (getattr(response, "response_metadata", None) or {}).get("finish_reason") in {"length", "max_tokens"}:
+            state.log(StepKind.ERROR, "ReportWriterAgent", "report_completion_limit")
+            state.report_md = _fallback_report(state)
+        else:
+            state.report_md = response.content if isinstance(response.content, str) else str(response.content)
+        if not state.report_md.strip():
+            state.log(StepKind.ERROR, "ReportWriterAgent", "report_empty")
+            state.report_md = _fallback_report(state)
+
         latency_ms = int((time.monotonic() - t_llm) * 1000)
         tokens = 0
         if hasattr(response, "response_metadata"):
@@ -224,11 +233,11 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
             cost_usd=cost_usd,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("report_writer llm failed", error=str(exc))
+        logger.warning("report_writer llm failed", error_type=type(exc).__name__)
         state.log(
             StepKind.ERROR,
             "ReportWriterAgent",
-            f"LLM call failed, using fallback report: {exc}",
+            "Model report unavailable. Generated report from saved investigation evidence.",
         )
         state.report_md = _fallback_report(state)
 

@@ -1,5 +1,7 @@
 'use client';
 
+import { investigationPollDelay, investigationRetryKey, useInvestigationPolling } from '@/lib/investigationPolling';
+import { useTenant } from '@/components/layout/TenantProvider';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import useSWR from 'swr';
 import Link from 'next/link';
@@ -747,15 +749,13 @@ const INV_STAGE_LABEL: Record<string, string> = {
   forensic: 'Forensic — timeline & root-cause…',
   responder: 'Responder — containment plan…',
   report: 'Report — writing findings…',
-  done: 'Done',
-  failed: 'Failed',
 };
 
 function formatInvestigationRecommendation(rec: unknown): string {
   if (typeof rec === 'string') return rec;
   if (rec && typeof rec === 'object') {
     const row = rec as Record<string, unknown>;
-    const action = row.action ?? row.description ?? row.type;
+    const action = row.description ?? row.action ?? row.type;
     if (typeof action === 'string' && action.trim()) return action.trim();
   }
   return String(rec ?? '');
@@ -770,152 +770,150 @@ function investigationStageLabel(inv: AgentInvestigation): string {
   return 'Running recon → forensic → responder → report…';
 }
 
-function AIInvestigation({ alertId }: { alertId: string }) {
+function waitForInvestigationPoll(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, ms);
+    signal.addEventListener('abort', finish, { once: true });
+  });
+}
+
+export function AIInvestigation({ alertId }: { alertId: string }) {
+  const workspace = useTenant().current?.id;
+  return workspace ? <InvestigationForAlert key={`${workspace}/${alertId}`} alertId={alertId} workspace={workspace} /> : null;
+}
+
+function InvestigationForAlert({ alertId, workspace }: { alertId: string; workspace: string }) {
+  const polling = useInvestigationPolling(workspace);
+  const settingsRef = useRef(polling);
+  useEffect(() => { settingsRef.current = polling; }, [polling]);
+
+  const retryKey = useRef<string | undefined>(undefined);
+  const operation = useRef<AbortController | null>(null);
   const [investigation, setInvestigation] = useState<AgentInvestigation | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
-  const pollAbortRef = useRef(0);
+  const storageKey = `${INV_RUN_STORAGE_PREFIX}${workspace}/${alertId}`;
+  const legacyStorageKey = `${INV_RUN_STORAGE_PREFIX}${alertId}`;
 
-  const persistRunId = useCallback((runId: string) => {
-    try {
-      window.sessionStorage.setItem(`${INV_RUN_STORAGE_PREFIX}${alertId}`, runId);
-    } catch {
-      /* private mode */
-    }
-  }, [alertId]);
-
-  const pollUntilDone = useCallback(async (runId: string, generation: number) => {
-    const deadline = Date.now() + 300_000;
-    let latest: AgentInvestigation | null = null;
-    while (Date.now() < deadline) {
-      if (generation !== pollAbortRef.current) return null;
-      await new Promise((r) => setTimeout(r, 2000));
-      if (generation !== pollAbortRef.current) return null;
-      latest = await agentsApi.getInvestigation(runId);
-      if (generation !== pollAbortRef.current) return null;
-      setInvestigation(latest);
-      if (latest.status === 'completed' || latest.status === 'failed') {
-        return latest;
-      }
-    }
-    return latest;
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    const resume = async () => {
-      let runId = '';
-      try {
-        runId = window.sessionStorage.getItem(`${INV_RUN_STORAGE_PREFIX}${alertId}`) || '';
-      } catch {
-        return;
-      }
-      if (!runId || runId === 'pending') return;
-      try {
-        const latest = await agentsApi.getInvestigation(runId);
-        if (cancelled) return;
-        setInvestigation(latest);
-        if (latest.status === 'running') {
-          const generation = ++pollAbortRef.current;
-          setIsRunning(true);
-          setElapsedSec(0);
-          const tick = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
-          try {
-            const finished = await pollUntilDone(runId, generation);
-            if (finished?.status === 'failed') {
-              toast.error(finished.error || 'Investigation failed');
-            } else if (finished && finished.status !== 'completed') {
-              toast.error('Investigation still running on the agent — refresh in a minute.');
-            }
-          } finally {
-            window.clearInterval(tick);
-            if (generation === pollAbortRef.current) setIsRunning(false);
-          }
-        }
-      } catch {
-        /* stale / 404 */
-      }
-    };
-    void resume();
-    return () => {
-      cancelled = true;
-    };
-  }, [alertId, pollUntilDone]);
-
-  const startInvestigation = async () => {
-    const generation = ++pollAbortRef.current;
+  const trackRun = useCallback(async (savedRunId?: string) => {
+    if (operation.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    operation.current = controller;
+    const headers = { 'X-Tenant-Id': workspace };
+    let startedAt = Date.now();
+    let runId = savedRunId;
     setIsRunning(true);
     setElapsedSec(0);
-    const tick = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
-    setInvestigation({
-      id: 'pending',
-      alertId,
-      status: 'running',
-      startedAt: new Date().toISOString(),
-      recommendations: [],
-      actions: [],
-      stage: 'queued',
-    });
+    const tick = window.setInterval(() => setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000))), 1000);
     try {
-      const started = await agentsApi.investigate(alertId);
-      if (generation !== pollAbortRef.current) return;
-      setInvestigation(started);
-      persistRunId(started.id);
-      const relatedCount = started.pivot?.related_count ?? Math.max(0, (started.relatedAlertIds?.length ?? 1) - 1);
-      if (started.caseId && relatedCount > 0) {
-        toast.success(
-          `Tier-2: ${relatedCount} هشدار مرتبط (۲۴ساعت) در کیس جمع شد — Investigate روی کیس اجرا می‌شود`,
-        );
-      } else if (started.pivot?.dest_ips?.length || started.pivot?.src_ips?.length) {
-        toast(
-          `Tier-2 IP: src=${(started.pivot.src_ips || []).join(',') || '—'} · dest=${(started.pivot.dest_ips || []).join(',') || '—'}`,
-        );
+      let current: AgentInvestigation | undefined;
+      if (!runId) {
+        setInvestigation({
+          id: 'pending', alertId, status: 'running', startedAt: new Date(startedAt).toISOString(),
+          recommendations: [], actions: [], stage: 'queued',
+        });
+        retryKey.current ??= investigationRetryKey();
+        current = await agentsApi.investigate(alertId, { ...headers, 'X-Idempotency-Key': retryKey.current }, signal);
+        if (signal.aborted) return;
+        if (current.alertId !== alertId || current.id === 'pending' || !current.id) {
+          throw new Error('Investigation launch did not return a matching run');
+        }
+        retryKey.current = undefined;
+        runId = current.id;
       }
-      if (started.status === 'completed' || started.status === 'failed') {
-        if (started.status === 'failed') {
-          toast.error(started.error || 'Investigation failed');
-        } else if (started.findings && started.findings.trim().length >= 40) {
+
+      let announced = false;
+      let observedActive = false;
+      while (!signal.aborted) {
+        if (current) {
+          if (current.id !== runId || current.alertId !== alertId) return;
+          setInvestigation(current);
+          const active = current.status === 'running' || current.status === 'pending';
+          observedActive ||= active;
+          const started = Date.parse(current.startedAt);
+          if (Number.isFinite(started)) startedAt = started;
           try {
-            await alertsApi.saveInvestigationReport(alertId, {
-              markdown: started.findings,
-              investigation_id: started.id,
-            });
+            window.sessionStorage.setItem(storageKey, runId);
+            if (window.sessionStorage.getItem(legacyStorageKey) === runId) {
+              window.sessionStorage.removeItem(legacyStorageKey);
+            }
           } catch {
-            /* best-effort */
+            /* Session storage is optional. */
+          }
+          if (!savedRunId && !announced) {
+            announced = true;
+            const relatedCount = current.pivot?.related_count ?? Math.max(0, (current.relatedAlertIds?.length ?? 1) - 1);
+            if (current.caseId && relatedCount > 0) {
+              toast.success(`Tier-2: ${relatedCount} هشدار مرتبط (۲۴ساعت) در کیس جمع شد — Investigate روی کیس اجرا می‌شود`);
+            } else if (current.pivot?.dest_ips?.length || current.pivot?.src_ips?.length) {
+              toast(`Tier-2 IP: src=${(current.pivot.src_ips || []).join(',') || '—'} · dest=${(current.pivot.dest_ips || []).join(',') || '—'}`);
+            }
+          }
+          if (!active) {
+            if ((!savedRunId || observedActive) && current.status === 'failed') toast.error(current.error || 'Investigation failed');
+            if ((!savedRunId || observedActive) && current.status === 'completed' && current.findings && current.findings.trim().length >= 40) {
+              await alertsApi.saveInvestigationReport(alertId, { markdown: current.findings, investigation_id: runId },
+                { headers, signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) })
+                .catch(() => { /* The ledger already has the report artifact. */ });
+            }
+            return;
           }
         }
-        return;
-      }
-      const latest = await pollUntilDone(started.id, generation);
-      if (!latest || generation !== pollAbortRef.current) return;
-      if (latest.status === 'failed') {
-        toast.error(latest.error || 'Investigation failed');
-      } else if (latest.status !== 'completed') {
-        toast.error('Investigation still running on the agent — refresh in a minute.');
-      } else if (latest.findings && latest.findings.trim().length >= 40) {
+
+        if (current) await waitForInvestigationPoll(investigationPollDelay(Date.now() - startedAt, settingsRef.current), signal);
+        if (signal.aborted) return;
         try {
-          await alertsApi.saveInvestigationReport(alertId, {
-            markdown: latest.findings,
-            investigation_id: latest.id,
-          });
-        } catch {
-          /* Report persistence is best-effort */
+          const next = await agentsApi.getInvestigation(runId, { headers, signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) });
+          if (next.id === runId && next.alertId === alertId) current = next;
+          else if (!current) return;
+        } catch (error) {
+          if (signal.aborted) return;
+          if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+            try {
+              window.sessionStorage.removeItem(storageKey);
+            } catch {
+              /* Session storage is optional. */
+            }
+            throw error;
+          }
+          if (!current) await waitForInvestigationPoll(settingsRef.current.interval_ms, signal);
         }
       }
-    } catch (err) {
-      if (generation === pollAbortRef.current) {
-        setInvestigation(null);
-        toast.error(
-          err instanceof Error
-            ? err.message
-            : 'Investigation failed — no demo report is shown.',
-        );
-      }
+    } catch (error) {
+      if (signal.aborted) return;
+      setInvestigation(null);
+      toast.error(error instanceof Error ? error.message : 'Investigation failed');
     } finally {
       window.clearInterval(tick);
-      if (generation === pollAbortRef.current) setIsRunning(false);
+      if (operation.current === controller) {
+        operation.current = null;
+        if (!signal.aborted) setIsRunning(false);
+      }
     }
-  };
+  }, [alertId, legacyStorageKey, storageKey, workspace]);
+
+  useEffect(() => {
+    let stored: string | null = null;
+    try {
+      stored = window.sessionStorage.getItem(storageKey) || window.sessionStorage.getItem(legacyStorageKey);
+    } catch {
+      /* Session storage is optional. */
+    }
+    if (stored && stored !== 'pending') void trackRun(stored);
+    return () => {
+      operation.current?.abort();
+      operation.current = null;
+    };
+  }, [legacyStorageKey, storageKey, trackRun]);
+
+  const startInvestigation = () => void trackRun();
 
   if (!investigation) {
     return (
@@ -930,15 +928,16 @@ function AIInvestigation({ alertId }: { alertId: string }) {
           disabled={isRunning}
           className="bg-brand-600 hover:bg-brand-500 text-white text-sm font-medium px-6 py-2 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          Start AI Investigation
+          {isRunning ? 'Restoring investigation…' : 'Start AI Investigation'}
         </button>
       </div>
     );
   }
 
+  const running = investigation.status === 'running' || investigation.status === 'pending';
   const recommendationLines = (investigation.recommendations || [])
     .map(formatInvestigationRecommendation)
-    .filter((line) => line.length > 0);
+    .filter((line) => line && !investigation.actions?.some((action) => action.type === line));
 
   return (
     <div className="space-y-4">
@@ -947,13 +946,13 @@ function AIInvestigation({ alertId }: { alertId: string }) {
           <span className={clsx(
             'w-2 h-2 rounded-full',
             investigation.status === 'completed' ? 'bg-green-500' :
-            investigation.status === 'running' ? 'bg-brand-500 animate-pulse' :
+            running ? 'bg-brand-500 animate-pulse' :
             'bg-red-500'
           )} />
           <span className="text-xs text-gray-400 capitalize">{investigation.status}</span>
-          {investigation.status === 'running' && (
+          {running && (
             <span className="text-xs text-gray-600">
-              · LLM usually 1–3 min{elapsedSec > 0 ? ` · ${elapsedSec}s` : ''}
+              {elapsedSec > 0 ? ` · ${elapsedSec}s` : ''}
             </span>
           )}
         </div>
@@ -966,8 +965,8 @@ function AIInvestigation({ alertId }: { alertId: string }) {
         </button>
       </div>
 
-      {investigation.status === 'running' && !investigation.findings && (
-        <div className="flex items-center gap-2 text-xs text-gray-500 py-2">
+      {running && !investigation.findings && (
+        <div role="status" className="flex items-center gap-2 text-xs text-gray-500 py-2">
           <span className="w-3 h-3 border-2 border-brand-500/30 border-t-brand-400 rounded-full animate-spin" />
           {investigationStageLabel(investigation)}
         </div>
@@ -997,7 +996,7 @@ function AIInvestigation({ alertId }: { alertId: string }) {
       {/* Actions */}
       {investigation.actions && investigation.actions.length > 0 && (
         <div className="space-y-2 min-w-0">
-          <p className="text-xs font-medium text-gray-400">Automated Actions Available</p>
+          <p className="text-xs font-medium text-gray-400">Proposed actions for analyst review</p>
           {investigation.actions.map((action, i) => (
             <div
               key={i}
@@ -1014,12 +1013,6 @@ function AIInvestigation({ alertId }: { alertId: string }) {
                   </p>
                 )}
               </div>
-              <button
-                type="button"
-                className="shrink-0 text-xs bg-brand-600/20 text-brand-400 hover:bg-brand-600/40 px-2 py-1 rounded transition-colors"
-              >
-                Execute
-              </button>
             </div>
           ))}
         </div>
