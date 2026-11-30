@@ -402,6 +402,7 @@ async def fetch_run(run_id: uuid.UUID) -> dict[str, Any] | None:
             row = await conn.fetchrow(
                 """
                 SELECT id, tenant_id, case_id, alert_summary, model_used,
+                       COALESCE(raw_alert->>'id', raw_alert->>'alert_id') AS source_alert_id,
                        status, error, started_at, completed_at
                   FROM investigation_runs
                  WHERE id = $1

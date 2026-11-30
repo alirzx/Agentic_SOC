@@ -488,9 +488,10 @@ async def investigate_alert(
         raise HTTPException(status_code=resp.status_code, detail="Agents investigation request failed")
 
     out = AgentInvestigationOut.model_validate(resp.json())
-    out.caseId = pivot_result.case_id
-    out.relatedAlertIds = pivot_result.related_alert_ids
-    out.pivot = pivot_result.to_dict()
+    if out.pivot is None and idempotency_key is None:
+        out.caseId = pivot_result.case_id
+        out.relatedAlertIds = pivot_result.related_alert_ids
+        out.pivot = pivot_result.to_dict()
     return out
 
 

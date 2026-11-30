@@ -346,9 +346,12 @@ async def _hydrate_from_ledger(run_id: str, *, cached=None) -> dict[str, Any] | 
         return None
     started = row.get("started_at")
     completed = row.get("completed_at")
+    source_alert_id = row.get("source_alert_id")
+    case_id = str(row.get("case_id") or "")
     doc = {
         "id": run_id,
-        "alertId": str(row.get("case_id") or ""),
+        "alertId": source_alert_id or case_id,
+        "caseId": case_id if source_alert_id and case_id != source_alert_id else None,
         "status": str(row.get("status") or "running"),
         "findings": row.get("report_md") or None,
         "recommendations": [],

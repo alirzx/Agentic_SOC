@@ -28,7 +28,7 @@ Baseline `8326a2c9` includes the Workflow SOC changes. The supplied server obser
 | Lifecycle | Scoped retry keys atomically create the launch record in Redis. Status polling can recover a same-tenant terminal ledger record when the run store still says running. Workspace-scoped capacity and deadlines bound the primary Investigator. | In-process concurrency, expiry of graph work, failure and cache recovery are tested. Redis failover and crash recovery need a live rehearsal. The alternate Router requires separate deadline qualification. |
 | Recon | Planner repair, assessment overhead and stage deadlines are settings. Provider usage reconciles admission for reliable input and output totals. The configured planner and assessment limits reach the existing protected clients. | Mocked history and privacy tests cover reservation and usage. The production provider's reported completion count and output-limit semantics need verification. |
 | Coverage and 422 | Only current auto-ingest alert and binding pairs contribute to coverage. Missing rows appear explicitly. The bounded delivery sample records allowlisted codes. Preview and ingest 422 responses have distinct codes. | Mock HTTP tests cover stage classification and frozen request reuse. Neither of the two earlier quarantine payloads was available for diagnosis. |
-| History and UI | Alert pivots can show pending history before the event arrives. Invalid projections have their own state. The Case and Alert views retain run selection, directed relations, temporal provenance and Recon budgets. | Scope and corruption regressions are covered by API and component tests. Browser customer-journey testing remains a separate gate. |
+| History and UI | Alert pivots can show pending history before the event arrives and recover their original alert identity from the ledger. Invalid projections have their own state. The Case and Alert views retain run selection, directed relations, temporal provenance and Recon budgets. | Scope and corruption regressions are covered by API and component tests. Browser customer-journey testing remains a separate gate. |
 | Report and actions | UAC-specific stage checks require source context. Evidence checks distinguish observed indicators from unverified execution. A provider completion-limit response produces an evidence-derived report and a diagnostic event. Actions remain advisory. | Claim regression tests use synthetic evidence. Review full report artifacts and verdict alignment on available production cases. |
 | Realtime | Agents publish on the container port 4000 with the existing internal token. Failed HTTP delivery has a sanitized diagnostic. Case WebSocket messages are run-scoped and polling supplies terminal status. | Source and Compose contracts are qualified locally. Server 55 realtime delivery and reconnect remain pending. |
 
@@ -61,7 +61,7 @@ No service execution, production build, migration, backfill or production data a
 
 | Gate | Result |
 |---|---|
-| Agents unit, mock runtime, protected provider and workspace tests | 130 passed. The 34 warnings are dependency and UTC deprecations. |
+| Agents unit, mock runtime, protected provider and workspace tests | 131 passed. The 34 warnings are dependency and UTC deprecations. |
 | API, worker mock transport, in-process TKG adapter, tenant and realtime contracts | 77 passed. The 12 warnings include fixture-only signing defaults. |
 | Vitest evidence, polling and Workflow SOC regressions | 12 passed. |
 | TypeScript | Passed with no diagnostics. |

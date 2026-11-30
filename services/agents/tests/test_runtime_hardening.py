@@ -219,3 +219,18 @@ async def test_realtime_auth_failure_is_reported_without_blocking_polling(monkey
     assert client.post.await_args.args == (str(request.url),)
     assert client.post.await_args.kwargs["headers"]["x-internal-token"] == "fixture"
     logger.warning.assert_called_once_with("realtime_emit_skipped", error_category="HTTPStatusError")
+
+
+@pytest.mark.asyncio
+async def test_alert_ledger_recovery_keeps_originating_alert_when_run_pivots(monkeypatch):
+    from uuid import uuid4
+    from app.api.alert_investigate import _hydrate_from_ledger
+    from app.investigator import ledger
+
+    alert, case = uuid4(), uuid4()
+    monkeypatch.setattr(ledger, "fetch_run", AsyncMock(return_value={
+        "status": "completed", "tenant_id": uuid4(), "source_alert_id": str(alert),
+        "case_id": case, "report_md": "saved",
+    }))
+    result = await _hydrate_from_ledger(str(uuid4()))
+    assert (result["alertId"], result["caseId"], result["findings"]) == (str(alert), str(case), "saved")
