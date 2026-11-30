@@ -134,3 +134,9 @@ The automatically merged browser and API contracts retain the optional stage fie
 | SQL | Migrations 096 and 097 and the cost flush CTE parsed as PostgreSQL. |
 
 The commands in [Phase II test results](#phase-ii-test-results) were rerun with `tests/test_investigator_stage_tracking.py` added to the Agents command and `src/components/alerts/AlertInvestigation.test.tsx` added to the Vitest command. Only synthetic data, local code and mock dependencies were used. Server 55 acceptance still requires the five-file patch comparison, a restored-database rehearsal, the two historical 422 investigations and authenticated live DLP, TKG and realtime checks.
+
+### Merge revision and remote status
+
+The local two-parent merge is `9fd13a53c271afdbba8f9485b5baf4dd68c54f65`. The commits on both branches are reachable from it. Local backup refs retain both original tips.
+
+At verification, organization `main` was `0f0699c5a878fc6928f5e10cb92960f675b7809c`, personal `main` was `8326a2c9fac8ae05d739a3d404713fe47c12b0a7`, and both remote feature refs were still `8ecb001cb1ad4bb07fe3690e7809bf8e5e63ebdc`. Automatic approval review blocked the organization push because release gates and required reviews remained unverified. The GitHub connector could not read the repository or check status. Synchronization and feature cleanup remain pending.
