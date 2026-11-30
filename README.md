@@ -81,9 +81,87 @@ The orchestrator lives in [`services/agents/`](services/agents/). Soorin runtime
 
 ## Architecture
 
-Connectors → ingest (OCSF) → Kafka → fusion / detection / agents → Postgres + console.
+### Platform
 
-Apps: `apps/web` (Next.js), `apps/docs`. Backend under `services/` (api, agents, fusion, connectors, ingest, …). Local compose: [`infra/compose/`](infra/compose/).
+```mermaid
+flowchart LR
+  Connectors --> Ingest --> Kafka --> Fusion --> Postgres
+  Postgres --> API --> Console
+  Agents --> Postgres
+  Agents --> Realtime --> Console
+```
+
+### Splunk to knowledge
+
+```mermaid
+flowchart LR
+  Splunk --> Connector --> GoIngest[Go ingest] --> Kafka --> Fusion --> PG[SOC PostgreSQL]
+  PG --> Outbox --> Sync[TKG Sync] --> TKG[Soorin TKG] --> Reconcile
+  Reconcile --> PG
+```
+
+### Workspace bindings
+
+```mermaid
+flowchart LR
+  Workspace --> Binding[Authorized workspace binding]
+  Connector --> Binding
+  Binding --> Source[TKG source] --> KB[Knowledge base]
+  Binding --> Roles[Scoped reader, ingest and diagnostics credentials]
+```
+
+### Investigation
+
+```mermaid
+flowchart LR
+  Resource[Alert or Case] --> Recon --> Forensic --> Responder --> ReportWriter --> Ledger
+  Recon --> Tools[Bounded, read-only TKG tools]
+```
+
+### Protected model calls
+
+```mermaid
+flowchart LR
+  Context[Workspace-scoped prompt] --> Encode[DLP encode] --> Budget[Protected-request admission]
+  Budget --> Provider --> Decode[DLP decode] --> Result[Local validated output]
+```
+
+### Delivery lifecycle
+
+```mermaid
+flowchart LR
+  Pending[Not submitted] --> Submitting
+  Submitting --> Receipt[Pending materialization] --> Bound
+  Submitting --> Retry[Retry scheduled] --> Submitting
+  Submitting --> Quarantined
+  Receipt -->|Recoverable| Receipt
+  Receipt -->|Terminal failure| Quarantined
+```
+
+### Runtime budgets
+
+```mermaid
+flowchart LR
+  Env[Operator environment] --> Compose --> Settings[Validated service settings]
+  Profile[Recon profile defaults] --> Settings
+  Settings --> Planner[Planner admission]
+  Settings --> Reserve[Final assessment reservation]
+  Provider[Reported usage] --> Reconcile[Usage reconciliation]
+```
+
+### State synchronization
+
+```mermaid
+flowchart LR
+  Runner[Investigation runner] --> Ledger[PostgreSQL ledger]
+  Runner --> Redis[Redis poll store]
+  Runner --> Realtime[Realtime step notifications]
+  Ledger --> Poll[Authorized run status API]
+  Redis --> Poll --> Console
+  Realtime --> Console
+```
+
+[Runtime configuration and qualification](docs/deployment/SOC_RUNTIME_HARDENING.md) · [Server 55 release process](docs/deployment/SERVER55_SOC_BUILD.md)
 
 ---
 
