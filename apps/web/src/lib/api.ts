@@ -3800,6 +3800,8 @@ export interface AgentInvestigation {
     case_id?: string | null;
     notes?: string[];
   };
+  /** Live pipeline stage from agents poll (queued|recon|forensic|responder|report|done). */
+  stage?: string | null;
 }
 
 export const agentsApi = {

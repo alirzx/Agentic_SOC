@@ -739,15 +739,114 @@ function AlertIncidentReportPanel({
 
 // ─── AI Investigation Panel ───────────────────────────────────────────────────
 
+const INV_RUN_STORAGE_PREFIX = 'aisoc.alert.invRun:';
+
+const INV_STAGE_LABEL: Record<string, string> = {
+  queued: 'Queued — starting agents…',
+  recon: 'Recon — collecting IOCs & context…',
+  forensic: 'Forensic — timeline & root-cause…',
+  responder: 'Responder — containment plan…',
+  report: 'Report — writing findings…',
+  done: 'Done',
+  failed: 'Failed',
+};
+
+function formatInvestigationRecommendation(rec: unknown): string {
+  if (typeof rec === 'string') return rec;
+  if (rec && typeof rec === 'object') {
+    const row = rec as Record<string, unknown>;
+    const action = row.action ?? row.description ?? row.type;
+    if (typeof action === 'string' && action.trim()) return action.trim();
+  }
+  return String(rec ?? '');
+}
+
+function investigationStageLabel(inv: AgentInvestigation): string {
+  if (inv.id === 'pending') {
+    return 'Preparing case & contacting agents…';
+  }
+  const stage = (inv.stage || '').trim().toLowerCase();
+  if (stage && INV_STAGE_LABEL[stage]) return INV_STAGE_LABEL[stage];
+  return 'Running recon → forensic → responder → report…';
+}
+
 function AIInvestigation({ alertId }: { alertId: string }) {
   const [investigation, setInvestigation] = useState<AgentInvestigation | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const pollAbortRef = useRef(0);
+
+  const persistRunId = useCallback((runId: string) => {
+    try {
+      window.sessionStorage.setItem(`${INV_RUN_STORAGE_PREFIX}${alertId}`, runId);
+    } catch {
+      /* private mode */
+    }
+  }, [alertId]);
+
+  const pollUntilDone = useCallback(async (runId: string, generation: number) => {
+    const deadline = Date.now() + 300_000;
+    let latest: AgentInvestigation | null = null;
+    while (Date.now() < deadline) {
+      if (generation !== pollAbortRef.current) return null;
+      await new Promise((r) => setTimeout(r, 2000));
+      if (generation !== pollAbortRef.current) return null;
+      latest = await agentsApi.getInvestigation(runId);
+      if (generation !== pollAbortRef.current) return null;
+      setInvestigation(latest);
+      if (latest.status === 'completed' || latest.status === 'failed') {
+        return latest;
+      }
+    }
+    return latest;
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const resume = async () => {
+      let runId = '';
+      try {
+        runId = window.sessionStorage.getItem(`${INV_RUN_STORAGE_PREFIX}${alertId}`) || '';
+      } catch {
+        return;
+      }
+      if (!runId || runId === 'pending') return;
+      try {
+        const latest = await agentsApi.getInvestigation(runId);
+        if (cancelled) return;
+        setInvestigation(latest);
+        if (latest.status === 'running') {
+          const generation = ++pollAbortRef.current;
+          setIsRunning(true);
+          setElapsedSec(0);
+          const tick = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
+          try {
+            const finished = await pollUntilDone(runId, generation);
+            if (finished?.status === 'failed') {
+              toast.error(finished.error || 'Investigation failed');
+            } else if (finished && finished.status !== 'completed') {
+              toast.error('Investigation still running on the agent — refresh in a minute.');
+            }
+          } finally {
+            window.clearInterval(tick);
+            if (generation === pollAbortRef.current) setIsRunning(false);
+          }
+        }
+      } catch {
+        /* stale / 404 */
+      }
+    };
+    void resume();
+    return () => {
+      cancelled = true;
+    };
+  }, [alertId, pollUntilDone]);
+
   const startInvestigation = async () => {
+    const generation = ++pollAbortRef.current;
     setIsRunning(true);
     setElapsedSec(0);
     const tick = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
-    // Optimistic running card so the panel is not blank while POST round-trips.
     setInvestigation({
       id: 'pending',
       alertId,
@@ -755,10 +854,13 @@ function AIInvestigation({ alertId }: { alertId: string }) {
       startedAt: new Date().toISOString(),
       recommendations: [],
       actions: [],
+      stage: 'queued',
     });
     try {
       const started = await agentsApi.investigate(alertId);
+      if (generation !== pollAbortRef.current) return;
       setInvestigation(started);
+      persistRunId(started.id);
       const relatedCount = started.pivot?.related_count ?? Math.max(0, (started.relatedAlertIds?.length ?? 1) - 1);
       if (started.caseId && relatedCount > 0) {
         toast.success(
@@ -784,17 +886,8 @@ function AIInvestigation({ alertId }: { alertId: string }) {
         }
         return;
       }
-      // Live LLM path: recon+forensic+responder+report often takes 90–180s.
-      const deadline = Date.now() + 300_000;
-      let latest = started;
-      while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 2500));
-        latest = await agentsApi.getInvestigation(started.id);
-        setInvestigation(latest);
-        if (latest.status === 'completed' || latest.status === 'failed') {
-          break;
-        }
-      }
+      const latest = await pollUntilDone(started.id, generation);
+      if (!latest || generation !== pollAbortRef.current) return;
       if (latest.status === 'failed') {
         toast.error(latest.error || 'Investigation failed');
       } else if (latest.status !== 'completed') {
@@ -810,15 +903,17 @@ function AIInvestigation({ alertId }: { alertId: string }) {
         }
       }
     } catch (err) {
-      setInvestigation(null);
-      toast.error(
-        err instanceof Error
-          ? err.message
-          : 'Investigation failed — no demo report is shown.',
-      );
+      if (generation === pollAbortRef.current) {
+        setInvestigation(null);
+        toast.error(
+          err instanceof Error
+            ? err.message
+            : 'Investigation failed — no demo report is shown.',
+        );
+      }
     } finally {
       window.clearInterval(tick);
-      setIsRunning(false);
+      if (generation === pollAbortRef.current) setIsRunning(false);
     }
   };
 
@@ -840,6 +935,10 @@ function AIInvestigation({ alertId }: { alertId: string }) {
       </div>
     );
   }
+
+  const recommendationLines = (investigation.recommendations || [])
+    .map(formatInvestigationRecommendation)
+    .filter((line) => line.length > 0);
 
   return (
     <div className="space-y-4">
@@ -870,7 +969,7 @@ function AIInvestigation({ alertId }: { alertId: string }) {
       {investigation.status === 'running' && !investigation.findings && (
         <div className="flex items-center gap-2 text-xs text-gray-500 py-2">
           <span className="w-3 h-3 border-2 border-brand-500/30 border-t-brand-400 rounded-full animate-spin" />
-          Running recon → forensic → responder → report…
+          {investigationStageLabel(investigation)}
         </div>
       )}
 
@@ -883,10 +982,10 @@ function AIInvestigation({ alertId }: { alertId: string }) {
       {investigation.id !== 'pending' && <TkgRunHistory kind="alert" resourceId={alertId} runId={investigation.id} compact />}
 
       {/* Recommendations */}
-      {investigation.recommendations && investigation.recommendations.length > 0 && (
+      {recommendationLines.length > 0 && (
         <div className="space-y-2">
           <p className="text-xs font-medium text-gray-400">Recommended Actions</p>
-          {investigation.recommendations.map((rec, i) => (
+          {recommendationLines.map((rec, i) => (
             <div key={i} className="flex items-start gap-2 text-xs text-gray-300">
               <span className="text-brand-400 shrink-0 mt-0.5">→</span>
               {rec}

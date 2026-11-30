@@ -48,6 +48,27 @@ except Exception:
 # ---------------------------------------------------------------------------
 
 
+_STAGE_BY_NODE = {
+    "run_recon": "recon",
+    "run_forensic": "forensic",
+    "run_responder": "responder",
+    "run_report_writer": "report",
+}
+
+
+async def _publish_stage(state_dict: dict[str, Any], stage: str) -> None:
+    """Best-effort mid-run progress for Alert Detail pollers."""
+    run_id = state_dict.get("run_id")
+    if run_id is None:
+        return
+    try:
+        from app.api import investigation_run_store as run_store
+
+        await run_store.mutate_run(str(run_id), stage=stage, status="running")
+    except Exception as exc:  # noqa: BLE001 — never fail the graph for poll UX
+        logger.debug("investigation.stage_publish_failed", stage=stage, error=str(exc))
+
+
 def _safe_node(fn):
     """Wrap an async node so exceptions are captured in state instead of crashing the graph.
     Also emits an OpenTelemetry span per node execution."""
@@ -56,10 +77,13 @@ def _safe_node(fn):
     @functools.wraps(fn)
     async def wrapper(state_dict: dict[str, Any]) -> dict[str, Any]:
         span_name = f"investigator.{fn.__name__}"
+        stage = _STAGE_BY_NODE.get(fn.__name__, fn.__name__)
         with _tracer.start_as_current_span(span_name) as span:
             case_id = state_dict.get("case_id", "unknown")
             span.set_attribute("case.id", case_id)
             span.set_attribute("agent.name", fn.__name__)
+            span.set_attribute("agent.stage", stage)
+            await _publish_stage(state_dict, stage)
             try:
                 result = await fn(state_dict)
                 span.set_attribute("agent.status", result.get("status", "unknown"))
@@ -170,7 +194,11 @@ class InvestigatorOrchestrator:
                 alert_summary=alert_summary,
                 raw_alert=raw_alert or {},
             )
+            # Prefer the caller-supplied poll/ledger id so mid-run stage
+            # updates and Alert Detail GET /investigations/{id} share one key.
+            run_uuid = run_id or uuid.uuid4()
             initial = InvestigatorState(
+                run_id=run_uuid,
                 case_id=case_id,
                 alert_summary=alert_summary,
                 raw_alert=raw_alert or {},
@@ -178,7 +206,6 @@ class InvestigatorOrchestrator:
                 context_bundle=bundle,
             )
 
-            run_uuid = run_id or uuid.uuid4()
             tenant_uuid = await ledger.start_run(
                 run_id=run_uuid,
                 case_id=case_id,
@@ -188,6 +215,7 @@ class InvestigatorOrchestrator:
             )
 
             logger.info("investigation.start", case_id=case_id, run_id=str(run_uuid))
+            await _publish_stage(initial.to_dict(), "recon")
             scope = async_privacy_context(privacy_tenant) if privacy_tenant is not None else contextlib.nullcontext()
             async with scope:
                 async with CostTracker(run_id=str(run_uuid), tenant_id=tenant_id) as tracker:
@@ -291,7 +319,9 @@ class InvestigatorOrchestrator:
             alert_summary=alert_summary,
             raw_alert=raw_alert or {},
         )
+        run_uuid = run_id or uuid.uuid4()
         initial = InvestigatorState(
+            run_id=run_uuid,
             case_id=case_id,
             alert_summary=alert_summary,
             raw_alert=raw_alert or {},
@@ -299,7 +329,6 @@ class InvestigatorOrchestrator:
             context_bundle=bundle,
         )
 
-        run_uuid = run_id or uuid.uuid4()
         tenant_uuid = await ledger.start_run(
             run_id=run_uuid,
             case_id=case_id,

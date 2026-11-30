@@ -114,6 +114,8 @@ class AgentInvestigationOut(BaseModel):
     caseId: str | None = None
     relatedAlertIds: list[str] | None = None
     pivot: dict[str, Any] | None = None
+    # Mid-run progress mirrored from agents (recon|forensic|responder|report).
+    stage: str | None = None
 
 
 # ---------------------------------------------------------------------- helpers

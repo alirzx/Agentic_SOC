@@ -71,6 +71,8 @@ class AgentInvestigationOut(BaseModel):
     caseId: str | None = None
     relatedAlertIds: list[str] | None = None
     pivot: dict[str, Any] | None = None
+    # Mid-run progress for Alert Detail pollers (recon|forensic|responder|report).
+    stage: str | None = None
 
 
 def _resolve_alert_id(req: AlertInvestigateRequest) -> str:
@@ -189,6 +191,7 @@ async def _run_investigation(
             completedAt=completed_at,
             model=model_name,
             error="Investigation failed" if status == "failed" else None,
+            stage="done" if status == "completed" else ("failed" if status == "failed" else None),
         )
         await run_store.put_run(run_id, {**result.model_dump(), "_tenant_owner": tenant_id})
         logger.info(
@@ -213,6 +216,7 @@ async def _run_investigation(
             completedAt=completed_at,
             model=model_name,
             error="Investigation failed",
+            stage="failed",
         )
         await run_store.put_run(run_id, {**result.model_dump(), "_tenant_owner": tenant_id})
 
@@ -257,6 +261,7 @@ async def investigate_alert(req: AlertInvestigateRequest, request: Request) -> A
         caseId=case_id,
         relatedAlertIds=related_ids,
         pivot=pivot,
+        stage="queued",
     )
     await run_store.put_run(run_id, {**pending.model_dump(), "_tenant_owner": tenant_id})
     logger.info(
@@ -326,10 +331,11 @@ async def _hydrate_from_ledger(run_id: str) -> dict[str, Any] | None:
         return None
     started = row.get("started_at")
     completed = row.get("completed_at")
+    status = str(row.get("status") or "running")
     doc = {
         "id": run_id,
         "alertId": str(row.get("case_id") or ""),
-        "status": str(row.get("status") or "running"),
+        "status": status,
         "findings": row.get("report_md") or None,
         "recommendations": [],
         "actions": [],
@@ -339,6 +345,7 @@ async def _hydrate_from_ledger(run_id: str) -> dict[str, Any] | None:
         ),
         "model": row.get("model_used"),
         "error": row.get("error"),
+        "stage": "done" if status == "completed" else ("failed" if status == "failed" else "recon"),
         "_tenant_owner": str(row["tenant_id"]) if row.get("tenant_id") else None,
     }
     await run_store.put_run(run_id, doc)
