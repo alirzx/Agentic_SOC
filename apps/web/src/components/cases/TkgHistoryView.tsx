@@ -32,7 +32,7 @@ export function KnowledgeCoverageView({ coverage, compact = false }: { coverage:
         ))}
       </dl>
       <p className={`mt-3 ${quiet}`}>Last delivery update {stamp(coverage.last_updated)}</p>
-      <p className={quiet}>Last materialized delivery {stamp(coverage.last_materialized)}</p>
+      <p className={quiet}>Last bound delivery update {stamp(coverage.last_bound_delivery_updated_at ?? coverage.last_materialized)}</p>
       {!!coverage.pipeline?.length && <details><summary>Delivery pipeline</summary>
         <p className={quiet}>Eligible alert → Outbox → Submission → Accepted receipt → Materialization → Bound knowledge</p>
         <div className="overflow-x-auto"><table className="w-full text-left text-xs">

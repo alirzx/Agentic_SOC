@@ -30,14 +30,16 @@ async def test_coverage_requires_workspace_before_touching_database():
 @pytest.mark.asyncio
 async def test_coverage_checks_workspace_ownership_and_keeps_delivery_states_distinct():
     owner, resource = user(), uuid4()
+    bound_update = datetime.now(UTC)
     mapping = dict(alerts=2, eligible_alerts=2, configured_bindings=1, enabled_bindings=1,
                    covered_bindings=1, accepted_receipts=2, recoverable_receipts=0,
-                   delivery_counts={"pending_materialization": 1, "bound": 1}, last_updated=None)
+                   delivery_counts={"pending_materialization": 1, "bound": 1}, last_updated=None, last_materialized=bound_update)
     rows = Mock(mappings=Mock(return_value=Mock(one=Mock(return_value=mapping))))
     db = SimpleNamespace(execute=AsyncMock(side_effect=[response(1), rows]))
     result = await tkg_knowledge.case_coverage(resource, db, owner)
     assert result.delivery_counts == {"pending_materialization": 1, "bound": 1}
     assert result.accepted_receipts == 2
+    assert result.model_dump()["last_bound_delivery_updated_at"] == result.last_materialized == bound_update
     owner.require_permission.assert_called_once_with("cases:read")
     for call in db.execute.await_args_list:
         assert call.args[1] == {"id": resource, "tenant": owner.tenant_id}

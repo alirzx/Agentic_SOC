@@ -13,6 +13,7 @@ export interface KnowledgeCoverage {
   accepted_receipts: number;
   recoverable_receipts: number;
   last_materialized?: string | null;
+  last_bound_delivery_updated_at?: string | null;
   pipeline?: { alert_id: string; binding_id: string; state: string; attempts: number | null;
     receipt_status: string | null; error_code: string | null; created_at: string | null; updated_at: string | null }[];
   last_updated: string | null;

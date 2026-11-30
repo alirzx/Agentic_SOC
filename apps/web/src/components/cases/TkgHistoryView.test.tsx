@@ -15,6 +15,7 @@ describe('historical TKG presentation', () => {
     expect(html).toMatch(/Pending materialization<\/dt><dd[^>]*>2/);
     expect(html).toMatch(/Materialized<\/dt><dd[^>]*>1/);
     expect(html).toContain('Recoverable receipt failure');
+    expect(html).toContain('Last bound delivery update');
   });
 
   it('renders only the selected run and supports older runs without data', () => {

@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, Field, StringConstraints, ValidationError, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import select, text
 
@@ -63,10 +63,18 @@ class Coverage(BaseModel):
     delivery_counts: dict[str, int]
     accepted_receipts: int
     recoverable_receipts: int
-    last_materialized: datetime | None = None
+    last_materialized: datetime | None = Field(
+        None, description="Legacy name for the latest update among currently bound eligible rows.",
+    )
     pipeline: list[PipelineRow] = Field(default_factory=list, max_length=50)
     last_updated: datetime | None
 
+
+    @computed_field
+    @property
+    def last_bound_delivery_updated_at(self) -> datetime | None:
+        """Latest row update for a currently bound eligible delivery."""
+        return self.last_materialized
 
 class BoundEntity(BaseModel):
     id: UUID
