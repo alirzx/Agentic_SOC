@@ -133,3 +133,12 @@ Prefix `AISOC_INVESTIGATION_POLL_`.
 The previously observed Standard profile used a 360-second Recon deadline, 90 seconds for the planner, 120 seconds for assessment, 100,000 model tokens and an estimated $0.25 cap. Its unmapped model rates were $0.001 input and $0.002 output per thousand tokens. These values are historical operator settings. Verify the actual deployment configuration before promoting it.
 
 Use `REALTIME_URL` for the Agents-to-Realtime address. The internal Compose default is `http://realtime:4000`. `REALTIME_INTERNAL_TOKEN` feeds the trusted callers and the demo listener through Compose. Browser clients use their normal workspace-scoped realtime ticket.
+
+
+### Applying a setting or releasing source
+
+Environment-only changes require recreation of the owning service after checking the resolved Compose configuration with the private override applied last. Agents reads workflow, transport, Recon and run TTL settings. API serves the browser polling settings to the console, so changing an interval requires API recreation. Each TKG worker reads its own settings. Source changes require rebuilding the affected service images. Sync and Reconcile reuse the API image and should be recreated when it changes.
+
+The in-process run cache uses `AISOC_INVESTIGATION_RUN_TTL_SECONDS` for writes and Redis hydration. A stage update keeps the existing expiry. An expired cache entry can be read through Redis or the tenant-scoped ledger when a durable record exists. Cache expiry does not decide whether an agent is still executing.
+
+The Server 55 route defaults to the primary four-stage Investigator. Alert launches use it directly and the Case route selects the alternate Router only when `AISOC_INVESTIGATE_USE_ROUTER` is explicitly enabled. Verify the private override before accepting the release. The alternate Router retains a separate runtime configuration.

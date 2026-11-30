@@ -139,4 +139,24 @@ The commands in [Phase II test results](#phase-ii-test-results) were rerun with 
 
 The local two-parent merge is `9fd13a53c271afdbba8f9485b5baf4dd68c54f65`. The commits on both branches are reachable from it. Local backup refs retain both original tips.
 
-At verification, organization `main` was `0f0699c5a878fc6928f5e10cb92960f675b7809c`, personal `main` was `8326a2c9fac8ae05d739a3d404713fe47c12b0a7`, and both remote feature refs were still `8ecb001cb1ad4bb07fe3690e7809bf8e5e63ebdc`. Automatic approval review blocked the organization push because release gates and required reviews remained unverified. The GitHub connector could not read the repository or check status. Synchronization and feature cleanup remain pending.
+The merge and follow-up fixes subsequently reached both remote `main` branches at `9a26e4cf3cdfcfdc77801ef03dc53d2feb7594cb`. All ten jobs in release workflow run `46397115960` passed for that baseline. The new source revision needs its own released workflow result. Server 55 acceptance remains separate.
+
+## Pre-release micro-hardening
+
+- The API bootstrap orders migration 020 before 097. Migration 020 creates `aisoc_run_costs` with its composite key and tenant/run lookup index. Migration 097 preserves existing aggregates and adds the call receipt keys plus ledger precision. The 096 UUID and memory fixes remain intact. A restored-database rehearsal must verify the effective migration and service roles.
+- Dashboard, Insights, and investigation readers match the workspace and run IDs. The primary Investigator tags costs with the canonical tenant returned by its ledger writer. Legacy rows whose tenant tag cannot be matched remain stored for review and are excluded from scoped totals. Retrying the same call IDs leaves the aggregate unchanged. The telemetry summary records whether the aggregate write was acknowledged independently of measured usage and ledger totals.
+- Both Recon profiles default to 1,024 planner output tokens. Explicit zero provider usage reconciles only when both split counts are present and the total is consistent. Missing or ambiguous metadata retains its admission charge.
+- The local run cache now expires entries using the configured TTL. Publishing a stage preserves expiry. The alternate Router was outside this patch. Verify the active route from Server 55's resolved configuration.
+- Current TKG coverage counts eligible alert and binding pairs. The new `last_bound_delivery_updated_at` field describes the most recent row update among currently bound eligible deliveries. The legacy `last_materialized` field remains a compatibility alias. Neither field records first materialization. Historical evidence remains independently tied to its original run and workspace.
+- The release workflow now includes the hardening, progress, polling, and Workflow SOC regressions plus hermetic cost, proxy and migration tests. All existing jobs and release-gate dependencies remain. The checkout warning for `.baseline-check` comes from a mode-160000 Gitlink introduced in `abe16015`, with no submodule mapping. Its ownership and purpose are unverified, so it remains in the tree.
+
+### Pending Server 55 evidence
+
+Collect sanitized diagnostics for each old 422 using the authorized workspace, binding, source identity, delivery state, worker attempt, preview or ingest phase, HTTP status, timestamp and request correlation ID, frozen record hash, and the TKG/API image revisions. Retain any diagnostic field codes only if allowlisted. Keep raw alerts, request and response bodies, credentials, and tenant signing material in the authorized environment. Confirm receipt state and fencing before any proposed retry.
+
+The five-file patch comparison with `c1fb0eb2`, database restore, role checks, and authenticated live acceptance remain mandatory. See [Server 55 selective release guidance](SERVER55_SOC_BUILD.md).
+
+
+### Local micro-hardening qualification
+
+The established suites and the newly selected release-workflow contracts passed locally. Agents recorded 184 passes and one integration skip for the disposable Kafka broker. API recorded 79 passes, including SQLite-backed tenant isolation and the adjacent TKG adapter. The six Web suites recorded 54 passes. TypeScript showed no diagnostics. Four static Compose tests passed. The existing release gate and dependencies are unchanged. These checks used local code, synthetic data and mock dependencies.

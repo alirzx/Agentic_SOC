@@ -9,9 +9,49 @@ This workflow targets the existing `aisoc-demo` Compose project and preserves it
 - Gateway Caddy, FastAPI and TLS Redis healthy; external network `aisoc-privacy` exists.
 - Private CA at `/opt/soorin/secrets/dlp/soc-ca-bundle.pem`; runtime override `~/soc-deploy/runtime-security.override.yml`.
 - Baseline Compose inputs are the demo base, privacy networking, privacy CA and the server-only runtime override. TKG adds its own network and optional CA overlay before that final override.
-- Allow disk and memory for eight application builds, including Correlation. Build one at a time.
+- Check the disk and memory available for the affected builds. Preserve the current image IDs for rollback and build one service at a time.
 
 For this release, complete the [runtime qualification and selective rollout](SOC_RUNTIME_HARDENING.md#server-55-qualification-sequence) before using the general build stages. Review migrations 096 and 097 against a restored database. The release checklist includes the five-file server patch comparison and the expected API image sharing with TKG Sync and Reconcile.
+
+## Selective pre-release procedure
+
+Run these steps on Server 55 only after approval of the exact immutable Git revision and its required CI run. The default helper builds all eight application images. This release changes API, Agents and Web. The TKG Sync and Reconcile services consume the same API image. API and Agents build from `services/api` and `services/agents`. Web uses the repository root and `apps/web/Dockerfile`.
+
+1. Inventory the current Git revision and tracked changes, Compose project, containers and image IDs, disk use, free memory, data mounts, private override paths and existing networks. Compare the five locally changed server files against teammate commit `c1fb0eb2` and preserve the server patch in private storage before changing the checkout.
+2. Back up the private runtime configuration and existing credential material to access-controlled storage. Back up the PostgreSQL data and rehearse restoration in isolation. Confirm alerts, cases, investigation history, institutional memory, workspace bindings, TKG knowledge bases and receipts survive. Verify migrations 020, 096 and 097 through the restored schema and preserve PostgreSQL, Redis, Kafka and ZooKeeper volumes.
+3. Verify the migration role can apply the migration chain. Check the existing service roles with the restored configuration. The Agents aggregate writer needs `INSERT`, the `SELECT` columns used by conflict handling, and `UPDATE` on the existing cost aggregate columns. The call-ID write requires `INSERT` and `SELECT` for its returning column. The API readers need `SELECT` for the scoped ledger and cost queries. Verify schema access and tenant policy behavior without assuming production grants.
+4. Capture and tag the currently running application images with the helper's `snapshot` stage. Keep those image references and record the approved Git SHA and resolved image tags for the new release. Preserve the existing private configuration, Docker networks, credentials, and DLP master key.
+5. Build only API, Agents and Web using the same Compose project and overlay order as the helper. Review the resolved image references, then selectively recreate those services and the enabled Sync and Reconcile workers, without rebuilding or recreating dependencies. Keep infrastructure and unrelated services running. Use the previously captured images and private settings if rollback is required. Leave the additive migrations in place during application rollback unless a separate reviewed database restoration is required.
+6. Verify running image IDs, resolved configuration, health and migration status. Run the authorized production acceptance sequence for workspace isolation, signed DLP/TKG, one Alert and one Case investigation, cost and stage tracking, and scoped delivery and receipts. Validate rollback image availability and record the acceptance result separately from CI.
+
+The following operator example selects only the affected builds. Set `SOC_TKG_OVERLAY` and the private paths to the currently deployed values. Confirm the approved checkout before exporting the immutable tag.
+
+```bash
+export AISOC_TAG="$(git rev-parse HEAD)"
+export SOC_TKG_OVERLAY=on  # use private-ca if that is the deployed profile
+bash scripts/server55_soc_build.sh config
+bash scripts/server55_soc_build.sh preflight
+bash scripts/server55_soc_build.sh apt-probe
+bash scripts/server55_soc_build.sh snapshot
+
+soc_compose=(
+  docker compose --project-directory "$PWD" --env-file "${SOC_COMPOSE_ENV:-$PWD/.env}"
+  -p aisoc-demo -f infra/compose/docker-compose.demo.yml
+  -f infra/compose/privacy-network.override.yml -f infra/compose/privacy-ca.override.yml
+  -f infra/compose/tkg-network.override.yml --profile tkg-sync
+)
+if [[ "$SOC_TKG_OVERLAY" == private-ca ]]; then
+  soc_compose+=(-f infra/compose/tkg-ca.override.yml)
+fi
+soc_compose+=(-f "${SOC_RUNTIME_OVERRIDE:-$HOME/soc-deploy/runtime-security.override.yml}")
+
+"${soc_compose[@]}" config --images
+for service in api agents web; do
+  "${soc_compose[@]}" build "$service"
+done
+```
+
+For controlled recreation, use the same `soc_compose` command, approved image tags and explicit service names with `up -d --no-deps --no-build --pull never --force-recreate`. Include `tkg-sync` and `tkg-reconcile` only when those workers are already part of the deployment. A runtime-only settings change needs recreation of the owning service from its existing image. For a source change, use the reviewed new image. Never regenerate secrets for either operation.
 
 ## Safe one-command stages
 
