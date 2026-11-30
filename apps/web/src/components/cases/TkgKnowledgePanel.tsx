@@ -11,7 +11,7 @@ import { type KnowledgeResource, tkgKnowledgeApi } from '@/lib/tkgKnowledge';
 import { TkgEvaluationPanel } from './TkgEvaluationPanel';
 import { KnowledgeCoverageView, TkgHistoryView } from './TkgHistoryView';
 
-const readOptions = { revalidateOnFocus: false, shouldRetryOnError: false, keepPreviousData: false };
+const readOptions = { revalidateOnFocus: true, shouldRetryOnError: false, keepPreviousData: false };
 const section = 'space-y-2 rounded-lg border border-slate-200 dark:border-slate-800 p-4 text-sm';
 
 function errorLabel(error: unknown) {
@@ -59,12 +59,13 @@ function HistoryForWorkspace({ kind, resourceId, runId, chooseRun, compact, work
     ([, tenant, resourceKind, id, active]) => tkgKnowledgeApi.history(tenant, resourceKind, id, active),
     {
       ...readOptions,
-      refreshInterval: (value) => value?.run_status === 'running' && Date.now() - Date.parse(value.started_at) < 300_000 ? 4000 : 0,
+      refreshInterval: (value) => value?.run_status === 'running' ? (Date.now() - Date.parse(value.started_at) < 300_000 ? 4000 : 15000) : 0,
     },
   );
   return (
     <section className={section} aria-label="Historical investigation">
       <h3 className="font-semibold">{compact ? 'Historical Recon evidence' : 'Historical investigation'}</h3>
+      {current && <button className="text-xs underline" onClick={() => void detail.mutate()}>Refresh run history</button>}
       {listing.data && listing.data.length > 0 && <label className="block text-xs">Investigation run
         <select className="ml-2 rounded border bg-transparent p-1" value={current ?? ''} onChange={(event) => select(event.target.value)}>
           {current && !listing.data.some((run) => run.id === current) && <option value={current}>{current.slice(0, 8)}</option>}
@@ -81,7 +82,7 @@ function HistoryForWorkspace({ kind, resourceId, runId, chooseRun, compact, work
 
 export function TkgRunHistory(props: RunProps) {
   const workspace = useTenant().current?.id;
-  return workspace ? <HistoryForWorkspace {...props} workspace={workspace} key={`${workspace}/${props.kind}/${props.resourceId}`} /> : null;
+  return workspace ? <HistoryForWorkspace {...props} workspace={workspace} key={`${workspace}/${props.kind}/${props.resourceId}/${props.runId ?? ""}`} /> : null;
 }
 
 export function CaseTkgKnowledgePanel({ caseId, runId }: { caseId: string; runId?: string | null }) {

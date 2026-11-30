@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-ClaimStatus = Literal["supported", "partial", "missing", "unsupported"]
+ClaimStatus = Literal["supported", "partial", "missing", "unsupported", "unverified"]
 
 _SIMILARITY_FLOOR = 0.25
 
@@ -98,27 +98,13 @@ def build_evidence_inventory(state: Any) -> EvidenceInventory:
     """Derive an evidence inventory from InvestigatorState (duck-typed)."""
     alert = getattr(state, "alert_summary", "") or ""
     recon = getattr(state, "recon", None)
-    forensic = getattr(state, "forensic", None)
     raw = getattr(state, "raw_alert", None) or {}
     bundle = getattr(state, "context_bundle", None) or {}
 
-    recon_summary = getattr(recon, "summary", "") if recon is not None else ""
-    forensic_summary = getattr(forensic, "summary", "") if forensic is not None else ""
-    artefacts = list(getattr(forensic, "artefacts", []) or []) if forensic is not None else []
-    timeline = list(getattr(forensic, "timeline", []) or []) if forensic is not None else []
     iocs = list(getattr(recon, "iocs", []) or []) if recon is not None else []
     mitre = list(getattr(recon, "mitre_techniques", []) or []) if recon is not None else []
 
-    text = _blob(
-        alert,
-        recon_summary,
-        forensic_summary,
-        " ".join(str(a) for a in artefacts),
-        " ".join(str(t) for t in timeline),
-        raw.get("title"),
-        raw.get("search_name"),
-    )
-
+    text = _blob(alert, raw.get("title"), raw.get("search_name"), raw.get("description"))
     hosts = raw.get("affected_hosts") or raw.get("hosts") or []
     users = raw.get("affected_users") or raw.get("users") or []
     ips = raw.get("affected_ips") or raw.get("ips") or []
@@ -148,7 +134,7 @@ def build_evidence_inventory(state: Any) -> EvidenceInventory:
                 pass
         alert_ids = raw.get("alert_ids") or raw.get("case_alert_ids")
         if isinstance(alert_ids, list) and alert_ids:
-            linked = max(linked, len(alert_ids))
+            linked = max(1, len({value for value in alert_ids if isinstance(value, str) and value.strip()}))
 
     case_model = "attack_campaign" if linked > 1 else "incident"
     if isinstance(bundle, dict) and bundle.get("case_model"):
@@ -223,18 +209,19 @@ def evaluate_claims(inventory: EvidenceInventory) -> list[ClaimCheck]:
             )
         )
 
-    checks.append(
-        ClaimCheck(
-            claim="Elevated process executed (UAC bypass succeeded)",
-            evidence="Process creation + integrity level",
-            status="supported" if inventory.has_process_evidence and inventory.has_integrity_evidence else "missing",
+    if inventory.uac_context:
+        checks.append(
+            ClaimCheck(
+                claim="Elevated process executed (UAC bypass succeeded)",
+                evidence="Correlated elevated process execution",
+                status="unverified" if inventory.has_process_evidence else "missing",
+            )
         )
-    )
     checks.append(
         ClaimCheck(
             claim="Privilege escalation confirmed",
             evidence="Elevated execution evidence",
-            status="supported" if inventory.has_process_evidence and inventory.has_integrity_evidence else "missing",
+            status="unverified" if inventory.has_process_evidence else "missing",
         )
     )
     checks.append(
@@ -242,7 +229,7 @@ def evaluate_claims(inventory: EvidenceInventory) -> list[ClaimCheck]:
             claim="Persistence established",
             evidence="Verified persistence mechanism + recurrence",
             status="missing",
-            note="HKCU Classes paths are indicators, not confirmed persistence",
+            note="Requires a verified persistence mechanism",
         )
     )
     checks.append(
@@ -252,14 +239,15 @@ def evaluate_claims(inventory: EvidenceInventory) -> list[ClaimCheck]:
             status="missing",
         )
     )
-    checks.append(
-        ClaimCheck(
-            claim="All Windows endpoints affected (blast radius)",
-            evidence="Asset-level host inventory",
-            status="unsupported" if not inventory.has_host else "partial",
-            note="Scope unknown until host/user identified" if not inventory.has_host else "",
+    if inventory.uac_context:
+        checks.append(
+            ClaimCheck(
+                claim="All Windows endpoints affected (blast radius)",
+                evidence="Asset-level host inventory",
+                status="unsupported" if not inventory.has_host else "partial",
+                note="Scope unknown until host/user identified" if not inventory.has_host else "",
+            )
         )
-    )
     checks.append(
         ClaimCheck(
             claim="Attack campaign (multi-alert)",
@@ -322,7 +310,7 @@ def _soften_overclaims(md: str, inventory: EvidenceInventory) -> str:
     if not inventory.has_process_evidence:
         out = re.sub(
             r"(?i)successful(ly)? (exploitation|privilege escalation|uac bypass)",
-            "suspected UAC bypass indicator (execution unconfirmed)",
+            "suspected UAC bypass indicator (execution unconfirmed)" if inventory.uac_context else "unverified execution",
             out,
         )
         out = re.sub(
@@ -363,18 +351,15 @@ def _appendix(checks: list[ClaimCheck], inventory: EvidenceInventory) -> str:
     for c in checks:
         note = (c.note or "").replace("|", "/")
         rows.append(f"| {c.claim} | {c.evidence} | {c.status} | {note} |")
-    stages = [
-        "",
-        "### Investigation stage gates",
-        "",
-        "| Stage | Status |",
-        "|-------|--------|",
-        f"| UAC_BYPASS_INDICATOR_DETECTED | "
-        f"{'yes' if inventory.uac_context else 'n/a'} |",
-        f"| UAC_BYPASS_EXECUTION_CONFIRMED | "
-        f"{'yes' if inventory.has_process_evidence else 'no'} |",
-        f"| PRIVILEGE_ESCALATION_CONFIRMED | "
-        f"{'yes' if inventory.has_process_evidence and inventory.has_integrity_evidence else 'no'} |",
+    stages = []
+    if inventory.uac_context:
+        stages.extend([
+            "", "### Investigation stage gates", "", "| Stage | Status |", "|-------|--------|",
+            "| UAC_BYPASS_INDICATOR_DETECTED | yes |",
+            "| UAC_BYPASS_EXECUTION_CONFIRMED | unverified |",
+            "| PRIVILEGE_ESCALATION_CONFIRMED | unverified |",
+        ])
+    stages += [
         "",
         "### Confidence breakdown (qualitative)",
         "",
@@ -436,12 +421,6 @@ def report_writer_guardrails(inventory: EvidenceInventory) -> str:
         "1. Separate Facts (from case data) vs Assessment (inference) vs Recommendations.",
         "2. Never claim successful privilege escalation, persistence, lateral movement,",
         "   or data exfiltration without process/network evidence in the case payload.",
-        "3. Registry Open\\command / DelegateExecute artefacts are UAC-bypass INDICATORS,",
-        "   not proof of elevated execution.",
-        "4. Windows binaries fodhelper.exe / computerdefaults.exe / sdclt.exe are LOLbins,",
-        "   not confirmed IOCs by path alone — label as observables unless hashed/malicious.",
-        "5. If no hostname/user/IP is present, blast radius = Unknown (not all Windows endpoints).",
-        "6. MITRE: Windows UAC bypass maps to T1548.002 — NEVER T1548.001 (setuid/setgid).",
         "7. Do not call a single-alert case an attack campaign without multi-alert evidence.",
         "8. Historical similarity: only cite cases with similarity ≥ 0.25; if top=0.00 write",
         "   'No meaningful historical similarity found.'",
@@ -451,4 +430,13 @@ def report_writer_guardrails(inventory: EvidenceInventory) -> str:
         f"has_host={inventory.has_host}; process_evidence={inventory.has_process_evidence}; "
         f"similar_above_floor={inventory.similar_case_count}; top_sim={inventory.similar_top_score:.2f}.",
     ]
+    if inventory.uac_context:
+        lines.extend([
+            "3. Registry Open\\command / DelegateExecute artefacts are UAC-bypass INDICATORS,",
+            "   not proof of elevated execution.",
+            "4. Windows binaries fodhelper.exe / computerdefaults.exe / sdclt.exe are LOLbins,",
+            "   not confirmed IOCs by path alone — label as observables unless hashed/malicious.",
+            "5. If no hostname/user/IP is present, blast radius = Unknown (not all Windows endpoints).",
+            "6. MITRE: Windows UAC bypass maps to T1548.002 — NEVER T1548.001 (setuid/setgid).",
+        ])
     return "\n".join(lines)

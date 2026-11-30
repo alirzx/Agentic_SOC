@@ -12,7 +12,7 @@ import httpx
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 from openai import APIError
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.investigator.prompt_sanitizer import sanitize_text, sanitize_value, wrap_untrusted
 from app.investigator.tools import extract_iocs
@@ -295,7 +295,13 @@ async def choose(state, session):
         llm, [SystemMessage(content=guidance), HumanMessage(content=content)],
         admit_provider_call=session.model_budget.guard(final=False),
     )
+    if (getattr(response, "response_metadata", None) or {}).get("finish_reason") in {"length", "max_tokens"}:
+        raise PlannerTruncated()
     return response.content
+
+
+class PlannerTruncated(ValueError):
+    """Provider stopped at its completion limit."""
 
 
 class ReasoningStep(BaseModel):
@@ -425,6 +431,9 @@ async def reason(state, session, registry, assess, planner=choose):
             "assessment_status": assessment_status,
             "provider_calls": session.model_budget.provider_calls,
             "reserved_tokens_charged": session.model_budget.tokens,
+            "admitted_tokens": session.model_budget.admitted_tokens,
+            "reported_tokens": session.model_budget.reported_tokens,
+            "reported_calls": session.model_budget.reported_calls,
             "estimated_cost_usd": session.model_budget.estimated_cost,
         }
 
@@ -475,12 +484,19 @@ async def reason(state, session, registry, assess, planner=choose):
                     if step.tool not in SCHEMAS:
                         raise ValueError("unknown tool")
                     output = await explore(step.tool, step.arguments)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError) as exc:
+                    category = "invalid_action_use_schema"
+                    if isinstance(exc, PlannerTruncated):
+                        category = "planner_output_truncated"
+                    elif isinstance(exc, ValidationError):
+                        category = "malformed_json" if any(
+                            e["type"] == "json_invalid" for e in exc.errors(include_input=False)
+                        ) else "invalid_reasoning_schema"
+                    session.evidence.append({"tool": "planner", "status": category})
                     if not repair_available:
                         outcome = "invalid_reasoning_step"
                         break
                     repair_available = False
-                    session.evidence.append({"tool": "planner", "status": "invalid_action_use_schema"})
                     continue
                 if step.objective_id:
                     session.objectives[step.objective_id] = {

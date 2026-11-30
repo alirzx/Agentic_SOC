@@ -69,3 +69,32 @@ async def test_repeated_flush_keeps_original_call_id(monkeypatch):
     original, additional = json.loads(second.args[3])
     assert [original] == json.loads(first.args[3])
     assert additional["call_id"] != original["call_id"]
+
+
+@pytest.mark.parametrize("content", ["hello", "هشدار", '{"facts":["α","α"]}'])
+def test_recon_reconciles_reliable_usage_once(content):
+    from types import SimpleNamespace
+    from app.integrations.tkg.budget import ModelBudget
+    from app.integrations.tkg.tools import Limits
+
+    budget = ModelBudget(Limits(max_cost_usd=1))
+    reconcile = budget.admit("gpt-4o-mini", [SimpleNamespace(content=content)], final=True)
+    reserved = budget.tokens
+    reconcile(SimpleNamespace(usage_metadata={"input_tokens": 3}))
+    assert budget.tokens == reserved == budget.admitted_tokens
+    response = SimpleNamespace(usage_metadata={"input_tokens": 3, "output_tokens": 8, "total_tokens": 11,
+                                                "output_token_details": {"reasoning": 5}})
+    reconcile(response)
+    reconcile(response)
+    assert budget.tokens == budget.reported_tokens == 11
+    assert budget.provider_calls == budget.reported_calls == 1
+
+
+def test_startup_rejects_invalid_enabled_recon(monkeypatch):
+    from app.integrations.tkg.tools import validate_recon_configuration
+    monkeypatch.setenv("AISOC_TKG_RECON_TIMEOUT_SECONDS", "480")
+    monkeypatch.setenv("AISOC_TKG_RECON_ENABLED", "false")
+    validate_recon_configuration()
+    monkeypatch.setenv("AISOC_TKG_RECON_ENABLED", "true")
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        validate_recon_configuration()

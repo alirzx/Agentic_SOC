@@ -36,7 +36,7 @@ router = APIRouter(prefix="/api/v1", tags=["investigations"])
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-_REALTIME_URL = os.environ.get("REALTIME_URL", "http://realtime:8086")
+_REALTIME_URL = os.environ.get("REALTIME_URL", "http://realtime:4000")
 _INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "")
 
 # ---------------------------------------------------------------------------
@@ -139,9 +139,10 @@ async def _emit_event(run_id: str, tenant_id: str, event: dict[str, Any]) -> Non
     }
     try:
         async with httpx.AsyncClient(timeout=2.0) as client:
-            await client.post(url, json=payload, headers=headers)
+            response = await client.post(url, json=payload, headers=headers)
+            response.raise_for_status()
     except Exception as exc:  # noqa: BLE001
-        logger.debug("realtime_emit_skipped", error_category=type(exc).__name__)
+        logger.warning("realtime_emit_skipped", error_category=type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +234,9 @@ async def _run_and_store(run_id: str, case_id: str, req: InvestigateRequest) -> 
                     },
                 )
 
+    except asyncio.CancelledError:
+        await run_store.mutate_run(run_id, status="cancelled")
+        raise
     except Exception as exc:  # noqa: BLE001
         err_msg = _safe_error_message(exc) or "Investigation failed"
         logger.error(

@@ -17,6 +17,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { useTenant } from '@/components/layout/TenantProvider';
 import { useSearchParams } from 'next/navigation';
 import useSWR from 'swr';
 import { clsx } from 'clsx';
@@ -225,6 +226,11 @@ function TaskRow({ task, onChangeStatus }: TaskRowProps) {
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 export function CaseWorkspace({ caseId }: { caseId: string }) {
+  const workspace = useTenant().current?.id;
+  return <ScopedCaseWorkspace key={workspace + '/' + caseId} caseId={caseId} workspace={workspace} />;
+}
+
+function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?: string }) {
   // Honor `?tab=…` so the hosted demo deeplink
   // (`/cases/INC-RT-001?tab=ledger`) lands visitors directly on the live
   // agent decision feed for the LockBit 3.0 ransomware showcase. Falls back
@@ -236,7 +242,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
   }, [searchParams]);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialTab);
   const { data, error, isLoading, mutate } = useSWR<Case>(
-    ['case', caseId],
+    ['case', workspace, caseId],
     () => casesApi.get(caseId),
     { revalidateOnFocus: false, shouldRetryOnError: false },
   );
@@ -247,7 +253,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
   // transitions, comments, tasks and linked alerts. The case payload carries no
   // timeline of its own, so the timeline remains tenant-scoped and live.
   const { data: timelineData, mutate: mutateTimeline } = useSWR<{ events: CaseTimelineEvent[] }>(
-    caseRecord ? ['case-timeline', caseRecord.id || caseId] : null,
+    caseRecord ? ['case-timeline', workspace, caseRecord.id || caseId] : null,
     () => casesApi.getTimeline(caseRecord?.id || caseId),
     { revalidateOnFocus: false, shouldRetryOnError: false },
   );
@@ -255,7 +261,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
   // Linked alerts with title / severity / verdict / time. Same tenant-scoped
   // source the header's linked-alert count comes from.
   const { data: caseAlertsData } = useSWR<CaseAlertItem[]>(
-    caseRecord ? ['case-alerts', caseRecord.id || caseId] : null,
+    caseRecord ? ['case-alerts', workspace, caseRecord.id || caseId] : null,
     () => casesApi.getAlerts(caseRecord?.id || caseId),
     { revalidateOnFocus: false, shouldRetryOnError: false },
   );
@@ -312,6 +318,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
   const [reportMd, setReportMd] = useState<string>('');
   const [liveSteps, setLiveSteps] = useState<Array<{ kind: string; agent: string; summary: string; ts: string }>>([]);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const activeRun = useRef<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   const stopPolling = useCallback(() => {
@@ -328,7 +335,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
     }
   }, []);
 
-  useEffect(() => () => { stopPolling(); closeWs(); }, [stopPolling, closeWs]);
+  useEffect(() => () => { activeRun.current = null; stopPolling(); closeWs(); }, [stopPolling, closeWs]);
 
   /** Connect to the realtime service WebSocket for this run_id */
   const connectWs = useCallback((runId: string) => {
@@ -346,6 +353,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
         // Could not authenticate — polling fallback covers live updates.
         return;
       }
+      if (activeRun.current !== runId) return;
       const wsProto = window.location.protocol === 'https:' ? 'wss' : 'ws';
       // The Next.js dev server proxies /ws → realtime service on :8086.
       // In production, nginx handles the proxy.
@@ -358,7 +366,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
           const msg = JSON.parse(evt.data as string) as Record<string, unknown>;
           const msgRunId = msg.run_id as string | undefined;
           // Only process events for this run
-          if (msgRunId && msgRunId !== runId) return;
+          if (activeRun.current !== runId || msgRunId !== runId) return;
 
           if (msg.type === 'agent.event') {
             const kind = (msg.kind ?? '') as string;
@@ -368,35 +376,14 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
 
             setLiveSteps((prev) => [...prev, { kind, agent, summary, ts }]);
 
-            if (kind === 'completed') {
-              setInvestigationStatus('completed');
-              setInvestigating(false);
-              toast.success('Investigation complete — report ready');
-              casesApi
-                .getInvestigationReportMarkdown(caseId, runId)
-                .then((md) => {
-                  if (md) setReportMd(md);
-                })
-                .catch(() => {
-                  /* fall back to auto case report.md in ReportPanel */
-                });
-              casesApi.getInvestigation(caseId, runId)
-                .then((inv) => setInvestigationData(inv as Record<string, unknown>))
-                .catch(() => { /* best-effort */ });
-              closeWs();
-            } else if (kind === 'error') {
-              setInvestigationStatus('failed');
-              setInvestigating(false);
-              toast.error(`Investigation failed: ${summary}`);
-              closeWs();
-            }
+            // Poll the run document for terminal state and the persisted report.
           }
         } catch { /* ignore parse errors */ }
       };
       ws.onerror = () => {
         // Fall back to polling if WebSocket fails
         ws.close();
-        wsRef.current = null;
+        if (wsRef.current === ws) wsRef.current = null;
       };
       } catch {
         // WebSocket not available — polling fallback is already running
@@ -405,13 +392,21 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
   }, [caseId, closeWs]);
 
   const startInvestigation = useCallback(async () => {
-    if (!caseRecord || investigating) return;
+    if (!caseRecord || investigating || activeRun.current === 'starting') return;
+    activeRun.current = 'starting';
+    stopPolling();
+    closeWs();
+    setInvestigationRunId(null);
+    setInvestigationData(null);
+    setReportMd('');
     setInvestigating(true);
     setInvestigationStatus('starting');
     setLiveSteps([]);
     setActiveTab('investigation');
     try {
       const result = await casesApi.investigate(caseId, caseRecord.description ?? caseRecord.title);
+      if (activeRun.current !== 'starting') return;
+      activeRun.current = result.run_id;
       setInvestigationRunId(result.run_id);
       setInvestigationStatus('running');
       toast.success('Agent investigation started');
@@ -420,12 +415,17 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
       connectWs(result.run_id);
 
       // Polling as a reliable fallback / data sync
+      let reading = false;
       pollRef.current = setInterval(async () => {
+        if (reading || activeRun.current !== result.run_id) return;
+        reading = true;
         try {
           const inv = await casesApi.getInvestigation(caseId, result.run_id);
+          if (activeRun.current !== result.run_id) return;
           setInvestigationData(inv as Record<string, unknown>);
           setInvestigationStatus(inv.status);
-          if (inv.status === 'completed' || inv.status === 'failed') {
+          if (['completed', 'failed', 'cancelled'].includes(inv.status)) {
+            closeWs();
             stopPolling();
             setInvestigating(false);
             if (inv.status === 'completed') {
@@ -435,25 +435,29 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
                   caseId,
                   result.run_id,
                 );
-                if (md) setReportMd(md);
+                if (activeRun.current === result.run_id && md) setReportMd(md);
               } catch {
                 /* fall back to auto case report.md in ReportPanel */
               }
-            } else {
+            } else if (inv.status === 'failed') {
               toast.error(`Investigation failed: ${inv.error ?? 'unknown error'}`);
             }
           }
         } catch {
-          // swallow transient errors
+          // Retry the same run after transient transport failures.
+        } finally {
+          reading = false;
         }
       }, 5000);
     } catch (e: unknown) {
       const message = e instanceof Error ? e.message : 'Backend offline';
+      if (activeRun.current !== 'starting') return;
+      activeRun.current = null;
       toast.error(`Investigation unavailable (${message})`);
       setInvestigationStatus('failed');
       setInvestigating(false);
     }
-  }, [caseRecord, caseId, investigating, stopPolling, connectWs]);
+  }, [caseRecord, caseId, investigating, stopPolling, closeWs, connectWs]);
 
   // ─── Local mutations (optimistic) ──────────────────────────────────────────
 

@@ -239,6 +239,8 @@ services:
       DATABASE_URL: postgresql+asyncpg://aisoc:aisoc_dev_secret@postgres:5432/aisoc
       REDIS_URL: redis://:redis_dev_secret@redis:6379/4
       CORE_API_URL: http://api:8000
+      REALTIME_URL: ${REALTIME_URL:-http://realtime:4000}
+      INTERNAL_TOKEN: ${REALTIME_INTERNAL_TOKEN:-}
       # Phase B1 — auto-triage every fused alert off the Kafka stream.
       # Without these, funnel stages stay stuck at `ingested`.
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
@@ -340,6 +342,7 @@ services:
       REDIS_URL: redis://:redis_dev_secret@redis:6379
       REDIS_PASSWORD: redis_dev_secret
       PORT: 4000
+      INTERNAL_TOKEN: ${REALTIME_INTERNAL_TOKEN:-}
     networks:
       - aisoc-demo
     restart: unless-stopped

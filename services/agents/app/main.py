@@ -42,7 +42,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Privacy is a provider-egress security boundary. An explicitly enabled
     # but incomplete remote configuration must stop startup, never degrade to
     # an unprotected provider call.
+    from app.integrations.tkg.tools import validate_recon_configuration
+
     validate_privacy_configuration()
+    validate_recon_configuration()
     # Seed playbook store with default templates
     try:
         store = PlaybookStore.default()

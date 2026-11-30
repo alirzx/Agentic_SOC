@@ -3782,7 +3782,7 @@ export const threatIntelApi = {
 export interface AgentInvestigation {
   id: string;
   alertId: string;
-  status: 'pending' | 'running' | 'completed' | 'failed';
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
   findings?: string;
   recommendations?: string[];
   actions?: Array<{ type: string; target: string; status: string }>;

@@ -109,24 +109,24 @@ def _map_recommendations(responder: dict[str, Any]) -> list[str]:
         text = str(step).strip()
         if text and text not in out:
             out.append(text)
-    return out[:20]
+    unique = {}
+    for recommendation in out:
+        unique.setdefault(" ".join(recommendation.split()).casefold(), recommendation)
+    return list(unique.values())[:20]
 
 
 def _map_actions(responder: dict[str, Any]) -> list[AgentActionOut]:
-    actions: list[AgentActionOut] = []
+    proposals = {}
     for item in responder.get("recommended_actions") or []:
         if not isinstance(item, dict):
             continue
-        action_type = str(item.get("action") or item.get("type") or "investigate").strip()
-        target = str(item.get("target") or item.get("rationale") or "alert").strip()
-        actions.append(
-            AgentActionOut(
-                type=action_type[:120],
-                target=target[:200],
-                status="proposed",
-            )
-        )
-    return actions[:15]
+        name, target = item.get("action") or item.get("type"), item.get("target")
+        if not isinstance(name, str) or not isinstance(target, str):
+            continue
+        name, target = name.strip(), target.strip()
+        if 0 < len(name) <= 120 and 0 < len(target) <= 200:
+            proposals.setdefault((name.casefold(), target), AgentActionOut(type=name, target=target, status="proposed"))
+    return list(proposals.values())[:15]
 
 
 def _findings_markdown(state: Any) -> str:
@@ -174,7 +174,7 @@ async def _run_investigation(
             run_id=run_uuid,
         )
         completed_at = datetime.now(UTC).isoformat()
-        status = state.status if state.status in ("completed", "failed", "running") else "completed"
+        status = state.status if state.status in ("completed", "failed", "cancelled", "running") else "completed"
         if state.error and status != "failed":
             status = "failed"
         responder = state.responder.model_dump(mode="json") if state.responder else {}
@@ -184,7 +184,7 @@ async def _run_investigation(
             status=status,
             findings=_findings_markdown(state) if status != "failed" else "Investigation failed",
             recommendations=_map_recommendations(responder) if status != "failed" else [],
-            actions=_map_actions(responder) if status != "failed" else [],
+            actions=_map_actions(responder) if status == "completed" else [],
             startedAt=started_at,
             completedAt=completed_at,
             model=model_name,
@@ -199,6 +199,9 @@ async def _run_investigation(
             findings_len=len(result.findings or ""),
             recommendations=len(result.recommendations or []),
         )
+    except asyncio.CancelledError:
+        await run_store.mutate_run(run_id, status="cancelled", completedAt=datetime.now(UTC).isoformat())
+        raise
     except Exception as exc:  # noqa: BLE001 - persist a sanitized failure for polling
         completed_at = datetime.now(UTC).isoformat()
         logger.error("alert_investigate.failed", run_id=run_id, alert_id=alert_id, error_category=type(exc).__name__)

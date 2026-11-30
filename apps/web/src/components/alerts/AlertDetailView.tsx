@@ -1,5 +1,6 @@
 'use client';
 
+import { useTenant } from '@/components/layout/TenantProvider';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import useSWR from 'swr';
 import Link from 'next/link';
@@ -740,13 +741,28 @@ function AlertIncidentReportPanel({
 // ─── AI Investigation Panel ───────────────────────────────────────────────────
 
 function AIInvestigation({ alertId }: { alertId: string }) {
+  const workspace = useTenant().current?.id;
+  return workspace ? <InvestigationForAlert key={`${workspace}/${alertId}`} alertId={alertId} /> : null;
+}
+
+function InvestigationForAlert({ alertId }: { alertId: string }) {
   const [investigation, setInvestigation] = useState<AgentInvestigation | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const generation = useRef(0);
+  const busy = useRef(false);
+  useEffect(() => () => { generation.current++; }, []);
   const startInvestigation = async () => {
+    if (busy.current) return;
+    busy.current = true;
+    const active = ++generation.current;
     setIsRunning(true);
     setElapsedSec(0);
-    const tick = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
+    const launchedAt = Date.now();
+    const tick = window.setInterval(() => {
+      if (active !== generation.current) window.clearInterval(tick);
+      else setElapsedSec(Math.floor((Date.now() - launchedAt) / 1000));
+    }, 1000);
     // Optimistic running card so the panel is not blank while POST round-trips.
     setInvestigation({
       id: 'pending',
@@ -758,6 +774,7 @@ function AIInvestigation({ alertId }: { alertId: string }) {
     });
     try {
       const started = await agentsApi.investigate(alertId);
+      if (active !== generation.current) return;
       setInvestigation(started);
       const relatedCount = started.pivot?.related_count ?? Math.max(0, (started.relatedAlertIds?.length ?? 1) - 1);
       if (started.caseId && relatedCount > 0) {
@@ -769,6 +786,7 @@ function AIInvestigation({ alertId }: { alertId: string }) {
           `Tier-2 IP: src=${(started.pivot.src_ips || []).join(',') || '—'} · dest=${(started.pivot.dest_ips || []).join(',') || '—'}`,
         );
       }
+      if (started.status === 'cancelled') return;
       if (started.status === 'completed' || started.status === 'failed') {
         if (started.status === 'failed') {
           toast.error(started.error || 'Investigation failed');
@@ -784,17 +802,21 @@ function AIInvestigation({ alertId }: { alertId: string }) {
         }
         return;
       }
-      // Live LLM path: recon+forensic+responder+report often takes 90–180s.
-      const deadline = Date.now() + 300_000;
       let latest = started;
-      while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 2500));
-        latest = await agentsApi.getInvestigation(started.id);
-        setInvestigation(latest);
-        if (latest.status === 'completed' || latest.status === 'failed') {
-          break;
+      while (latest.status === 'pending' || latest.status === 'running') {
+        await new Promise((resolve) => setTimeout(resolve, Date.now() - launchedAt < 300_000 ? 2500 : 15000));
+        if (active !== generation.current) return;
+        try {
+          latest = await agentsApi.getInvestigation(started.id);
+        } catch (error) {
+          const status = (error as {status?: number}).status;
+          if (status === 401 || status === 403 || status === 404) throw error;
+          continue;
         }
+        if (active !== generation.current) return;
+        setInvestigation(latest);
       }
+      if (latest.status === 'cancelled') return;
       if (latest.status === 'failed') {
         toast.error(latest.error || 'Investigation failed');
       } else if (latest.status !== 'completed') {
@@ -810,6 +832,7 @@ function AIInvestigation({ alertId }: { alertId: string }) {
         }
       }
     } catch (err) {
+      if (active !== generation.current) return;
       setInvestigation(null);
       toast.error(
         err instanceof Error
@@ -818,7 +841,8 @@ function AIInvestigation({ alertId }: { alertId: string }) {
       );
     } finally {
       window.clearInterval(tick);
-      setIsRunning(false);
+      busy.current = false;
+      if (active === generation.current) setIsRunning(false);
     }
   };
 
@@ -886,7 +910,7 @@ function AIInvestigation({ alertId }: { alertId: string }) {
       {investigation.recommendations && investigation.recommendations.length > 0 && (
         <div className="space-y-2">
           <p className="text-xs font-medium text-gray-400">Recommended Actions</p>
-          {investigation.recommendations.map((rec, i) => (
+          {investigation.recommendations.filter((rec) => !investigation.actions?.some((action) => action.type === rec)).map((rec, i) => (
             <div key={i} className="flex items-start gap-2 text-xs text-gray-300">
               <span className="text-brand-400 shrink-0 mt-0.5">→</span>
               {rec}
@@ -898,7 +922,7 @@ function AIInvestigation({ alertId }: { alertId: string }) {
       {/* Actions */}
       {investigation.actions && investigation.actions.length > 0 && (
         <div className="space-y-2 min-w-0">
-          <p className="text-xs font-medium text-gray-400">Automated Actions Available</p>
+          <p className="text-xs font-medium text-gray-400">Proposed actions for analyst review</p>
           {investigation.actions.map((action, i) => (
             <div
               key={i}
@@ -915,12 +939,6 @@ function AIInvestigation({ alertId }: { alertId: string }) {
                   </p>
                 )}
               </div>
-              <button
-                type="button"
-                className="shrink-0 text-xs bg-brand-600/20 text-brand-400 hover:bg-brand-600/40 px-2 py-1 rounded transition-colors"
-              >
-                Execute
-              </button>
             </div>
           ))}
         </div>

@@ -19,15 +19,29 @@ Resource = Literal["case", "alert"]
 Short = Annotated[str, StringConstraints(max_length=90)]
 
 
+class PipelineRow(BaseModel):
+    alert_id: UUID
+    binding_id: UUID
+    state: Short
+    attempts: int | None = None
+    receipt_status: Short | None = None
+    error_code: Short | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
 class Coverage(BaseModel):
     alerts: int
     eligible_alerts: int
+    missing_deliveries: int = 0
     configured_bindings: int
     enabled_bindings: int
     covered_bindings: int
     delivery_counts: dict[str, int]
     accepted_receipts: int
     recoverable_receipts: int
+    last_materialized: datetime | None = None
+    pipeline: list[PipelineRow] = Field(default_factory=list, max_length=50)
     last_updated: datetime | None
 
 
@@ -89,6 +103,9 @@ class History(BaseModel):
     planner_attempts: int | None = None
     preflight_tool_calls: int | None = None
     assessment_status: Short | None = None
+    admitted_tokens: int | None = None
+    reported_tokens: int | None = None
+    reported_calls: int | None = None
     reserved_tokens_charged: int | None = None
     estimated_cost_usd: float | None = None
     tools: list[ToolOutcome] = Field(default_factory=list, max_length=25)
@@ -101,6 +118,7 @@ class History(BaseModel):
 
 class RunHistory(BaseModel):
     run_id: UUID
+    history_state: Literal["available", "pending", "unavailable", "absent"]
     run_status: str
     started_at: datetime
     history: History | None = None
@@ -136,24 +154,41 @@ async def _coverage(db, user, kind: Resource, resource_id):
     result = await db.execute(text(f"""
         WITH members AS ({_MEMBERS[kind]}),
         owned_bindings AS (
-            SELECT id,connector_id FROM workspace_tkg_bindings
+            SELECT id,connector_id,auto_ingest FROM workspace_tkg_bindings
             WHERE tenant_id=:tenant AND enabled AND source_system='splunk'
+        ), eligible AS (
+            SELECT m.id AS alert_id,b.id AS binding_id FROM members m
+            JOIN owned_bindings b ON b.connector_id=m.connector_id
+            WHERE m.connector_type='splunk' AND b.auto_ingest
         ), deliveries AS (
-            SELECT d.state,d.updated_at,d.receipt_id,d.receipt_delivery_state
-            FROM tkg_alert_deliveries d JOIN members m ON m.id=d.alert_row_id
+            SELECT d.alert_row_id,d.binding_id,d.state,d.updated_at,d.created_at,d.attempts,d.receipt_id,d.receipt_delivery_state,
+                CASE WHEN d.receipt_status IN ('submitted','accepted','duplicate','failed') THEN d.receipt_status END AS receipt_status,
+                CASE WHEN d.error_code IN ('preview_http_422','ingest_http_422','http_422','invalid_receipt',
+                    'attempts_exhausted','unsupported_profile','malformed_json','missing_source_identity',
+                    'missing_or_invalid_source_time','no_event_information','preview_scope_or_identity_mismatch')
+                    THEN d.error_code WHEN d.error_code IS NOT NULL THEN 'delivery_error' END AS error_code
+            FROM tkg_alert_deliveries d JOIN eligible e ON (e.alert_id,e.binding_id)=(d.alert_row_id,d.binding_id)
             WHERE d.tenant_id=:tenant
+        ), sample AS (
+            SELECT e.alert_id,e.binding_id,coalesce(d.state,'missing') AS state,d.attempts,d.receipt_status,
+                   d.error_code,d.created_at,d.updated_at
+            FROM eligible e LEFT JOIN deliveries d ON (d.alert_row_id,d.binding_id)=(e.alert_id,e.binding_id)
+            ORDER BY d.updated_at DESC NULLS LAST,e.alert_id,e.binding_id LIMIT 50
         ), totals AS (SELECT state,count(*) AS n FROM deliveries GROUP BY state)
         SELECT (SELECT count(*) FROM members) AS alerts,
-            (SELECT count(*) FROM members m WHERE m.connector_type='splunk' AND EXISTS (SELECT 1 FROM owned_bindings b
-                                                          WHERE b.connector_id=m.connector_id)) AS eligible_alerts,
+            (SELECT count(DISTINCT alert_id) FROM eligible) AS eligible_alerts,
+            (SELECT count(*) FROM eligible e WHERE NOT EXISTS (
+                SELECT 1 FROM deliveries d WHERE (d.alert_row_id,d.binding_id)=(e.alert_id,e.binding_id)
+            )) AS missing_deliveries,
             (SELECT count(*) FROM workspace_tkg_bindings WHERE tenant_id=:tenant AND source_system='splunk') AS configured_bindings,
             (SELECT count(*) FROM owned_bindings) AS enabled_bindings,
-            (SELECT count(*) FROM owned_bindings b WHERE EXISTS (SELECT 1 FROM members m
-                                                                 WHERE m.connector_id=b.connector_id)) AS covered_bindings,
+            (SELECT count(DISTINCT binding_id) FROM eligible) AS covered_bindings,
             coalesce((SELECT jsonb_object_agg(state,n) FROM totals),'{{}}'::jsonb) AS delivery_counts,
             (SELECT count(*) FROM deliveries WHERE receipt_id IS NOT NULL) AS accepted_receipts,
             (SELECT count(*) FROM deliveries WHERE state='pending_materialization'
               AND receipt_delivery_state IN ('failed_recoverable','retryable_failure')) AS recoverable_receipts,
+            (SELECT max(updated_at) FROM deliveries WHERE state='bound') AS last_materialized,
+            coalesce((SELECT jsonb_agg(to_jsonb(sample) ORDER BY updated_at DESC NULLS LAST,alert_id,binding_id) FROM sample),'[]'::jsonb) AS pipeline,
             (SELECT max(updated_at) FROM deliveries) AS last_updated
     """), {"tenant": tenant, "id": resource_id})
     return Coverage.model_validate(dict(result.mappings().one()))
@@ -179,17 +214,20 @@ async def run_history(run_id: UUID, resource_id: UUID, kind: Resource, db: Tenan
         raise HTTPException(404, "Investigation run not found")
     result = await db.execute(select(InvestigationEvent.payload["tkg_history_v1"]).where(
         InvestigationEvent.run_id == run_id, InvestigationEvent.tenant_id == tenant,
+        InvestigationEvent.payload.op("?")("tkg_history_v1"),
         InvestigationEvent.kind == "recon", InvestigationEvent.agent == "ReconAgent",
     ).order_by(InvestigationEvent.seq.desc()).limit(1))
     entry = result.scalar_one_or_none()
     history = None
+    state = "pending" if run.status in {"running", "pending"} else "absent"
     if isinstance(entry, dict):
         if entry.get("resource_kind") != kind or entry.get("resource_id") != str(resource_id):
             raise HTTPException(404, "Investigation run not found")
         try:
             history = History.model_validate(entry.get("history"))
+            state = "available"
         except ValidationError:
-            pass  # Unreadable historical projections are unavailable to the browser.
+            state = "unavailable"
     elif kind == "alert" and run.case_id != resource_id:
         raise HTTPException(404, "Investigation run not found")
-    return RunHistory(run_id=run.id, run_status=run.status, started_at=run.started_at, history=history)
+    return RunHistory(run_id=run.id, run_status=run.status, history_state=state, started_at=run.started_at, history=history)

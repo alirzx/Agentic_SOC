@@ -50,7 +50,7 @@ def history_for_ledger(state):
         "history": {
             **{key: history[key] for key in (
                 "profile", "historical_status", "stop_reason", "coverage", "tool_calls", "tool_requests",
-                "llm_calls", "provider_calls", "reserved_tokens_charged", "estimated_cost_usd", "limits",
+                "llm_calls", "provider_calls", "admitted_tokens", "reported_tokens", "reported_calls", "reserved_tokens_charged", "estimated_cost_usd", "limits",
                 "planner_attempts", "preflight_tool_calls", "assessment_status",
             ) if key in history},
             "tools": evidence, "facts": list(facts.values()), "entities": list(entities.values())[:25],

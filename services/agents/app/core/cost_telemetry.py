@@ -72,14 +72,26 @@ _PRICING: dict[str, tuple[float, float]] = {
 _DEFAULT_PRICE = (0.001, 0.002)
 
 
-def model_token_prices(model: str) -> tuple[float, float] | None:
-    """Known per-thousand input and output prices for admission estimates."""
-    return _PRICING.get(model.lower())
+def model_token_prices(model: str, fallback=None) -> tuple[float, float] | None:
+    """Resolve locally estimated USD per thousand input and output tokens."""
+    known = _PRICING.get(model.lower())
+    if known:
+        return known
+    if fallback is None:
+        fallback = tuple(os.getenv(f"AISOC_TKG_RECON_UNKNOWN_{side}_USD_PER_1K") for side in ("INPUT", "OUTPUT"))
+    try:
+        input_rate, output_rate = map(float, fallback)
+    except (TypeError, ValueError):
+        return None
+    return (input_rate, output_rate) if 0 < input_rate <= 1 and 0 < output_rate <= 1 else None
+
+
+def estimated_charge(prices, prompt_tokens, completion_tokens) -> Decimal:
+    return (prompt_tokens * Decimal(str(prices[0])) + completion_tokens * Decimal(str(prices[1]))) / 1000
 
 
 def _estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
-    in_price, out_price = model_token_prices(model) or _DEFAULT_PRICE
-    return float((prompt_tokens * Decimal(str(in_price)) + completion_tokens * Decimal(str(out_price))) / 1000)
+    return float(estimated_charge(model_token_prices(model) or _DEFAULT_PRICE, prompt_tokens, completion_tokens))
 
 
 # ---------------------------------------------------------------------------
