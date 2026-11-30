@@ -79,3 +79,40 @@ async def test_legacy_case_proxy_refuses_a_run_from_another_case(monkeypatch):
         await cases.case_investigation_run(str(case_id), str(run_id), owner, db)
     assert denied.value.status_code == 404
     proxy.assert_awaited_once_with("GET", f"/api/v1/investigations/{run_id}", tenant_id=owner.tenant_id)
+
+
+@pytest.mark.asyncio
+async def test_invalid_scoped_history_is_unavailable(monkeypatch):
+    owner, case, run_id = user(), uuid4(), uuid4()
+    monkeypatch.setattr(tkg_knowledge, "_fetch_run", AsyncMock(return_value=SimpleNamespace(
+        id=run_id, case_id=case, started_at=datetime.now(UTC), status="completed",
+    )))
+    entry = {"resource_kind": "case", "resource_id": str(case), "history": {"profile": "invalid"}}
+    db = SimpleNamespace(execute=AsyncMock(side_effect=[response(1), response(entry)]))
+    result = await tkg_knowledge.run_history(run_id, case, "case", db, owner)
+    assert result.history_state == "unavailable" and result.history is None
+
+
+@pytest.mark.asyncio
+async def test_alert_pivot_run_has_pending_history_before_projection(monkeypatch):
+    owner, alert, case, run_id = user(), uuid4(), uuid4(), uuid4()
+    monkeypatch.setattr(tkg_knowledge, "_fetch_run", AsyncMock(return_value=SimpleNamespace(
+        id=run_id, case_id=case, raw_alert={"id": str(alert)}, started_at=datetime.now(UTC), status="running",
+    )))
+    db = SimpleNamespace(execute=AsyncMock(side_effect=[response(1), response(None)]))
+    current = await tkg_knowledge.run_history(run_id, alert, "alert", db, owner)
+    assert current.history_state == "pending"
+    db.execute.side_effect = [response(1), response(None)]
+    with pytest.raises(HTTPException) as denied:
+        await tkg_knowledge.run_history(run_id, uuid4(), "alert", db, owner)
+    assert denied.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_polling_settings_are_scoped_and_bounded(monkeypatch):
+    monkeypatch.setenv("AISOC_INVESTIGATION_POLL_INTERVAL_MS", "10000")
+    monkeypatch.setenv("AISOC_INVESTIGATION_POLL_SLOW_INTERVAL_MS", "5000")
+    assert (await tkg_knowledge.investigation_polling_settings(user()))["slow_interval_ms"] == 10000
+    with pytest.raises(HTTPException) as denied:
+        await tkg_knowledge.investigation_polling_settings(user(explicit=False))
+    assert denied.value.status_code == 403

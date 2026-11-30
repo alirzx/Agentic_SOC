@@ -74,3 +74,41 @@ async def test_a_slow_poll_wave_cannot_reclaim_an_already_seen_row(monkeypatch):
     monkeypatch.setattr(reconcile, "fetch_status", poll)
     await reconcile.reconcile_batch(DuePool(), None, reconcile.Settings())
     assert seen == [row["id"] for row in due]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejected_stage", ["preview", "ingest"])
+async def test_worker_quarantines_422_by_stage_without_retaining_body(monkeypatch, rejected_stage):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    from uuid import uuid4
+    from app.services.tkg import worker
+
+    frozen = b'{"record":{}}'
+    conn = SimpleNamespace(
+        transaction=MagicMock(return_value=AsyncMock()),
+        fetchrow=AsyncMock(return_value={
+            "delivery": uuid4(), "tenant_id": uuid4(), "alert_row_id": uuid4(), "attempts": 0, "payload": frozen,
+        }),
+        execute=AsyncMock(return_value="UPDATE 1"),
+        fetchval=AsyncMock(return_value=True),
+    )
+    binding = SimpleNamespace(origin=lambda: "https://fixture.invalid", credential=lambda _: "fixture", source_id=uuid4(), tenant_id=uuid4())
+    monkeypatch.setattr(worker.Binding, "from_row", lambda *_: binding)
+    monkeypatch.setattr(worker, "validate_preview", lambda *_: None)
+    calls = []
+
+    def serve(request):
+        stage = request.url.path.split("/")[-1]
+        calls.append(stage)
+        assert request.content == frozen
+        if stage == rejected_stage:
+            return httpx.Response(422, text="private source fields")
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http:
+        assert await worker.deliver(conn, http)
+    assert calls == (["preview"] if rejected_stage == "preview" else ["preview", "ingest"])
+    args = conn.execute.await_args.args
+    assert args[2] == "quarantined" and args[5] == f"{rejected_stage}_http_422"
+    assert "private source fields" not in repr(args)

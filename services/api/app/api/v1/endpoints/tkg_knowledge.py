@@ -6,6 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import select, text
 
 from app.api.v1.deps import AuthUser
@@ -17,6 +18,28 @@ from .investigations import _fetch_run
 router = APIRouter(tags=["tkg-knowledge"])
 Resource = Literal["case", "alert"]
 Short = Annotated[str, StringConstraints(max_length=90)]
+
+
+class InvestigationPollingSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="AISOC_INVESTIGATION_POLL_", env_ignore_empty=True)
+    interval_ms: int = Field(4000, ge=1000, le=30000)
+    slow_interval_ms: int = Field(15000, ge=5000, le=120000)
+    slow_after_ms: int = Field(300000, ge=30000, le=1800000)
+
+    @property
+    def effective_slow_interval_ms(self) -> int:
+        return max(self.interval_ms, self.slow_interval_ms)
+
+
+@router.get("/investigation-polling-settings")
+async def investigation_polling_settings(user: AuthUser) -> dict[str, int]:
+    if not user.explicit_workspace:
+        raise HTTPException(403, "Select an authorized workspace")
+    try:
+        settings = InvestigationPollingSettings()
+    except ValidationError:
+        raise HTTPException(503, "Investigation polling configuration is invalid") from None
+    return {**settings.model_dump(), "slow_interval_ms": settings.effective_slow_interval_ms}
 
 
 class PipelineRow(BaseModel):
@@ -106,6 +129,12 @@ class History(BaseModel):
     admitted_tokens: int | None = None
     reported_tokens: int | None = None
     reported_calls: int | None = None
+    reported_input_tokens: int | None = None
+    reported_output_tokens: int | None = None
+    reported_cost_usd: float | None = None
+    cost_ceiling_usd: float | None = None
+    unknown_input_usd_per_1k: float | None = None
+    unknown_output_usd_per_1k: float | None = None
     reserved_tokens_charged: int | None = None
     estimated_cost_usd: float | None = None
     tools: list[ToolOutcome] = Field(default_factory=list, max_length=25)
@@ -162,7 +191,7 @@ async def _coverage(db, user, kind: Resource, resource_id):
             WHERE m.connector_type='splunk' AND b.auto_ingest
         ), deliveries AS (
             SELECT d.alert_row_id,d.binding_id,d.state,d.updated_at,d.created_at,d.attempts,d.receipt_id,d.receipt_delivery_state,
-                CASE WHEN d.receipt_status IN ('submitted','accepted','duplicate','failed') THEN d.receipt_status END AS receipt_status,
+                CASE WHEN d.receipt_status IN ('submitted','accepted','duplicate','failed','quarantined','materialized','reconciled') THEN d.receipt_status END AS receipt_status,
                 CASE WHEN d.error_code IN ('preview_http_422','ingest_http_422','http_422','invalid_receipt',
                     'attempts_exhausted','unsupported_profile','malformed_json','missing_source_identity',
                     'missing_or_invalid_source_time','no_event_information','preview_scope_or_identity_mismatch')
@@ -228,6 +257,11 @@ async def run_history(run_id: UUID, resource_id: UUID, kind: Resource, db: Tenan
             state = "available"
         except ValidationError:
             state = "unavailable"
-    elif kind == "alert" and run.case_id != resource_id:
-        raise HTTPException(404, "Investigation run not found")
+    else:
+        raw = getattr(run, "raw_alert", None) or {}
+        alert_matches = isinstance(raw, dict) and str(resource_id) in (raw.get("id"), raw.get("alert_id"))
+        if kind == "alert" and run.case_id != resource_id and not alert_matches:
+            raise HTTPException(404, "Investigation run not found")
+        if entry is not None:
+            state = "unavailable"
     return RunHistory(run_id=run.id, run_status=run.status, history_state=state, started_at=run.started_at, history=history)
