@@ -1,4 +1,5 @@
 from pathlib import Path
+from collections import OrderedDict
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -44,7 +45,8 @@ def test_run_usage_reaches_ledger():
 @pytest.mark.asyncio
 async def test_stale_running_cache_reads_terminal_redis(monkeypatch):
     from app.api import investigation_run_store as store
-    monkeypatch.setattr(store, "_MEMORY", {"run": {"status": "running", "_tenant_owner": "a"}})
+    monkeypatch.setattr(store, "_MEMORY", OrderedDict())
+    store._remember("run", {"status": "running", "_tenant_owner": "a"})
     client = AsyncMock()
     client.get.return_value = '{"status":"completed","_tenant_owner":"a"}'
     monkeypatch.setattr(store, "_get_redis", AsyncMock(return_value=client))
@@ -169,7 +171,7 @@ async def test_launch_key_deduplicates_only_same_tenant_and_resource(monkeypatch
 
     monkeypatch.delenv("REDIS_URL", raising=False)
     monkeypatch.setattr(store, "_LAUNCH_KEYS", {})
-    monkeypatch.setattr(store, "_MEMORY", {})
+    monkeypatch.setattr(store, "_MEMORY", OrderedDict())
     nonce = uuid4()
     owner = {"_tenant_owner": "a", "status": "running"}
     winners = await asyncio.gather(
@@ -234,3 +236,26 @@ async def test_alert_ledger_recovery_keeps_originating_alert_when_run_pivots(mon
     }))
     result = await _hydrate_from_ledger(str(uuid4()))
     assert (result["alertId"], result["caseId"], result["findings"]) == (str(alert), str(case), "saved")
+
+
+@pytest.mark.asyncio
+async def test_cost_flush_only_reports_acknowledged_aggregate_persistence(monkeypatch):
+    tracker = cost_telemetry.CostTracker("run", "tenant")
+    pool = MagicMock()
+    conn = AsyncMock()
+    pool.acquire.return_value.__aenter__.return_value = conn
+    monkeypatch.setattr(cost_telemetry, "_get_pool", AsyncMock(return_value=pool))
+    logger = MagicMock()
+    monkeypatch.setattr(cost_telemetry, "logger", logger)
+
+    assert await tracker.flush() is None
+    conn.execute.assert_not_awaited()
+    tracker.record("fixture", 2, 3, 1)
+    conn.execute.side_effect = [RuntimeError("private diagnostic"), "INSERT 0 1", "INSERT 0 0"]
+    assert await tracker.flush() is False
+    assert logger.info.call_args.kwargs["aggregate_persisted"] is False
+    assert await tracker.flush() is True
+    assert await tracker.flush() is True
+    calls = conn.execute.await_args_list
+    assert calls[0].args[1:] == calls[1].args[1:] == calls[2].args[1:]
+    assert "private diagnostic" not in str(logger.warning.call_args)

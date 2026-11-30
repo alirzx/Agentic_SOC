@@ -11,10 +11,11 @@ and hydrates the in-process cache on miss so pollers survive restarts.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import hashlib
 import time
+from collections import OrderedDict
 from typing import Any
 from uuid import UUID
 
@@ -26,7 +27,7 @@ logger = structlog.get_logger()
 
 TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "closed"})
 _KEY_PREFIX = "aisoc:agents:inv_run:"
-_MEMORY: dict[str, dict[str, Any]] = {}
+_MEMORY: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 
 try:
     import redis.asyncio as aioredis  # type: ignore[import]
@@ -56,6 +57,29 @@ except ImportError:
 
 def _redis_key(run_id: str) -> str:
     return f"{_KEY_PREFIX}{run_id}"
+
+
+def _expire_cached_runs(now: float) -> None:
+    # Writes use one configured TTL and move to the end. Stage updates keep
+    # their original position and expiry, so only the oldest entries need a scan.
+    while _MEMORY:
+        _, (expires, _) = next(iter(_MEMORY.items()))
+        if expires > now:
+            return
+        _MEMORY.popitem(last=False)
+
+
+def _cached_run(run_id: str) -> dict[str, Any] | None:
+    _expire_cached_runs(time.monotonic())
+    entry = _MEMORY.get(run_id)
+    return entry[1] if entry else None
+
+
+def _remember(run_id: str, document: dict[str, Any]) -> None:
+    now = time.monotonic()
+    _expire_cached_runs(now)
+    _MEMORY[run_id] = (now + investigation_settings().run_ttl_seconds, document)
+    _MEMORY.move_to_end(run_id)
 
 
 def clear_memory_for_tests() -> None:
@@ -107,8 +131,8 @@ async def advance_stage(run_id: str, tenant_id: str, stage: str) -> None:
         except Exception as exc:  # noqa: BLE001
             logger.debug("investigation_run_store.stage_failed", error_type=type(exc).__name__)
     # Re-read after awaiting Redis so a local terminal write wins too.
-    if updated := _next_stage(_MEMORY.get(run_id), tenant_id, stage):
-        _MEMORY[run_id] = updated
+    if updated := _next_stage(_cached_run(run_id), tenant_id, stage):
+        _MEMORY[run_id] = (_MEMORY[run_id][0], updated)
 
 
 async def claim_launch(run_id: str, document: dict[str, Any], resource: str, nonce: UUID | None) -> str:
@@ -129,7 +153,7 @@ async def claim_launch(run_id: str, document: dict[str, Any], resource: str, non
         except Exception as exc:
             raise RuntimeError("investigation_idempotency_unavailable") from exc
         if winner == run_id:
-            _MEMORY[run_id] = dict(document)
+            _remember(run_id, dict(document))
         return winner
 
     now = time.monotonic()
@@ -138,14 +162,14 @@ async def claim_launch(run_id: str, document: dict[str, Any], resource: str, non
     if key in _LAUNCH_KEYS:
         return _LAUNCH_KEYS[key][1]
     _LAUNCH_KEYS[key] = (now + ttl, run_id)
-    _MEMORY[run_id] = dict(document)
+    _remember(run_id, dict(document))
     return run_id
 
 
 async def put_run(run_id: str, data: dict[str, Any]) -> None:
     """Upsert a run document into memory and Redis."""
     payload = dict(data)
-    _MEMORY[run_id] = payload
+    _remember(run_id, payload)
     client = await _get_redis()
     if client is None:
         return
@@ -156,27 +180,24 @@ async def put_run(run_id: str, data: dict[str, Any]) -> None:
 
 
 async def get_run(run_id: str) -> dict[str, Any] | None:
-    """Return a run document, hydrating from Redis on memory miss."""
-    cached = _MEMORY.get(run_id)
+    """Return a run document, refreshing non-terminal entries from Redis."""
+    cached = _cached_run(run_id)
     if cached is not None and cached.get("status") in TERMINAL_STATES:
         return cached
     client = await _get_redis()
     if client is None:
-        return cached
+        return _cached_run(run_id)
     try:
         raw = await client.get(_redis_key(run_id))
+        data = json.loads(raw) if raw is not None else None
     except Exception as exc:  # noqa: BLE001
         logger.warning("investigation_run_store.get_failed", run_id=run_id, error_type=type(exc).__name__)
-        return cached
-    if raw is None:
-        return cached
-    try:
-        data = json.loads(raw)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return cached
-    if not isinstance(data, dict):
-        return cached
-    _MEMORY[run_id] = data
+        return _cached_run(run_id)
+    # A writer can finish while the Redis read is in flight.
+    current = _cached_run(run_id)
+    if (current and current.get("status") in TERMINAL_STATES) or not isinstance(data, dict):
+        return current
+    _remember(run_id, data)
     return data
 
 

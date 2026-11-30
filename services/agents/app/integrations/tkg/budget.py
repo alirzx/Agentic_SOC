@@ -72,7 +72,8 @@ class ModelBudget:
             if any(type(n) is not int or n < 0 for n in (prompt, completion)):
                 return
             actual = prompt + completion
-            if not actual or usage.get("total_tokens", actual) != actual:
+            total = usage.get("total_tokens", actual)
+            if type(total) is not int or total != actual:
                 return
             # Reasoning and cached subtotals are already included in these totals.
             reconciled = True

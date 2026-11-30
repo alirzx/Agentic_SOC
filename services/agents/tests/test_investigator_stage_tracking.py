@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+from collections import OrderedDict
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -20,7 +21,8 @@ def graph_fixture(monkeypatch):
     tenant, run_id = uuid4(), uuid4()
     document = {"_tenant_owner": str(tenant), "status": "running", "stage": "queued",
                 "pivot": {"related_count": 2}, "recommendations": []}
-    monkeypatch.setattr(store, "_MEMORY", {str(run_id): document})
+    monkeypatch.setattr(store, "_MEMORY", OrderedDict())
+    store._remember(str(run_id), document)
     monkeypatch.setattr(store, "_get_redis", AsyncMock(return_value=None))
     monkeypatch.setattr(orchestrator, "_GRAPH", None)
     monkeypatch.setattr(orchestrator, "resolve_tenant_for_llm", AsyncMock(return_value=str(tenant)))
@@ -148,7 +150,7 @@ async def test_stage_update_preserves_metadata_and_cannot_replace_terminal_state
     _, _, _, expected, updated = redis.eval.await_args.args
     assert json.loads(expected) == current
     assert json.loads(updated) == {**current, "stage": "report"}
-    assert store._MEMORY[key]["stage"] == "responder"
+    assert store._cached_run(key)["stage"] == "responder"
 
     terminal = {**current, "status": "completed", "stage": "done"}
     redis.get.return_value = json.dumps(terminal)

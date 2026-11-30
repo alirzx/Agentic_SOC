@@ -456,3 +456,26 @@ async def test_search_wire_chunk_identity(binding, wire_shape):
         assert observations[0]["data"]["results"][0]["chunk_id"] == chunk
         assert session.candidates["candidate-1"].chunk_id == UUID(chunk)
         assert not session.depth  # Search is not identity resolution.
+
+
+def test_explicit_zero_usage_reconciles_without_releasing_ambiguous_usage():
+    from types import SimpleNamespace
+
+    budget = ModelBudget(Limits(max_llm_calls=3))
+    messages = [SimpleNamespace(content="protected fixture")]
+    reconcile = budget.admit("gpt-4o-mini", messages, final=False)
+    charge = budget.tokens
+    assert charge > 0
+
+    for usage in (None, {}, {"input_tokens": 0}, {"input_tokens": 0, "output_tokens": 0, "total_tokens": False},
+                  {"input_tokens": 0, "output_tokens": 0, "total_tokens": 1}):
+        reconcile(SimpleNamespace(usage_metadata=usage))
+        assert budget.tokens == charge
+        assert budget.reported_calls == 0
+
+    zero = SimpleNamespace(usage_metadata={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+    reconcile(zero)
+    reconcile(zero)
+    assert budget.tokens == 0 and budget.estimated_cost == 0
+    assert budget.reported_calls == 1 and budget.reported_cost == 0
+    assert budget.provider_calls == 1
