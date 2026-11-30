@@ -141,7 +141,9 @@ jobs:
           fixture=$(mktemp -d)
           npm pack @electric-sql/pglite@0.3.14 --ignore-scripts --pack-destination "$fixture"
           tar -xzf "$fixture/electric-sql-pglite-0.3.14.tgz" -C "$fixture"
-          node tests/test_tkg_derived_postgres.mjs "$fixture/package/dist/index.js"
+          for role in aisoc_tkg_worker aisoc_tkg_sync; do
+            python3 tests/tkg_runtime_queries.py | node tests/test_tkg_derived_postgres.mjs "$fixture/package/dist/index.js" "$role"
+          done
 
   release-gate:
     runs-on: ubuntu-latest

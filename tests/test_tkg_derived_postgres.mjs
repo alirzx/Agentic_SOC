@@ -1,16 +1,18 @@
-// Run with the path to the installed PGlite ESM entry point. All SQL executes
-// inside an in-memory PostgreSQL WASM database with synthetic records.
+// Pipe the application query fixture on stdin and pass the PGlite ESM entry point.
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 const { PGlite } = await import(pathToFileURL(process.argv[2]).href);
 const db = new PGlite();
 const repo = new URL('../', import.meta.url);
 const read = (file) => readFile(new URL(file, repo), 'utf8');
+const syncRole = process.argv[3] ?? 'aisoc_tkg_sync';
+assert.ok(['aisoc_tkg_sync', 'aisoc_tkg_worker'].includes(syncRole));
 const id = (value) => `'00000000-0000-0000-0000-${String(value).padStart(12, '0')}'`;
 const run = (sql) => db.exec(sql);
-const query = async (sql) => (await db.query(sql)).rows;
+const query = async (sql, params) => (await db.query(sql, params)).rows;
 const scalar = async (sql) => Object.values((await query(sql))[0])[0];
 const tenant = id(1);
 const binding = id(2);
@@ -20,11 +22,13 @@ const legacyCase = id(5);
 const alert = id(6);
 const extraAlert = id(7);
 const decision = id(8);
+const sql = JSON.parse(readFileSync(0, 'utf8'));
+const value = (quoted) => quoted.slice(1, -1);
 
 try {
   await run(`
     CREATE ROLE aisoc_app;
-    CREATE ROLE aisoc_tkg_sync;
+    CREATE ROLE ${syncRole};
     CREATE ROLE aisoc_tkg_reconcile;
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO aisoc_app;
     CREATE TABLE tenants(id uuid PRIMARY KEY);
@@ -34,10 +38,11 @@ try {
         creation_method text DEFAULT 'manual',created_at timestamptz DEFAULT now());
     CREATE TABLE alerts(id uuid PRIMARY KEY,tenant_id uuid,connector_id uuid,connector_type text,
         case_id uuid,title text,llm_payload jsonb,source_event_ids uuid[],raw_event jsonb,rule_id text,rule_name text,
-        ocsf_class_uid integer);
+        ocsf_class_uid integer,severity text,event_time timestamptz);
+    CREATE TABLE case_alert_scopes(tenant_id uuid,case_id uuid,excluded_alert_ids jsonb);
     CREATE TABLE investigation_runs(id uuid PRIMARY KEY,tenant_id uuid,case_id varchar(200));
     CREATE TABLE investigation_events(id uuid PRIMARY KEY,tenant_id uuid,run_id uuid,agent text,kind text,ts timestamptz DEFAULT now(),payload jsonb);
-    GRANT SELECT,INSERT,UPDATE,DELETE ON aisoc_cases,alerts,investigation_runs,investigation_events TO aisoc_app;
+    GRANT SELECT,INSERT,UPDATE,DELETE ON aisoc_cases,alerts,case_alert_scopes,investigation_runs,investigation_events TO aisoc_app;
     INSERT INTO tenants VALUES (${tenant}),(${id(20)});
     INSERT INTO connectors VALUES (${tenant},${connector});
   `);
@@ -47,6 +52,13 @@ try {
   const provisioning = await read('services/api/scripts/provision_tkg_derived_roles.sql');
   await run(provisioning);
   await run(provisioning);
+  if (syncRole === 'aisoc_tkg_worker') {
+    await run('CREATE ROLE aisoc_tkg_sync');
+    await assert.rejects(run(provisioning), /Select distinct existing TKG delivery roles/);
+    await run('ROLLBACK');
+    await run("SET aisoc.tkg_sync_role='aisoc_tkg_worker'");
+    await run(provisioning);
+  }
   await run(`
     INSERT INTO workspace_tkg_bindings
     (id,tenant_id,instance,tkg_tenant,kb_id,source_id,source_system,source_instance,connector_id,enabled)
@@ -77,13 +89,14 @@ try {
   `);
   assert.equal(await scalar("SELECT count(*)::int FROM tkg_knowledge_deliveries WHERE record_kind='case_record'"), 1);
   const snapshot = await scalar("SELECT snapshot FROM tkg_knowledge_deliveries WHERE record_kind='triage_decision'");
+  const records = await query("SELECT record_kind,record_id,part,snapshot FROM tkg_knowledge_deliveries WHERE record_kind='triage_decision'");
   assert.equal(snapshot.verdict, 'benign');
   assert.equal(snapshot.confidence, 0);
   assert.equal(snapshot.decision_source, 'deterministic');
   assert.equal(snapshot.model_version, undefined);
   assert.equal(snapshot.rationale, undefined);
   const claim = (await read('services/api/app/services/tkg/derived.py')).split('CLAIM = """')[1].split('"""')[0];
-  await run('SET ROLE aisoc_tkg_sync');
+  await run(`SET ROLE ${syncRole}`);
   assert.equal((await query(claim)).length, 0);
   await run('RESET ROLE');
   const repair = (workspace, alertId) => `SELECT tkg_repair_derived_alert(${workspace},id,${alertId}) FROM
@@ -109,7 +122,7 @@ try {
   assert.equal(await scalar(reasons(triage)), 'terminal_alert_dependency');
   assert.equal(await scalar(repair(tenant, alert)), false);
   await run(`UPDATE tkg_alert_deliveries SET state='bound',receipt_id=${id(12)}; COMMIT;`);
-  await run('SET ROLE aisoc_tkg_sync');
+  await run(`SET ROLE ${syncRole}`);
   assert.equal((await query(claim)).length, 1);
   await run('RESET ROLE');
   await run(`
@@ -119,7 +132,7 @@ try {
     UPDATE aisoc_cases SET status='contained' WHERE id=${caseId};
     COMMIT;
     RESET ROLE;
-    SET ROLE aisoc_tkg_sync;
+    SET ROLE ${syncRole};
   `);
   assert.equal((await query(claim))[0].record_kind, 'triage_decision');
   await run('RESET ROLE');
@@ -173,6 +186,38 @@ try {
   assert.equal(await scalar(coverage), 'partially_bound_revision');
   await run(`UPDATE tkg_knowledge_deliveries SET state='bound',receipt_id=${id(15)} WHERE ${latest} AND part=1`);
   assert.equal(await scalar(coverage), 'complete_bound_revision');
+  records.push(...await query(`SELECT record_kind,record_id,part,snapshot FROM tkg_knowledge_deliveries WHERE ${latest} ORDER BY part`));
+  await run(`BEGIN; UPDATE tkg_knowledge_deliveries SET revision_id=${id(99)} WHERE ${latest} AND part=1`);
+  assert.equal(await scalar(coverage), 'incomplete_parts');
+  await run('ROLLBACK');
+  await run(`BEGIN; INSERT INTO tkg_knowledge_deliveries
+    (tenant_id,binding_id,kb_id,source_id,record_kind,record_id,revision_id,part,part_count,observed_at)
+    SELECT tenant_id,binding_id,kb_id,source_id,record_kind,record_id,${id(100)},part,part_count,observed_at
+    FROM tkg_knowledge_deliveries WHERE ${latest} AND part=0`);
+  assert.equal(await scalar(coverage), 'incomplete_parts');
+  await run('ROLLBACK');
+  await run(`SET ROLE aisoc_app; BEGIN; SELECT set_config('app.current_tenant_id', ${tenant}, true)`);
+  const caseParams = [value(tenant), value(caseId)];
+  assert.deepEqual((await query(sql.case, caseParams))[0].case_revision_counts, { complete_bound_revision: 1 });
+  assert.deepEqual((await query(sql.alert, [value(tenant), value(alert)]))[0].derived_diagnostics,
+    { triage_decision: { not_submitted: 1 } });
+  assert.equal((await query(sql.case_seeds, [...caseParams, 3]))[0].owned, true);
+  assert.equal((await query(sql.case_revisions, caseParams))[0].state, 'complete_bound_revision');
+  assert.equal(Object.values((await query(sql.case_root, [...caseParams, value(binding)]))[0])[0], true);
+  assert.equal((await query(sql.case_seeds, [value(id(20)), value(caseId), 3]))[0].owned, false);
+  await run('COMMIT; RESET ROLE');
+  await run(`UPDATE workspace_tkg_bindings SET derived_knowledge=false WHERE id=${binding}`);
+  assert.equal(await scalar(coverage), 'binding_disabled');
+  await run(`UPDATE workspace_tkg_bindings SET derived_knowledge=true WHERE id=${binding}`);
+  assert.equal(await scalar(coverage), 'revision_before_activation');
+  await run(`BEGIN; SET LOCAL ROLE aisoc_app; UPDATE aisoc_cases SET status=status WHERE id=${caseId}; COMMIT;`);
+  assert.equal(await scalar(coverage), 'pending_revision');
+  await run(`UPDATE tkg_knowledge_deliveries SET state='pending_materialization',receipt_id=${id(24)} WHERE ${latest} AND part=0`);
+  await run('SET ROLE aisoc_tkg_reconcile');
+  const receipt = (await query(sql.reconcile, [1, 40, []]))[0];
+  assert.equal(receipt.record_kind, 'case_record');
+  assert.equal(Number(receipt.reconcile_fence), 1);
+  await run('RESET ROLE');
   await run(`
     INSERT INTO connectors VALUES (${tenant},${id(16)});
     INSERT INTO workspace_tkg_bindings
@@ -194,8 +239,31 @@ try {
     WHERE ${latest} AND part=0`);
   await run(`DELETE FROM tkg_knowledge_deliveries WHERE ${latest} AND part=1`);
   assert.equal(await scalar(`${coverage} WHERE binding_id=${binding}`), 'incomplete_parts');
+  await run(`BEGIN; SET LOCAL ROLE aisoc_app;
+    UPDATE alerts SET case_id=${legacyCase} WHERE case_id=${caseId} AND connector_id=${connector} AND id<>${alert}; COMMIT;`);
+  assert.deepEqual(await scalar(`SELECT required_alert_ids FROM tkg_knowledge_deliveries WHERE ${latest} AND part=1`), []);
+  records.push(...await query(`SELECT record_kind,record_id,part,snapshot FROM tkg_knowledge_deliveries WHERE ${latest} AND part=1`));
+  assert.equal(await scalar(`SELECT count(*)::int FROM alerts WHERE case_id=${legacyCase}`), 64);
   await run(`DELETE FROM aisoc_cases WHERE id=${caseId}`);
   assert.equal((await query(coverage)).length, 0);
+
+  // Oversize input creates a local sentinel with no receipt. Removing the
+  // members lets the next revision progress without skipping accepted work.
+  const largeCase = id(30);
+  await run(`UPDATE workspace_tkg_bindings SET auto_ingest=false WHERE id=${binding};
+    BEGIN; SET LOCAL ROLE aisoc_app;
+    WITH inserted AS (
+      INSERT INTO alerts(id,tenant_id,connector_id,connector_type)
+      SELECT ('00000000-0000-0000-0000-'||lpad(i::text,12,'0'))::uuid,${tenant},${connector},'splunk'
+      FROM generate_series(1001,5097) i RETURNING id
+    ) INSERT INTO aisoc_cases(id,tenant_id,alert_ids) SELECT ${largeCase},${tenant},array_agg(id) FROM inserted;
+    COMMIT;`);
+  const largeCoverage = `SELECT state FROM tkg_case_delivery_coverage(${tenant},${largeCase})`;
+  assert.equal(await scalar(largeCoverage), 'case_member_limit_exceeded');
+  await run(`BEGIN; SET LOCAL ROLE aisoc_app; UPDATE aisoc_cases SET alert_ids='{}' WHERE id=${largeCase}; COMMIT;`);
+  assert.equal(await scalar(largeCoverage), 'pending_revision');
+  assert.equal((await query(reasons(`d.record_id=${largeCase} AND d.state='not_submitted'`))).length, 0);
+  if (process.argv[4]) await writeFile(process.argv[4], JSON.stringify(records));
   console.log('Derived PostgreSQL assertions passed for migrations, role boundaries, recovery, rollback and multipart coverage.');
 } finally {
   await db.close();

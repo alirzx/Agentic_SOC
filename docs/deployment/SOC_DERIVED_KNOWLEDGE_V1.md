@@ -73,7 +73,7 @@ flowchart LR
   R2 --> P2[Same source part with a new revision ID]
 ```
 
-Use the Case TKG tab or `GET /api/v1/cases/{case_id}/tkg-coverage` to inspect Alert coverage and optional derived counts. Decision counts are bounded to Case membership and Case counts apply to the latest known revision for each binding. The API and Recon use the same complete-part predicate. It requires one revision identity, one expected part count, every distinct part and a bound receipt for each. Case diagnostics separately report uncaptured, missing, partial, quarantined, oversized and disabled revisions. Unrouted Alert counts remain visible. A submitted receipt may still await materialization. The existing metrics remain compatible. `aisoc_tkg_record_transitions_total` adds the fixed record kinds `alert`, `triage_decision` and `case_record` with phase and bounded outcome labels. Do not replay existing HTTP 422 quarantines without separately confirming their causes.
+Use the Case TKG tab or `GET /api/v1/cases/{case_id}/tkg-coverage` to inspect Alert coverage and optional derived counts. Decision counts are bounded to Case membership and Case counts apply to the latest known revision for each binding. The API and Recon use the same complete-part predicate. It requires one revision identity, one expected part count, every distinct part and a bound receipt for each. Case diagnostics separately report uncaptured, missing, partial, quarantined, oversized and disabled revisions. Unrouted Alert counts remain visible. A previously bound Case revision reports `revision_before_activation` after its binding is re-enabled. A committed Case refresh must capture a new observation before that binding can qualify again. A submitted receipt may still await materialization. The existing metrics remain compatible. `aisoc_tkg_record_transitions_total` adds the fixed record kinds `alert`, `triage_decision` and `case_record` with phase and bounded outcome labels. Do not replay existing HTTP 422 quarantines without separately confirming their causes.
 
 ## Recon
 
@@ -106,7 +106,17 @@ Apply SOC migration 098 in rehearsal before replacing the API because the covera
 
 Existing worker names are `AISOC_TKG_WORKER_RATE`, `AISOC_TKG_WORKER_MAX_ATTEMPTS`, `AISOC_TKG_WORKER_LEASE_SECONDS`, `AISOC_TKG_RECONCILE_INTERVAL_SECONDS`, `AISOC_TKG_RECONCILE_BATCH_SIZE`, and `AISOC_TKG_RECONCILE_CONCURRENCY`. Preserve unrelated settings in the [existing operator guide](SERVER55_TKG_QUALIFICATION.md). No extra credential or source is needed for a compatible active binding that already maps a durable Splunk connector into a Statements KB with separate scoped ingest, reader and receipt credentials. Enable Alert delivery for member dependencies and verify the prior Alert receipts for the pilot.
 
-Check role access under actual writer logins during rehearsal. The [idempotent role script](../../services/api/scripts/provision_tkg_derived_roles.sql) runs as the schema owner after migrations 094, 095 and 098. It expects isolated logins named `aisoc_tkg_sync` and `aisoc_tkg_reconcile` and rejects ownership, application-role inheritance and RLS bypass. Apply it twice on an isolated restored database to verify repeatability. It grants no credential access and updates no data.
+Check role access under actual writer logins during rehearsal. The [idempotent role script](../../services/api/scripts/provision_tkg_derived_roles.sql) runs as the schema owner after migrations 094, 095 and 098. It supports existing `aisoc_tkg_worker` and `aisoc_tkg_sync` logins and rejects ownership, application-role inheritance and RLS bypass. The reconciler defaults to `aisoc_tkg_reconcile`. If both conventional sync names exist, an explicit selection is required. Apply it twice on an isolated restored database to verify repeatability. It grants no credential access and updates no data.
+
+Resolve the actual login names from the approved connection configuration without printing passwords or DSNs. After restore, connect with each configured login and check `SELECT current_user, session_user;`. Compare these names to the deployment inventory before granting access. Run the role script as the schema owner from the repository root. The command below uses the legacy worker name as an example.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 \
+  -c "SET aisoc.tkg_sync_role = 'aisoc_tkg_worker'; SET aisoc.tkg_reconcile_role = 'aisoc_tkg_reconcile';" \
+  -f services/api/scripts/provision_tkg_derived_roles.sql
+```
+
+Use the same discovered role names on repeated runs. A planned identity migration requires a separate review of grants on the previously authorized role.
 
 | Identity | Rehearsal permissions and exercises |
 | --- | --- |
@@ -158,4 +168,4 @@ Rehearse concurrency and rollback under the actual PostgreSQL roles, verify per-
 
 ## Local evidence
 
-The focused tests exercise SOC runtime, frozen replay, real in-process profile normalization, browser accessibility, TypeScript and static Compose. The release workflow also runs `tests/test_tkg_derived_postgres.mjs` against in-memory PostgreSQL WASM with synthetic tables. It applies the real 094, 095 and 098 migrations and checks effective worker boundaries, recovery, deferred capture, rollback and multipart coverage. The restored production schema and roles, multi-session locking, persisted graph visibility, mixed-version rollout and model-backed Recon remain separate deployment acceptance work.
+The focused tests exercise SOC runtime, frozen replay, real in-process profile normalization, browser accessibility, TypeScript and static Compose. The release workflow also runs `tests/test_tkg_derived_postgres.mjs` against in-memory PostgreSQL WASM with synthetic tables. It applies the real 094, 095 and 098 migrations and checks effective worker boundaries, recovery, deferred capture, rollback and multipart coverage. The rehearsal also runs the actual Case and Alert coverage queries, Recon seed and revision reads, and the worker claims under restricted roles. The restored production schema and roles, multi-session locking, persisted graph visibility, mixed-version rollout and model-backed Recon remain separate deployment acceptance work.
