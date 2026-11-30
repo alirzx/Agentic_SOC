@@ -241,7 +241,7 @@ class InvestigatorOrchestrator:
 
             logger.info("investigation.start", case_id=case_id, run_id=str(run_uuid))
             scope = async_privacy_context(privacy_tenant) if privacy_tenant is not None else contextlib.nullcontext()
-            tracker = CostTracker(run_id=str(run_uuid), tenant_id=tenant_id)
+            tracker = CostTracker(run_id=str(run_uuid), tenant_id=str(tenant_uuid) if tenant_uuid else tenant_id)
             try:
                 async with scope:
                     async with tracker:
@@ -377,7 +377,7 @@ class InvestigatorOrchestrator:
         last_state: InvestigatorState | None = None
         finalized = False
         emitted_count = 0  # how many audit_log entries already streamed
-        tracker = CostTracker(run_id=str(run_uuid), tenant_id=tenant_id)
+        tracker = CostTracker(run_id=str(run_uuid), tenant_id=str(tenant_uuid) if tenant_uuid else tenant_id)
         try:
             await tracker.__aenter__()
             scope = async_privacy_context(privacy_tenant) if privacy_tenant is not None else contextlib.nullcontext()

@@ -307,7 +307,8 @@ async def _llm_cost_aggregate(
         SELECT COALESCE(SUM(c.total_cost_usd), 0.0) AS cost,
                COUNT(DISTINCT c.run_id)             AS runs
         FROM aisoc_run_costs c
-        JOIN investigation_runs r ON r.id::text = c.run_id
+        JOIN investigation_runs r ON CAST(r.id AS TEXT) = c.run_id
+          AND CAST(r.tenant_id AS TEXT) = c.tenant_id
         WHERE r.tenant_id = :tenant_id
           AND r.started_at >= :start_at
           AND r.started_at < :end_at
@@ -348,7 +349,8 @@ async def _llm_cost_sparkline(
         SELECT r.started_at AS started_at,
                c.total_cost_usd AS cost
         FROM aisoc_run_costs c
-        JOIN investigation_runs r ON r.id::text = c.run_id
+        JOIN investigation_runs r ON CAST(r.id AS TEXT) = c.run_id
+          AND CAST(r.tenant_id AS TEXT) = c.tenant_id
         WHERE r.tenant_id = :tenant_id
           AND r.started_at >= :start_at
           AND r.started_at < :end_at

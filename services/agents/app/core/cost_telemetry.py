@@ -155,7 +155,7 @@ async def _get_pool() -> Any | None:
         _POOL = pool
         return _POOL
     except Exception as exc:
-        logger.debug("cost_telemetry.db_unavailable", error=str(exc))
+        logger.debug("cost_telemetry.db_unavailable", error_type=type(exc).__name__)
         return None
 
 
@@ -163,12 +163,12 @@ async def _flush_to_db(
     run_id: str,
     tenant_id: str,
     records: list[CallRecord],
-) -> None:
+) -> bool | None:
     if not records:
-        return
+        return None
     pool = await _get_pool()
     if pool is None:
-        return
+        return False
 
     rows = [{"call_id": str(r.call_id), "model": r.model, "prompt": r.prompt_tokens,
              "completion": r.completion_tokens, "cost": r.cost_usd, "latency": r.latency_ms}
@@ -195,8 +195,10 @@ async def _flush_to_db(
                     total_latency_ms = aisoc_run_costs.total_latency_ms + EXCLUDED.total_latency_ms,
                     call_count = aisoc_run_costs.call_count + EXCLUDED.call_count, recorded_at = now()
             """, run_id, tenant_id, json.dumps(rows))
+        return True
     except Exception as exc:
-        logger.warning("cost_telemetry.flush_error", run_id=run_id, error=str(exc))
+        logger.warning("cost_telemetry.flush_error", run_id=run_id, error_type=type(exc).__name__)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -303,10 +305,12 @@ class CostTracker:
             "models": sorted({r.model for r in self._records}),
         }
 
-    async def flush(self) -> None:
+    async def flush(self) -> bool | None:
+        """Return whether the aggregate write was acknowledged, or None for no calls."""
         summary = self.summary()
-        logger.info("cost_telemetry.run_summary", **summary)
-        await _flush_to_db(self.run_id, self.tenant_id, self._records)
+        persisted = await _flush_to_db(self.run_id, self.tenant_id, self._records)
+        logger.info("cost_telemetry.run_summary", **summary, aggregate_persisted=persisted)
+        return persisted
 
 
 # ---------------------------------------------------------------------------

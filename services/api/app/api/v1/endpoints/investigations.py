@@ -252,16 +252,9 @@ def _aggregate_row(row: RowMapping) -> CostAggregateRow:
 async def _fetch_model_costs(
     db: TenantDBSession,
     run_id: uuid.UUID,
+    tenant_id: uuid.UUID,
 ) -> list[ModelCostBreakdown]:
-    """Fetch per-model cost rows from ``aisoc_run_costs`` for one run.
-
-    The agents service's ``CostTracker`` writes ``run_id`` as TEXT, so we
-    cast at the query boundary. Tenant scoping is already enforced by the
-    caller's prior ``_fetch_run`` check (``run_id`` is unique and tenant-
-    bound in ``investigation_runs``). Returns an empty list when no
-    telemetry rows exist — runs that predate the cost-tracker rollout
-    still load cleanly.
-    """
+    """Fetch telemetry for a run and its canonical workspace."""
     result = await db.execute(
         text(
             """
@@ -272,11 +265,11 @@ async def _fetch_model_costs(
                    total_latency_ms,
                    call_count
             FROM aisoc_run_costs
-            WHERE run_id = :run_id
+            WHERE run_id = :run_id AND tenant_id = :tenant_id
             ORDER BY total_cost_usd DESC, model ASC
             """
         ),
-        {"run_id": str(run_id)},
+        {"run_id": str(run_id), "tenant_id": str(tenant_id)},
     )
     rows = result.mappings().all()
     return [
@@ -335,14 +328,8 @@ async def aggregate_costs(
 ) -> CostAggregateResponse:
     """Aggregate LLM spend across investigation runs for this tenant.
 
-    Joins ``aisoc_run_costs`` against ``investigation_runs`` on ``run_id``
-    and filters by ``investigation_runs.tenant_id``. We deliberately do NOT
-    filter on ``aisoc_run_costs.tenant_id`` directly: the agents service
-    writes whatever ``tenant_id`` string the request carried (e.g. the slug
-    ``"default"``), which need not match the API-side UUID. Anchoring on
-    the run's canonical tenant column keeps the answer correct regardless
-    of how the cost row was tagged, and cannot leak across tenants because
-    ``investigation_runs`` is RLS-bound and we re-filter explicitly.
+    Cost rows must match both the run ID and its canonical tenant. Legacy
+    rows without a matching tenant tag remain stored for operator review.
 
     Uses Postgres ``GROUPING SETS`` to compute per-model rows and the
     grand total in one round-trip; ``COUNT(DISTINCT run_id)`` then yields
@@ -363,7 +350,8 @@ async def aggregate_costs(
                        SUM(c.total_cost_usd)          AS total_cost_usd,
                        SUM(c.total_latency_ms)        AS total_latency_ms
                 FROM aisoc_run_costs c
-                JOIN investigation_runs r ON r.id::text = c.run_id
+                JOIN investigation_runs r ON CAST(r.id AS TEXT) = c.run_id
+                  AND CAST(r.tenant_id AS TEXT) = c.tenant_id
                 WHERE r.tenant_id = :tenant_id
                   AND r.started_at >= now() - make_interval(days => :window_days)
                 GROUP BY GROUPING SETS ((c.model), ())
@@ -408,7 +396,7 @@ async def get_run(
     artifact_count = (
         await db.execute(select(func.count(InvestigationArtifact.id)).where(InvestigationArtifact.run_id == run_id))
     ).scalar_one()
-    model_costs = await _fetch_model_costs(db, run_id)
+    model_costs = await _fetch_model_costs(db, run_id, current_user.tenant_id)
 
     base = _run_to_summary(run)
     return RunDetail(
