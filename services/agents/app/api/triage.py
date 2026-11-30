@@ -36,6 +36,8 @@ from uuid import UUID, uuid4
 
 import httpx
 import structlog
+
+from app.core.investigation_settings import investigation_settings
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -155,7 +157,7 @@ async def _emit_event(run_id: str, tenant_id: str, event: dict[str, Any]) -> Non
         "data": event.get("data"),
     }
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
+        async with httpx.AsyncClient(timeout=investigation_settings().realtime_timeout_seconds) as client:
             response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()
     except Exception as exc:  # noqa: BLE001

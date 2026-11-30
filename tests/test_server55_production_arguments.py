@@ -95,3 +95,26 @@ def test_static_production_matrix(tmp_path, cross_repository):
     check(tkg, checkout, {"SOORIN_IMAGE": "example.invalid/tkg:latest"}, False)
     check(["python3", "scripts/qualify_tkg_compose.py", "--tkg-checkout", checkout, "--runtime-override", str(runtime),
            "--soc-env", str(env_file), "--tkg-env", str(env_file), "--private-ca"], ROOT, {}, True)
+
+
+def test_investigation_settings_reach_the_owning_containers(tmp_path):
+    env = tmp_path / "fixture.env"
+    env.write_text(
+        "AISOC_INVESTIGATION_DEADLINE_SECONDS=800\n"
+        "AISOC_TKG_RECON_MAX_PLANNER_OUTPUT_TOKENS=1536\n"
+        "AISOC_TKG_RECON_ASSESSMENT_INPUT_OVERHEAD_TOKENS=6000\n"
+        "AISOC_INVESTIGATION_POLL_INTERVAL_MS=7000\n"
+        "AISOC_LLM_MAX_RETRIES=1\n"
+    )
+    result = subprocess.run(
+        ["docker", "compose", "--env-file", str(env), "-f", "infra/compose/docker-compose.demo.yml",
+         "-f", "infra/compose/tkg-network.override.yml", "config", "--format", "json"],
+        cwd=ROOT, timeout=15, check=True, capture_output=True, text=True,
+    )
+    services = json.loads(result.stdout)["services"]
+    agents = services["agents"]["environment"]
+    assert agents["AISOC_INVESTIGATION_DEADLINE_SECONDS"] == "800"
+    assert agents["AISOC_TKG_RECON_MAX_PLANNER_OUTPUT_TOKENS"] == "1536"
+    assert agents["AISOC_TKG_RECON_ASSESSMENT_INPUT_OVERHEAD_TOKENS"] == "6000"
+    assert agents["AISOC_LLM_MAX_RETRIES"] == "1"
+    assert services["api"]["environment"]["AISOC_INVESTIGATION_POLL_INTERVAL_MS"] == "7000"

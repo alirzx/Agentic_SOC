@@ -402,7 +402,7 @@ async def reason(state, session, registry, assess, planner=choose):
     planner_attempts = 0
     preflight_tool_calls = 0
     assessment_status = "not_started"
-    repair_available = True
+    repairs_remaining = limits.planner_repair_attempts
     no_progress = 0
     outcome = "iteration_budget" if limits.loop_enabled else "assessed"
 
@@ -434,6 +434,12 @@ async def reason(state, session, registry, assess, planner=choose):
             "admitted_tokens": session.model_budget.admitted_tokens,
             "reported_tokens": session.model_budget.reported_tokens,
             "reported_calls": session.model_budget.reported_calls,
+            "reported_input_tokens": session.model_budget.reported_input_tokens,
+            "reported_output_tokens": session.model_budget.reported_output_tokens,
+            "reported_cost_usd": session.model_budget.reported_cost,
+            "cost_ceiling_usd": limits.max_cost_usd,
+            "unknown_input_usd_per_1k": limits.unknown_input_usd_per_1k,
+            "unknown_output_usd_per_1k": limits.unknown_output_usd_per_1k,
             "estimated_cost_usd": session.model_budget.estimated_cost,
         }
 
@@ -493,10 +499,10 @@ async def reason(state, session, registry, assess, planner=choose):
                             e["type"] == "json_invalid" for e in exc.errors(include_input=False)
                         ) else "invalid_reasoning_schema"
                     session.evidence.append({"tool": "planner", "status": category})
-                    if not repair_available:
+                    if not repairs_remaining:
                         outcome = "invalid_reasoning_step"
                         break
-                    repair_available = False
+                    repairs_remaining -= 1
                     continue
                 if step.objective_id:
                     session.objectives[step.objective_id] = {

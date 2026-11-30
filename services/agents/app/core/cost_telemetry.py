@@ -109,10 +109,14 @@ class CallRecord:
     tool: str | None = None
     step: str | None = None
 
+    usage_reported: bool = True
+    priced_usage: bool = True
+    unsplit_tokens: int = 0
     call_id: uuid.UUID = field(default_factory=uuid.uuid4)
 
     def __post_init__(self) -> None:
-        self.cost_usd = _estimate_cost(self.model, self.prompt_tokens, self.completion_tokens)
+        if self.priced_usage:
+            self.cost_usd = _estimate_cost(self.model, self.prompt_tokens, self.completion_tokens)
 
 
 _last_call_record: contextvars.ContextVar[CallRecord | None] = contextvars.ContextVar(
@@ -233,6 +237,10 @@ class CostTracker:
         latency_ms: float,
         tool: str | None = None,
         step: str | None = None,
+        *,
+        usage_reported: bool = True,
+        priced_usage: bool = True,
+        unsplit_tokens: int = 0,
     ) -> CallRecord:
         rec = CallRecord(
             model=model,
@@ -241,6 +249,9 @@ class CostTracker:
             latency_ms=latency_ms,
             tool=tool,
             step=step,
+            usage_reported=usage_reported,
+            priced_usage=priced_usage,
+            unsplit_tokens=unsplit_tokens,
         )
         self._records.append(rec)
         logger.info(
@@ -263,7 +274,7 @@ class CostTracker:
 
     @property
     def total_tokens(self) -> int:
-        return sum(r.prompt_tokens + r.completion_tokens for r in self._records)
+        return sum(r.prompt_tokens + r.completion_tokens + r.unsplit_tokens for r in self._records)
 
     @property
     def total_latency_ms(self) -> float:
@@ -272,7 +283,8 @@ class CostTracker:
     def ledger_usage(self) -> dict:
         summary = self.summary()
         models = summary["models"]
-        return {"total_tokens": summary["total_tokens"], "total_cost_usd": summary["total_cost_usd"],
+        return {"total_tokens": summary["total_tokens"] if any(r.usage_reported for r in self._records) else None,
+                "total_cost_usd": summary["total_cost_usd"] if any(r.priced_usage for r in self._records) else None,
                 "model_used": models[0][:100] if len(models) == 1 else ("multiple" if models else None)}
 
     def summary(self) -> dict:
@@ -284,7 +296,9 @@ class CostTracker:
             "total_latency_ms": self.total_latency_ms,
             "prompt_tokens": sum(r.prompt_tokens for r in self._records),
             "completion_tokens": sum(r.completion_tokens for r in self._records),
-            "calls_without_reported_tokens": sum(not (r.prompt_tokens or r.completion_tokens) for r in self._records),
+            "unsplit_tokens": sum(r.unsplit_tokens for r in self._records),
+            "calls_without_reported_tokens": sum(not r.usage_reported for r in self._records),
+            "calls_without_priceable_usage": sum(not r.priced_usage for r in self._records),
             "call_count": len(self._records),
             "models": sorted({r.model for r in self._records}),
         }
@@ -300,54 +314,28 @@ class CostTracker:
 # ---------------------------------------------------------------------------
 
 
-def _extract_token_usage(response: Any) -> tuple[int, int]:
-    """Best-effort extraction of (prompt_tokens, completion_tokens) from a
-    LangChain / OpenAI / Anthropic response object.
-
-    Newer LangChain releases expose ``response.usage_metadata`` with
-    ``input_tokens`` / ``output_tokens``. Older paths populate
-    ``response.response_metadata['token_usage']``. Some providers only give a
-    ``total_tokens`` rollup; in that case we attribute everything to prompt.
-    Returns ``(0, 0)`` when nothing is available so that recording never
-    crashes the investigation.
-    """
-    if response is None:
-        return 0, 0
-
-    if isinstance(response, dict):
-        usage = response.get("usage")
-        if isinstance(usage, dict):
-            prompt = int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
-            completion = int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
-            if prompt or completion:
-                return prompt, completion
-            total = int(usage.get("total_tokens", 0) or 0)
-            if total:
-                return total, 0
-
-    usage_meta = getattr(response, "usage_metadata", None)
-    if isinstance(usage_meta, dict):
-        prompt = int(usage_meta.get("input_tokens", 0) or 0)
-        completion = int(usage_meta.get("output_tokens", 0) or 0)
-        if prompt or completion:
-            return prompt, completion
-        total = int(usage_meta.get("total_tokens", 0) or 0)
-        if total:
-            return total, 0
-
-    response_meta = getattr(response, "response_metadata", None)
-    if isinstance(response_meta, dict):
-        token_usage = response_meta.get("token_usage")
-        if isinstance(token_usage, dict):
-            prompt = int(token_usage.get("prompt_tokens", 0) or 0)
-            completion = int(token_usage.get("completion_tokens", 0) or 0)
-            if prompt or completion:
-                return prompt, completion
-            total = int(token_usage.get("total_tokens", 0) or 0)
-            if total:
-                return total, 0
-
-    return 0, 0
+def _extract_token_usage(response: Any) -> tuple[int, int, bool, bool]:
+    """Return token counts and flags for reported and separately priceable usage."""
+    metadata = getattr(response, "response_metadata", None)
+    candidates = (
+        getattr(response, "usage_metadata", None),
+        metadata.get("token_usage") if isinstance(metadata, dict) else None,
+        response.get("usage") if isinstance(response, dict) else None,
+    )
+    for usage in candidates:
+        if not isinstance(usage, dict):
+            continue
+        prompt = usage.get("input_tokens", usage.get("prompt_tokens"))
+        completion = usage.get("output_tokens", usage.get("completion_tokens"))
+        total = usage.get("total_tokens")
+        if all(type(value) is int and value >= 0 for value in (prompt, completion)):
+            if total is None or total == prompt + completion:
+                return prompt, completion, True, True
+        # Length is still useful when the provider does not split input/output.
+        # Keep rollup out of charge estimation because the two rates differ.
+        if type(total) is int and total >= 0:
+            return total, 0, True, False
+    return 0, 0, False, False
 
 
 def record_llm_call(
@@ -368,14 +356,17 @@ def record_llm_call(
     tracker = current_cost_tracker()
     if tracker is None:
         return None
-    prompt_tokens, completion_tokens = _extract_token_usage(response)
+    prompt_tokens, completion_tokens, reported, priced = _extract_token_usage(response)
     record = tracker.record(
         model=model,
-        prompt_tokens=prompt_tokens,
+        prompt_tokens=prompt_tokens if priced else 0,
         completion_tokens=completion_tokens,
+        unsplit_tokens=prompt_tokens if reported and not priced else 0,
         latency_ms=latency_ms,
         tool=tool,
         step=step,
+        usage_reported=reported,
+        priced_usage=priced,
     )
     _last_call_record.set(record)
     return record

@@ -18,12 +18,19 @@ class ModelBudget:
         self._cost = Decimal(0)
         self.admitted_tokens = 0
         self.reported_tokens = 0
+        self.reported_input_tokens = 0
+        self.reported_output_tokens = 0
+        self._reported_cost = Decimal(0)
         self.reported_calls = 0
         self.provider_calls = 0
 
     @property
     def estimated_cost(self):
         return float(self._cost)
+
+    @property
+    def reported_cost(self):
+        return float(self._reported_cost) if self.reported_calls else None
 
     def guard(self, *, final):
         return partial(self.admit, final=final)
@@ -39,7 +46,7 @@ class ModelBudget:
             for message in messages
         )
         output_tokens = limits.assessment_tokens if final else limits.max_planner_output_tokens
-        reserve_input = 0 if final else limits.history_context_tokens + 5_000
+        reserve_input = 0 if final else limits.assessment_reserved_input
         reserve_output = 0 if final else limits.assessment_tokens
         usd = estimated_charge(prices, input_tokens, output_tokens)
         reserve_usd = estimated_charge(prices, reserve_input, reserve_output)
@@ -71,6 +78,9 @@ class ModelBudget:
             reconciled = True
             self.reported_calls += 1
             self.reported_tokens += actual
+            self.reported_input_tokens += prompt
+            self.reported_output_tokens += completion
+            self._reported_cost += estimated_charge(prices, prompt, completion)
             self.tokens += actual - input_tokens - output_tokens
             self._cost += estimated_charge(prices, prompt, completion) - usd
 

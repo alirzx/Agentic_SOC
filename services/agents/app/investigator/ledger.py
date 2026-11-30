@@ -343,7 +343,7 @@ async def complete_run(
     total_cost_usd: float | None = None,
     model_used: str | None = None,
 ) -> None:
-    """Finalise the run. Status should be 'completed' or 'failed'."""
+    """Transition a running row to a terminal state once."""
     pool = await get_pool()
     if pool is None:
         return
@@ -351,14 +351,14 @@ async def complete_run(
     try:
         async with pool.acquire() as conn:
             await _set_rls_context(conn, tenant_id)
-            await conn.execute(
+            outcome = await conn.execute(
                 """
                 UPDATE investigation_runs
                    SET status = $2,
                        error = $3,
                        iterations = $4,
-                       total_tokens = COALESCE(NULLIF($5::integer, 0), total_tokens),
-                       total_cost_usd = COALESCE(NULLIF($6::numeric, 0), total_cost_usd),
+                       total_tokens = COALESCE($5::integer, total_tokens),
+                       total_cost_usd = COALESCE($6::numeric, total_cost_usd),
                        model_used = COALESCE($7, model_used),
                        completed_at = now()
                  WHERE id = $1 AND tenant_id = $8 AND status = 'running'
@@ -372,6 +372,8 @@ async def complete_run(
                 model_used,
                 tenant_id,
             )
+            if outcome != "UPDATE 1":
+                return
             logger.info(
                 "ledger.run_completed",
                 run_id=str(run_id),
@@ -382,7 +384,7 @@ async def complete_run(
         logger.warning(
             "ledger.complete_run_failed",
             run_id=str(run_id),
-            error=str(exc),
+            error_type=type(exc).__name__,
         )
 
 

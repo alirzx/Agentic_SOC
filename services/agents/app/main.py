@@ -45,7 +45,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from app.integrations.tkg.tools import validate_recon_configuration
 
     validate_privacy_configuration()
-    validate_recon_configuration()
+    from pydantic import ValidationError
+
+    from app.core.investigation_settings import chat_transport_settings, investigation_settings
+
+    try:
+        runtime = investigation_settings()
+        transport = chat_transport_settings()
+    except ValidationError as exc:
+        locations = sorted({'.'.join(map(str, item["loc"])) or "run_ttl_seconds" for item in exc.errors(include_input=False)})
+        raise ValueError("Invalid investigation or LLM configuration fields: " + ", ".join(locations)) from None
+    recon = validate_recon_configuration()
+    if recon and recon.timeout_seconds >= min(runtime.recon_seconds, runtime.deadline_seconds):
+        raise ValueError("Investigator Recon stage and workflow must outlast the TKG Recon deadline")
+    logger.info("investigation.effective_config", runtime=runtime.model_dump(), transport=transport.model_dump(),
+                recon=recon.model_dump() if recon else {"enabled": False})
     # Seed playbook store with default templates
     try:
         store = PlaybookStore.default()

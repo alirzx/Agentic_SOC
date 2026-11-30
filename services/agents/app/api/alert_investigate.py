@@ -261,7 +261,18 @@ async def investigate_alert(req: AlertInvestigateRequest, request: Request) -> A
         relatedAlertIds=related_ids,
         pivot=pivot,
     )
-    await run_store.put_run(run_id, {**pending.model_dump(), "_tenant_owner": tenant_id})
+    try:
+        raw_nonce = request.headers.get("X-Idempotency-Key")
+        nonce = UUID(raw_nonce) if raw_nonce else None
+        winner = await run_store.claim_launch(
+            run_id, {**pending.model_dump(), "_tenant_owner": tenant_id}, f"alert/{alert_id}", nonce,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid investigation idempotency key") from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, "Investigation launch unavailable") from exc
+    if winner != run_id:
+        return await get_alert_investigation(winner, request)
     logger.info(
         "alert_investigate.start",
         run_id=run_id,
@@ -298,9 +309,10 @@ async def investigate_alert(req: AlertInvestigateRequest, request: Request) -> A
 async def get_alert_investigation(run_id: str, request: Request) -> AgentInvestigationOut:
     """Poll run status only for the authenticated tenant owner."""
     run = await run_store.get_run(run_id)
-    if not run:
-        # Last resort: ledger row written with the same run_id (survives Redis loss).
-        run = await _hydrate_from_ledger(run_id)
+    if run:
+        await require_run_owner(request, run.get("_tenant_owner"))
+    if not run or run.get("status") not in run_store.TERMINAL_STATES:
+        run = await _hydrate_from_ledger(run_id, cached=run) or run
     if not run:
         raise HTTPException(status_code=404, detail="Investigation run not found")
     await require_run_owner(request, run.get("_tenant_owner"))
@@ -315,7 +327,7 @@ async def get_alert_investigation(run_id: str, request: Request) -> AgentInvesti
     return AgentInvestigationOut.model_validate(run)
 
 
-async def _hydrate_from_ledger(run_id: str) -> dict[str, Any] | None:
+async def _hydrate_from_ledger(run_id: str, *, cached=None) -> dict[str, Any] | None:
     """Rebuild a poll document from ``investigation_runs`` when the store misses."""
     try:
         from app.investigator import ledger
@@ -326,6 +338,11 @@ async def _hydrate_from_ledger(run_id: str) -> dict[str, Any] | None:
     except (ValueError, TypeError):
         return None
     if not row:
+        return None
+    if cached and (
+        str(row.get("tenant_id")) != cached.get("_tenant_owner")
+        or row.get("status") not in run_store.TERMINAL_STATES
+    ):
         return None
     started = row.get("started_at")
     completed = row.get("completed_at")
@@ -344,7 +361,10 @@ async def _hydrate_from_ledger(run_id: str) -> dict[str, Any] | None:
         "error": row.get("error"),
         "_tenant_owner": str(row["tenant_id"]) if row.get("tenant_id") else None,
     }
-    await run_store.put_run(run_id, doc)
+    if cached:
+        doc = {**cached, **{key: doc[key] for key in ("status", "findings", "completedAt", "model", "error")}}
+    # The active writer can still publish fuller output. A poll read must never write over it.
+    return doc
     return doc
 
 

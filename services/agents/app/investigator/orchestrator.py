@@ -15,7 +15,7 @@ import asyncio
 import contextlib
 import uuid
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -23,6 +23,7 @@ from langgraph.graph import END, START, StateGraph
 from opentelemetry import trace
 
 from app.core.cost_telemetry import CostTracker
+from app.core.investigation_settings import investigation_settings
 from app.privacy.context import PrivacyConfigurationError, async_privacy_context
 from app.privacy.tenant import resolve_tenant_for_llm
 
@@ -49,7 +50,37 @@ except Exception:
 # ---------------------------------------------------------------------------
 
 
-def _safe_node(fn):
+_active_runs: dict[str, int] = {}
+
+
+@contextlib.contextmanager
+def _workspace_slot(workspace: str):
+    active = _active_runs.get(workspace, 0)
+    if active >= investigation_settings().concurrent_runs_per_workspace:
+        raise RuntimeError("workspace_investigation_capacity")
+    _active_runs[workspace] = active + 1
+    try:
+        yield
+    finally:
+        remaining = _active_runs[workspace] - 1
+        if remaining:
+            _active_runs[workspace] = remaining
+        else:
+            del _active_runs[workspace]
+
+
+async def _bounded_graph_events(events, deadline):
+    async with contextlib.aclosing(events):
+        while True:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    event = await anext(events)
+            except StopAsyncIteration:
+                return
+            yield event
+
+
+def _safe_node(fn, timeout_field):
     """Wrap an async node so exceptions are captured in state instead of crashing the graph.
     Also emits an OpenTelemetry span per node execution."""
     import functools
@@ -62,18 +93,19 @@ def _safe_node(fn):
             span.set_attribute("case.id", case_id)
             span.set_attribute("agent.name", fn.__name__)
             try:
-                result = await fn(state_dict)
+                async with asyncio.timeout(getattr(investigation_settings(), timeout_field)):
+                    result = await fn(state_dict)
                 span.set_attribute("agent.status", result.get("status", "unknown"))
                 return result
             except Exception as exc:  # noqa: BLE001
-                span.record_exception(exc)
-                span.set_status(trace.StatusCode.ERROR, str(exc))
+                category = "stage_deadline" if isinstance(exc, TimeoutError) else "stage_failure"
+                span.set_status(trace.StatusCode.ERROR, category)
                 state = InvestigatorState.from_dict(state_dict)
                 state.status = "failed"
-                state.error = str(exc)
-                state.completed_at = datetime.utcnow()
-                state.log(StepKind.ERROR, fn.__name__, f"Node failed: {exc}")
-                logger.error(f"{fn.__name__} failed", case_id=state.case_id, error=str(exc))
+                state.error = category
+                state.completed_at = datetime.now(UTC)
+                state.log(StepKind.ERROR, fn.__name__, category)
+                logger.error("investigation.stage_failed", agent=fn.__name__, error_type=type(exc).__name__)
                 return state.to_dict()
 
     return wrapper
@@ -106,10 +138,10 @@ def _build_graph():
 
     builder = StateGraph(dict)
 
-    builder.add_node("recon", _safe_node(run_recon))
-    builder.add_node("forensic", _safe_node(run_forensic))
-    builder.add_node("responder", _safe_node(run_responder))
-    builder.add_node("report_writer", _safe_node(run_report_writer))
+    builder.add_node("recon", _safe_node(run_recon, "recon_seconds"))
+    builder.add_node("forensic", _safe_node(run_forensic, "forensic_seconds"))
+    builder.add_node("responder", _safe_node(run_responder, "responder_seconds"))
+    builder.add_node("report_writer", _safe_node(run_report_writer, "report_writer_seconds"))
 
     builder.add_edge(START, "recon")
 
@@ -194,7 +226,9 @@ class InvestigatorOrchestrator:
             try:
                 async with scope:
                     async with tracker:
-                        result = await self._graph.ainvoke(initial.to_dict())
+                        with _workspace_slot(tenant_id):
+                            async with asyncio.timeout(investigation_settings().deadline_seconds):
+                                result = await self._graph.ainvoke(initial.to_dict())
                         final = InvestigatorState.from_dict(result)
                         # Stash cost summary so the API/UI can surface it.
                         final.cost_summary = tracker.summary()
@@ -326,45 +360,49 @@ class InvestigatorOrchestrator:
         try:
             await tracker.__aenter__()
             scope = async_privacy_context(privacy_tenant) if privacy_tenant is not None else contextlib.nullcontext()
-            async with scope:
-                async for event in self._graph.astream(initial.to_dict()):
-                    # event is {node_name: state_dict}
-                    for node_name, state_dict in event.items():
-                        state = InvestigatorState.from_dict(state_dict)
-                        last_state = state
-                        # Only emit audit-log entries we haven't seen yet
-                        new_entries = state.audit_log[emitted_count:]
-                        for offset, entry in enumerate(new_entries):
-                            seq = emitted_count + offset
-                            kind_val = entry.kind.value if hasattr(entry.kind, "value") else str(entry.kind)
-                            ts_str = entry.timestamp.isoformat() if hasattr(entry.timestamp, "isoformat") else str(entry.timestamp)
-                            # Persist before emitting so subscribers can deep-link
-                            if tenant_uuid is not None:
-                                await ledger.record_event(
-                                    run_id=run_uuid,
-                                    tenant_id=tenant_uuid,
-                                    seq=seq,
-                                    kind=kind_val,
-                                    agent=entry.agent,
-                                    summary=entry.summary,
-                                    payload=entry.metadata,
-                                    input_hash=entry.input_hash,
-                                    output_hash=entry.output_hash,
-                                    duration_ms=int(entry.duration_ms),
-                                    timestamp=entry.timestamp,
-                                )
-                            yield {
-                                "type": "step",
-                                "kind": kind_val,
-                                "agent": entry.agent,
-                                "summary": entry.summary,
-                                "node": node_name,
-                                "case_id": case_id,
-                                "run_id": str(run_uuid),
-                                "seq": seq,
-                                "ts": ts_str,
-                            }
-                        emitted_count = len(state.audit_log)
+            deadline = asyncio.get_running_loop().time() + investigation_settings().deadline_seconds
+            with _workspace_slot(tenant_id):
+                async with scope, contextlib.aclosing(
+                    _bounded_graph_events(self._graph.astream(initial.to_dict()), deadline)
+                ) as events:
+                    async for event in events:
+                        # event is {node_name: state_dict}
+                        for node_name, state_dict in event.items():
+                            state = InvestigatorState.from_dict(state_dict)
+                            last_state = state
+                            # Only emit audit-log entries we haven't seen yet
+                            new_entries = state.audit_log[emitted_count:]
+                            for offset, entry in enumerate(new_entries):
+                                seq = emitted_count + offset
+                                kind_val = entry.kind.value if hasattr(entry.kind, "value") else str(entry.kind)
+                                ts_str = entry.timestamp.isoformat() if hasattr(entry.timestamp, "isoformat") else str(entry.timestamp)
+                                # Persist before emitting so subscribers can deep-link
+                                if tenant_uuid is not None:
+                                    await ledger.record_event(
+                                        run_id=run_uuid,
+                                        tenant_id=tenant_uuid,
+                                        seq=seq,
+                                        kind=kind_val,
+                                        agent=entry.agent,
+                                        summary=entry.summary,
+                                        payload=entry.metadata,
+                                        input_hash=entry.input_hash,
+                                        output_hash=entry.output_hash,
+                                        duration_ms=int(entry.duration_ms),
+                                        timestamp=entry.timestamp,
+                                    )
+                                yield {
+                                    "type": "step",
+                                    "kind": kind_val,
+                                    "agent": entry.agent,
+                                    "summary": entry.summary,
+                                    "node": node_name,
+                                    "case_id": case_id,
+                                    "run_id": str(run_uuid),
+                                    "seq": seq,
+                                    "ts": ts_str,
+                                }
+                            emitted_count = len(state.audit_log)
 
             # Capture cost summary before emitting done so the UI sees it.
             cost_summary = tracker.summary()
@@ -429,7 +467,7 @@ class InvestigatorOrchestrator:
                 "investigation.stream.error",
                 case_id=case_id,
                 run_id=str(run_uuid),
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
             if tenant_uuid is not None:
                 await ledger.complete_run(
@@ -441,7 +479,7 @@ class InvestigatorOrchestrator:
                 )
             yield {
                 "type": "error",
-                "error": str(exc),
+                "error": "workflow_deadline" if isinstance(exc, TimeoutError) else "workflow_failed",
                 "case_id": case_id,
                 "run_id": str(run_uuid),
             }

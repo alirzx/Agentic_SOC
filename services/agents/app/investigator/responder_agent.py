@@ -18,6 +18,7 @@ import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.cost_telemetry import last_llm_call_record
+from app.core.investigation_settings import investigation_settings
 from app.llm import safe_ainvoke
 from app.llm.factory import make_chat_model, resolve_model_alias
 from app.prompt_serialization import summarize_structure_for_llm
@@ -64,7 +65,7 @@ Respond ONLY with a JSON object:
 
 async def _llm_responder(state: InvestigatorState) -> dict[str, Any]:
     model = resolve_model_alias("investigation")
-    llm = make_chat_model("investigation", temperature=0)
+    llm = make_chat_model("investigation", temperature=0, max_tokens=investigation_settings().responder_output_tokens)
 
     # Defence-in-depth: every field surfaced here originated in attacker-
     # influenced data (alert payloads, banners, dark-web excerpts, LLM
