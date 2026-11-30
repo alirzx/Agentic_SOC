@@ -478,6 +478,9 @@ async def persist_auto_triage(
         return False
 
     verdict = (verdict or "").strip() or "needs_review"
+    from app.agents.dispositions import normalize_disposition
+
+    canonical_verdict = normalize_disposition(verdict, default="")
     recommendations = proposed_actions or []
     alert_uuid = _coerce_uuid(alert_id)
 
@@ -523,6 +526,7 @@ async def persist_auto_triage(
                     json.dumps(
                         {
                             "verdict": verdict,
+                            "canonical_verdict": canonical_verdict or None,
                             "confidence": confidence,
                             "decision_source": tier,
                             "model_version": model_version,

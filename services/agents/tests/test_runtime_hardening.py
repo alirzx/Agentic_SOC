@@ -34,6 +34,35 @@ def test_manual_task_and_suppression_use_pg16_uuid():
     assert "uuid_generate_v4()" not in sql
 
 
+@pytest.mark.asyncio
+async def test_durable_triage_captures_legacy_verdict_and_replay_keeps_the_original(monkeypatch):
+    import json
+    from uuid import uuid4
+
+    from app.investigator import ledger
+
+    tenant, run, alert = uuid4(), uuid4(), uuid4()
+    pool = MagicMock()
+    conn = MagicMock()
+    conn.execute = AsyncMock(side_effect=[
+        "SELECT 1", "INSERT 0 1", "INSERT 0 1", "UPDATE 1", "UPDATE 1",
+        "SELECT 1", "INSERT 0 0", "INSERT 0 0",
+    ])
+    pool.acquire.return_value.__aenter__.return_value = conn
+    monkeypatch.setattr(ledger, "get_pool", AsyncMock(return_value=pool))
+    monkeypatch.setattr(ledger, "_resolve_tenant_id", AsyncMock(return_value=tenant))
+    args = dict(run_id=run, alert_id=str(alert), tenant_ref=str(tenant), alert_summary="Fixture",
+                raw_alert={}, tier="deterministic", confidence=0, rationale="Fixture")
+
+    assert await ledger.persist_auto_triage(**args, verdict="likely_benign")
+    payload = json.loads(conn.execute.await_args_list[2].args[6])
+    assert payload["verdict"] == "likely_benign"
+    assert payload["canonical_verdict"] == "benign"
+    assert payload["confidence"] == 0 and payload["model_version"] is None
+    assert await ledger.persist_auto_triage(**args, verdict="true_positive")
+    assert not any("UPDATE" in call.args[0] for call in conn.execute.await_args_list[5:])
+
+
 def test_run_usage_reaches_ledger():
     tracker = cost_telemetry.CostTracker("run", "tenant")
     tracker.record("fixture", 29401, 20351, 1)

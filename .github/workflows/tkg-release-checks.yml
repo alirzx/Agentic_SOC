@@ -65,7 +65,7 @@ jobs:
       matrix:
         include:
           - service: agents
-            tests: tests/test_tkg_workspace_recon.py tests/test_alert_investigation_tenant_boundary.py tests/test_privacy_packaging_contract.py tests/test_canonical_tenant_privacy.py tests/test_runtime_llm_privacy.py tests/test_orchestrator_router_privacy.py tests/test_privacy_remote_rest_contract.py tests/test_privacy_final_ownership.py tests/test_claim_validation.py tests/test_fused_alert_worker.py tests/test_llm_ops.py::test_committed_prompt_lock_matches_registry tests/test_runtime_hardening.py tests/test_investigator_stage_tracking.py tests/test_investigation_run_store.py
+            tests: tests/test_tkg_workspace_recon.py tests/test_alert_investigation_tenant_boundary.py tests/test_privacy_packaging_contract.py tests/test_canonical_tenant_privacy.py tests/test_runtime_llm_privacy.py tests/test_orchestrator_router_privacy.py tests/test_privacy_remote_rest_contract.py tests/test_privacy_final_ownership.py tests/test_claim_validation.py tests/test_fused_alert_worker.py tests/test_llm_ops.py::test_committed_prompt_lock_matches_registry tests/test_runtime_hardening.py tests/test_investigator_stage_tracking.py tests/test_investigation_run_store.py tests/test_outcome_memory.py
           - service: fusion
             tests: tests/test_alert_sink.py tests/test_deduplicator.py tests/test_alert_model.py
           - service: connectors

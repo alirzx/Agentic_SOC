@@ -46,10 +46,12 @@ LANGUAGE sql IMMUTABLE STRICT AS $$
 $$;
 
 CREATE FUNCTION tkg_capture_triage() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE previous_tenant text := current_setting('app.current_tenant_id', true);
+DECLARE
+    previous_tenant text := current_setting('app.current_tenant_id', true);
+    canonical_verdict text := coalesce(NEW.payload->>'canonical_verdict', NEW.payload->>'verdict', '');
 BEGIN
     IF NEW.agent NOT LIKE 'auto_triage:%'
-       OR coalesce(NEW.payload->>'verdict','') NOT IN
+       OR canonical_verdict NOT IN
           ('true_positive','benign_true_positive','false_positive','needs_review','benign')
        OR jsonb_typeof(NEW.payload->'confidence') IS DISTINCT FROM 'number' THEN
         RETURN NEW;
@@ -64,7 +66,7 @@ BEGIN
         jsonb_strip_nulls(jsonb_build_object(
           'decision_id',NEW.id,'alert_row_id',a.id,'investigation_run_id',NEW.run_id,
           'agent_id',NEW.agent,'tier',substring(NEW.agent from length('auto_triage:')+1),
-          'verdict',NEW.payload->>'verdict','confidence',NEW.payload->'confidence',
+          'verdict',canonical_verdict,'confidence',NEW.payload->'confidence',
           'confidence_semantics','soc_reported_score_0_1','decided_at',NEW.ts,
           'model_version',tkg_derived_text(NEW.payload->>'model_version',128),
           'decision_source',tkg_derived_text(NEW.payload->>'decision_source',128),
