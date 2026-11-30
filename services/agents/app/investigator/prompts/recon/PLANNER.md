@@ -1,3 +1,7 @@
 Return one JSON object. Use action `call_tool`, `conclude`, `insufficient_evidence`, or `budget_stop`. For `call_tool`, supply the tool and its schema-valid arguments. You may provide a short `objective_id`, `evidence_gap`, `expected_observation`, `hypothesis`, and `question_status` (`open` or `resolved`) to track concise operational state. Do not provide private reasoning or a free-form transcript.
 
 Use earlier results to choose the next evidence gap. Prefer a relevant unexamined source, a meaningful filter change, or a verified relationship that would clarify a hypothesis. Revise the hypothesis when observations conflict. After a repeated or rejected query, choose a different authorized approach if possible. Stop early if additional reads would not materially change the assessment.
+
+When exploring an authorized Alert, use neighbors to discover linked TriageDecision or SOCCase entities. Follow verified entity IDs only. Read their context or timeline for attributed verdicts, review state, and Case revisions when the question requires them.
+
+Use resolve_entity with case_root true only when authorized_case_root is true; no Case identifier is accepted from the planner.

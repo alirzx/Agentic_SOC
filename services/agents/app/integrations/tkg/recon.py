@@ -48,7 +48,37 @@ def protected(workspace):
     return privacy_required() and gateway is not None and str(gateway.tenant_id) == str(workspace)
 
 
-def prompt_evidence(items, excerpt_chars=360):
+_DERIVED_LABELS = {
+    "soc_verdict": {"true_positive", "benign_true_positive", "false_positive", "benign", "needs_review"},
+    "soc_review_status": {"pending", "approved", "rejected", "overridden"},
+    "soc_decision_source": {"llm", "deterministic", "cached", "memory", "override", "business_context"},
+    "soc_severity": {"info", "low", "medium", "high", "critical"},
+    "soc_status": {"new", "triaged", "investigating", "contained", "resolved", "closed"},
+}
+_DERIVED_COUNTS = {"soc_alert_count", "soc_binding_alert_count", "soc_part", "soc_part_count", "soc_revision"}
+
+
+def derived_value(predicate, value):
+    key = predicate.casefold().replace(" ", "_") if isinstance(predicate, str) else ""
+    if key in _DERIVED_LABELS and isinstance(value, str) and value in _DERIVED_LABELS[key]:
+        return value
+    if key in _DERIVED_COUNTS:
+        if type(value) is int and 0 <= value <= 2**31 - 1:
+            return value
+        if isinstance(value, str) and len(value) <= 10 and value.isascii() and value.isdecimal():
+            number = int(value)
+            return number if number <= 2**31 - 1 else None
+    if key == "soc_confidence" and type(value) in (str, int, float):
+        try:
+            score = float(value)
+        except ValueError:
+            return None
+        if 0 <= score <= 1:
+            return score
+    return None
+
+
+def prompt_evidence(items, excerpt_chars=360, *, derived_context=False):
     """Project selected graph fields and bounded untrusted Search excerpts for DLP."""
     import re
     from datetime import datetime
@@ -106,7 +136,13 @@ def prompt_evidence(items, excerpt_chars=360):
                 if row.get("contested"):
                     entry["contested"] = True
                 literal = row.get("object_value")
-                if type(literal) in (bool, int, float):
+                predicate = row.get("predicate_key") or row.get("predicate_label")
+                is_soc_value = isinstance(predicate, str) and predicate.casefold().replace(" ", "_").startswith("soc_")
+                if is_soc_value:
+                    if derived_context and (value := derived_value(predicate, literal)) is not None:
+                        entry["object_value"] = value
+                        entry["interpretation"] = "attributed_soc_record"
+                elif type(literal) in (bool, int, float):
                     entry["object_value"] = literal
                 for key in ("predicate_key", "predicate_label", "other_type", "entity_type"):
                     value = row.get(key)
@@ -212,7 +248,8 @@ def history_prompt(state, *, assessment=False):
     prompt_name = "recon.final_assessment" if assessment else "recon.evidence_policy"
     prompt = default_registry().get(prompt_name).text
     selected = []
-    content = pack_context(history, prompt_evidence(history.get("evidence", []), history.get("excerpt_chars", 360)),
+    content = pack_context(history, prompt_evidence(history.get("evidence", []), history.get("excerpt_chars", 360),
+                                                    derived_context=history.get("derived_context", False)),
                            history.get("context_tokens", 8000), selected=selected)
     if not assessment:
         return "\n" + prompt + content
@@ -282,10 +319,10 @@ async def choose(state, session):
     )) + json.dumps(schemas)
     content = pack_context(
         {"alert": state.alert_summary[:1000], "seeds": session.seed_metadata or list(session.seeds),
-         "examined": sorted(session.examined), "tool_calls_left": limits.max_tool_calls - session.calls,
+         "examined": sorted(session.examined), "authorized_case_root": bool(session.case_bindings), "tool_calls_left": limits.max_tool_calls - session.calls,
          "requests_left": limits.max_transport_requests - session.requests, "objectives": session.objectives,
          "queries_completed": len(session.seen), "retryable_queries": len(session.memory.retryable_queries)},
-        prompt_evidence(session.evidence, limits.semantic_excerpt_chars), limits.history_context_tokens,
+        prompt_evidence(session.evidence, limits.semantic_excerpt_chars, derived_context=limits.derived_context_enabled), limits.history_context_tokens,
     )
     llm = make_chat_model(
         "recon", temperature=0, max_tokens=limits.max_planner_output_tokens,
@@ -421,6 +458,7 @@ async def reason(state, session, registry, assess, planner=choose):
             "limits": {"tools": limits.max_tool_calls, "requests": limits.max_transport_requests,
                        "model_calls": limits.max_llm_calls, "model_tokens": limits.max_model_tokens},
             "context_tokens": limits.history_context_tokens,
+            "derived_context": limits.derived_context_enabled,
             "excerpt_chars": limits.semantic_excerpt_chars,
             "coverage": stats,
             "tool_calls": session.calls,
@@ -455,7 +493,11 @@ async def reason(state, session, registry, assess, planner=choose):
     try:
         try:
             if limits.preflight_enabled and session.bindings:
+                if session.case_bindings and session.calls < limits.max_tool_calls - 1:
+                    await preflight("resolve_entity", {"case_root": True})
                 for seed_id in list(session.seeds)[:min(limits.preflight_seeds, max(0, limits.max_tool_calls - 1))]:
+                    if session.calls >= limits.max_tool_calls - 1:
+                        break
                     await preflight("resolve_entity", {} if seed_id == "seed-1" else {"seed_id": seed_id})
                 for entity in dict.fromkeys(entity for _, entity in session.depth):
                     if session.calls >= max(0, limits.max_tool_calls - 1):
@@ -529,7 +571,7 @@ async def reason(state, session, registry, assess, planner=choose):
         except (asyncpg.PostgresError, httpx.TransportError, APIError) as exc:
             outcome = "history_dependency_unavailable"
             logger.warning("tkg.recon.degraded", error_type=type(exc).__name__)
-        if not session.seeds:
+        if not session.seeds and not session.case_bindings:
             outcome = "no_authorized_seed"
         elif not session.bindings:
             outcome = "no_workspace_binding"
@@ -610,6 +652,7 @@ async def create_session(scope, case_scope, limits, state):
     if pool is None:
         raise ConnectionError("investigation database unavailable")
     case_total = case_eligible = None
+    case_bindings = []
     async with asyncio.timeout(10), pool.acquire() as conn, conn.transaction():
         await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", str(scope[0]))
         if case_scope:
@@ -633,20 +676,32 @@ async def create_session(scope, case_scope, limits, state):
             "severity": row["severity"], "source": row["connector_type"],
             "observed": row["event_time"].isoformat() if row["event_time"] else None, "pending": row["pending"],
         } for key, row in roots.items()}
+        if case_scope and limits.derived_context_enabled:
+            case_bindings = await conn.fetchval(
+                """WITH revisions AS (
+                    SELECT binding_id,state,dense_rank() OVER (PARTITION BY binding_id ORDER BY observed_at DESC) AS age
+                    FROM tkg_knowledge_deliveries WHERE tenant_id=$1 AND record_id=$2 AND record_kind='case_record'
+                ), committed AS (
+                    SELECT binding_id FROM revisions WHERE age=1 GROUP BY binding_id HAVING bool_and(state='bound')
+                )
+                SELECT coalesce(array_agg(binding_id),'{}') FROM committed""", *scope,
+            )
         binding_rows = []
-        if seeds:
+        if seeds or case_bindings:
             connector_ids = sorted({connector for _, connector in seeds.values() if connector})
             binding_rows = await conn.fetch(
                 """SELECT *,count(*) OVER () AS active_count FROM workspace_tkg_bindings WHERE tenant_id=$1 AND enabled
-                ORDER BY coalesce(connector_id=ANY($2::uuid[]),false) DESC,kb_id,id LIMIT $3""",
-                scope[0], connector_ids, limits.max_bindings,
+                ORDER BY id=ANY($4::uuid[]) DESC,coalesce(connector_id=ANY($2::uuid[]),false) DESC,kb_id,id LIMIT $3""",
+                scope[0], connector_ids, limits.max_bindings, case_bindings,
             )
     omitted_bindings = binding_rows[0]["active_count"] - len(binding_rows) if binding_rows else 0
     bindings = [Binding.from_row(row, scope[0]) for row in binding_rows]
     alert_id, connector = next(iter(seeds.values()), (None, None))
     return Session(pool, None, scope[0], alert_id, connector, bindings, limits,
                    seeds=seeds, case_total=case_total, case_eligible=case_eligible, seed_metadata=metadata,
-                   omitted_bindings=omitted_bindings, investigation_id=str(state.run_id))
+                   omitted_bindings=omitted_bindings, investigation_id=str(state.run_id),
+                   case_identity=scope[1] if case_scope else None,
+                   case_bindings={binding.id for binding in bindings if binding.id in case_bindings})
 
 
 async def assess_with_history(state, assess):

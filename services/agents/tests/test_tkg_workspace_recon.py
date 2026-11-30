@@ -3,9 +3,9 @@
 import hashlib
 import hmac
 import json
-from uuid import UUID
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -479,3 +479,38 @@ def test_explicit_zero_usage_reconciles_without_releasing_ambiguous_usage():
     assert budget.tokens == 0 and budget.estimated_cost == 0
     assert budget.reported_calls == 1 and budget.reported_cost == 0
     assert budget.provider_calls == 1
+
+
+def test_derived_fact_projection_preserves_zero_and_does_not_forward_arbitrary_strings():
+    from app.integrations.tkg.recon import prompt_evidence
+    data = {"tool": "tkg.get_entity_context", "status": "complete", "data": {"facts": [
+        {"predicate_key": "soc_verdict", "object_value": "benign_true_positive"},
+        {"predicate_key": "soc_confidence", "object_value": "0"},
+        {"predicate_key": "soc_binding_alert_count", "object_value": "24"},
+        {"predicate_key": "soc_rationale", "object_value": "arbitrary untrusted prose"},
+    ]}}
+    facts = prompt_evidence([data], derived_context=True)[0]["facts"]
+    assert list(fact.get("object_value") for fact in facts) == ["benign_true_positive", 0, 24, None]
+    assert facts[0]["interpretation"] == "attributed_soc_record"
+    assert all("object_value" not in fact for fact in prompt_evidence([data])[0]["facts"])
+
+
+@pytest.mark.asyncio
+async def test_case_root_resolution_requires_bound_scope(binding):
+    from unittest.mock import AsyncMock
+
+    session = Session(None, None, binding.tenant_id, None, None, [binding], Limits(), seeds={})
+    assert await session.execute("resolve_entity", {"case_root": True}) == [
+        {"tool": "tkg.resolve_entity", "status": "unauthorized_seed"},
+    ]
+    session.case_identity = uuid4()
+    session.case_bindings = {binding.id}
+    session.post = AsyncMock(return_value={
+        "schema_version": "soorin.identity-resolution.v1", "knowledge_base_id": str(binding.kb_id),
+        "tenant_id": binding.tkg_tenant, "status": "resolved", "automatic": True,
+        "candidates": [{"entity_id": str(uuid4()), "has_conflict": False}],
+    })
+    result = await session.execute("resolve_entity", {"case_root": True})
+    assert result[0]["status"] == "resolved"
+    assert session.post.await_args.args[2]["source_identifier"] == str(session.case_identity)
+    assert session.post.await_args.args[2]["authority_name"] == "soc_case_id"

@@ -4,16 +4,16 @@
     "version": "2"
   },
   "recon.evidence_policy": {
-    "sha256": "6eedafbc866da41194516f61e5747f88046275bbea151d54551476dccf3e9174",
-    "version": "2"
+    "sha256": "dd94a000a03abf5e940fa0ac9c90abb2f6d04826db52b9d1afcc9649bcd55997",
+    "version": "3"
   },
   "recon.final_assessment": {
     "sha256": "484074d57c6153b765d09f327f7fec7e39c71dcdba77358fa3fcd1e7056c9cc8",
     "version": "2"
   },
   "recon.planner": {
-    "sha256": "888d372f43793f6c58b05c5b09353eae89f1e17cd1a789810c2a1ce0789625fc",
-    "version": "2"
+    "sha256": "d8d41154f4247ab3ff25a1799f751e1aee40a9a2e07b2459f2eaa503bb4e9b81",
+    "version": "3"
   },
   "recon.system": {
     "sha256": "49e578ed32cdd1625106687a049d902e8146b425f271d1b45b2eb2d4ec162a98",

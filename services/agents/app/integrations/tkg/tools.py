@@ -36,6 +36,7 @@ class Limits(BaseSettings):
     preflight_enabled: bool = True
     preflight_seeds: int = Field(2, ge=0, le=3)
     loop_enabled: bool = False
+    derived_context_enabled: bool = False
     profile: Literal["standard", "deep_case"] = "standard"
     max_iterations: int = Field(8, ge=1, le=20)
     max_llm_calls: int = Field(9, ge=1, le=21)
@@ -125,10 +126,11 @@ class Resolve(Args):
 
     seed_id: Annotated[str, StringConstraints(pattern=r"^seed-[1-9][0-9]?$")] | None = None
     candidate_id: Annotated[str, StringConstraints(pattern=r"^candidate-[1-9][0-9]{0,3}$")] | None = None
+    case_root: bool = False
 
     @model_validator(mode="after")
     def single_target(self):
-        if self.seed_id and self.candidate_id:
+        if sum(bool(value) for value in (self.seed_id, self.candidate_id, self.case_root)) > 1:
             raise ValueError("choose one resolve target")
         return self
 
@@ -240,11 +242,14 @@ class ReconInvestigationMemory:
 
 class Session:
     def __init__(self, pool, http, workspace, alert_id, connector, bindings, limits, *, seeds=None, case_total=None,
-                 case_eligible=None, seed_metadata=None, omitted_bindings=0, investigation_id=None):
+                 case_eligible=None, seed_metadata=None, omitted_bindings=0, investigation_id=None,
+                 case_identity=None, case_bindings=()):
         self.pool, self.http = pool, http
         self.workspace, self.alert_id, self.connector = workspace, alert_id, connector
         self.bindings, self.limits = bindings, limits
         self.seeds = seeds if seeds is not None else {"seed-1": (alert_id, connector)}
+        self.case_identity = case_identity
+        self.case_bindings = frozenset(case_bindings)
         self.case_total = case_total
         self.case_eligible = case_eligible if case_eligible is not None else len(self.seeds)
         self.seed_metadata = seed_metadata or {}
@@ -312,13 +317,16 @@ class Session:
             if "candidate_id" in args:
                 await self.require_enabled(b)
                 return self.verify_candidate(b, args["candidate_id"])
+            case_root = args.get("case_root") is True
+            if case_root and (self.case_identity is None or b.id not in self.case_bindings):
+                raise ReadError("unauthorized_seed")
             body = dict(
                 tenant_id=b.tkg_tenant,
                 source_system=b.source_system,
                 source_instance=b.source_instance,
-                entity_type="SecurityAlert",
-                authority_name="soc_alert_row_id",
-                source_identifier=str(self.seeds[args.get("seed_id", "seed-1")][0]),
+                entity_type="SOCCase" if case_root else "SecurityAlert",
+                authority_name="soc_case_id" if case_root else "soc_alert_row_id",
+                source_identifier=str(self.case_identity if case_root else self.seeds[args.get("seed_id", "seed-1")][0]),
             )
             doc = await self.post(b, "knowledge/resolve", body)
             if (
@@ -458,11 +466,14 @@ class Session:
         seed_id = args.get("seed_id", "seed-1")
         candidate_id = args.get("candidate_id") if name == "resolve_entity" else None
         candidate = self.candidates.get(candidate_id)
-        seed = self.seeds.get(seed_id) if name == "resolve_entity" and not candidate_id else None
-        if name == "resolve_entity" and seed is None and candidate is None:
+        case_root = name == "resolve_entity" and args.get("case_root") is True
+        seed = self.seeds.get(seed_id) if name == "resolve_entity" and not candidate_id and not case_root else None
+        if name == "resolve_entity" and seed is None and candidate is None and not (case_root and self.case_bindings):
             return [{"tool": "tkg.resolve_entity", "status": "unauthorized_seed"}]
         for b in self.bindings:
             entity = args.get("entity")
+            if case_root and b.id not in self.case_bindings:
+                continue
             if candidate is not None and candidate.binding_id != b.id:
                 continue
             if seed is not None and (b.connector_id != seed[1] or b.source_system != "splunk"):
