@@ -187,7 +187,7 @@ Displayed USD costs are usage-based estimates. Provider invoices are reconciled 
 - Connector ingest → Kafka → fused alerts in PostgreSQL, with an optional TKG outbox.
 - Autonomous triage with copilot / dry-run response by default (human approval for real actions).
 - Investigation Rail + replayable Investigation Ledger.
-- Optional workspace-scoped TKG delivery coverage and run-specific historical evidence in the Case TKG tab. [Integration and operator guide](docs/deployment/SERVER55_TKG_QUALIFICATION.md) · [Sprint 4 qualification](docs/deployment/TKG_SPRINT4_FINAL_QUALIFICATION.md)
+- Optional workspace-scoped TKG delivery coverage and run-specific historical evidence in the Case TKG tab. [Integration and operator guide](docs/deployment/SERVER55_TKG_QUALIFICATION.md) · [Sprint 4 qualification](docs/deployment/TKG_SPRINT4_FINAL_QUALIFICATION.md) · [Derived decisions and Case membership](docs/deployment/SOC_DERIVED_KNOWLEDGE_V1.md)
 - Hunt-as-Code and `/hunt` workbench.
 - Soorin golden playbooks and technique mapping under `playbooks/doc/` and `services/agents/app/runtime/playbooks/`.
 
