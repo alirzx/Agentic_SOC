@@ -12,6 +12,8 @@ receipt_polls = Counter("aisoc_tkg_receipt_polls_total", "Receipt poll outcomes"
 receipt_seconds = Histogram("aisoc_tkg_receipt_poll_seconds", "Receipt poll duration", registry=registry)
 queue = Gauge("aisoc_tkg_queue_entries", "Outbox and receipt backlog", ("queue",), registry=registry)
 oldest = Gauge("aisoc_tkg_queue_oldest_seconds", "Age of the oldest backlog entry", ("queue",), registry=registry)
+record_transitions = Counter("aisoc_tkg_record_transitions_total", "Delivery and receipt outcomes by record kind",
+                             ("record_kind", "phase", "state"), registry=registry)
 
 
 def export(role):

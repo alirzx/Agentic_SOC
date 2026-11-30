@@ -454,6 +454,7 @@ async def persist_auto_triage(
     iterations: int = 0,
     tokens: int = 0,
     cost_usd: float = 0.0,
+    model_version: str | None = None,
 ) -> bool:
     """Durably record an auto-triage outcome (issue #571) in ONE transaction:
 
@@ -505,7 +506,7 @@ async def persist_auto_triage(
                     json.dumps(raw_alert or {}),
                     f"kafka:auto_triage:{tier}",
                 )
-                await conn.execute(
+                event_insert = await conn.execute(
                     """
                     INSERT INTO investigation_events
                       (id, run_id, tenant_id, seq, ts, kind, agent, summary,
@@ -523,6 +524,8 @@ async def persist_auto_triage(
                         {
                             "verdict": verdict,
                             "confidence": confidence,
+                            "decision_source": tier,
+                            "model_version": model_version,
                             "rationale": rationale,
                             "findings": findings or [],
                             "proposed_actions": recommendations,
@@ -530,17 +533,22 @@ async def persist_auto_triage(
                         }
                     ),
                 )
+                # A replay retains the original authoritative event, summary and
+                # outbox revision. It does not reapply a newly generated verdict.
+                if event_insert == "INSERT 0 0":
+                    return True
                 await conn.execute(
                     """
                     UPDATE investigation_runs
                        SET status = 'completed', iterations = $2,
                            total_tokens = $3, total_cost_usd = $4, completed_at = now()
-                     WHERE id = $1
+                     WHERE id = $1 AND tenant_id = $5
                     """,
                     run_id,
                     iterations,
                     tokens,
                     cost_usd,
+                    tenant_id,
                 )
                 if alert_uuid is not None:
                     # Surface the automated verdict on the alert row. Status is

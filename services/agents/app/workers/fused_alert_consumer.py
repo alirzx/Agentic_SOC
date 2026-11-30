@@ -604,6 +604,7 @@ class FusedAlertTriageWorker:
         cost_usd = 0.0
         tokens = 0
         reused_verdict = False
+        model_version = None
         if decision.decision is Decision.DEDUPLICATED and decision.cached_verdict:
             _METRICS["deduplicated"] += 1
             verdict = decision.cached_verdict.get("verdict")
@@ -633,6 +634,9 @@ class FusedAlertTriageWorker:
                     _METRICS["deterministic"] += 1
                 cost_usd = tracker.total_cost_usd
                 tokens = tracker.total_tokens
+                models = tracker.summary()["models"]
+                if tier == "llm" and len(models) == 1:
+                    model_version = models[0]
             verdict = state.verdict
             confidence = state.confidence
             # Never complete with a null/empty verdict (issue #571): if both the
@@ -677,6 +681,7 @@ class FusedAlertTriageWorker:
             tokens=tokens,
             cost_usd=cost_usd,
             signature=fingerprint,
+            model_version=model_version,
         )
 
         # Wave 1 — write the durable outcome back as a per-signature prior so
@@ -1048,6 +1053,7 @@ class FusedAlertTriageWorker:
         tokens: int = 0,
         cost_usd: float = 0.0,
         signature: str | None = None,
+        model_version: str | None = None,
     ) -> None:
         """Durably persist the triage outcome (issue #571).
 
@@ -1084,6 +1090,7 @@ class FusedAlertTriageWorker:
             iterations=state.iteration_count,
             tokens=tokens,
             cost_usd=cost_usd,
+            model_version=model_version,
         )
 
         # === Phase 2: Create Runbook Task for needs_review ===

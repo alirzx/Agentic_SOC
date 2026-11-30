@@ -10,7 +10,7 @@ import httpx
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from . import metrics
+from . import derived, metrics
 from .binding import Binding, BindingError, tls_context
 from .worker import DeliveryError, receipt_state, request_json
 
@@ -37,6 +37,7 @@ RETURNING d.id,d.tenant_id,d.binding_id,d.receipt_id,d.reconcile_fence,d.reconci
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AISOC_TKG_RECONCILE_", extra="ignore", env_ignore_empty=True)
     enabled: bool = False
+    derived_enabled: bool = False
     interval_seconds: int = Field(30, ge=1, le=300)
     batch_size: int = Field(30, ge=20, le=50)
     concurrency: int = Field(1, ge=1, le=2)
@@ -59,7 +60,8 @@ class Settings(BaseSettings):
         return self
 
 
-async def fetch_status(pool, http, row, settings):
+async def fetch_status(pool, http, row, settings, *, derived_lane=False):
+    table = derived.TABLE if derived_lane else "tkg_alert_deliveries"
     async with pool.acquire() as conn:
         binding_row = await conn.fetchrow(
             """SELECT id,tenant_id,instance,kb_id,source_id,tkg_tenant,source_system,source_instance,connector_id,enabled
@@ -94,14 +96,14 @@ async def fetch_status(pool, http, row, settings):
 
     async with pool.acquire() as conn:
         updated = await conn.execute(
-            """UPDATE tkg_alert_deliveries SET state=$2,
+            f"""UPDATE {table} SET state=$2,
                   receipt_status=COALESCE($3,receipt_status),
                   receipt_delivery_state=COALESCE($4,receipt_delivery_state),
                   error_code=$5,reconcile_failures=$6,
                   reconcile_after=now()+$7::double precision*interval '1 second',updated_at=now()
                 WHERE id=$1 AND state='pending_materialization' AND reconcile_fence=$8
                   AND EXISTS (SELECT 1 FROM workspace_tkg_bindings b
-                    WHERE b.id=tkg_alert_deliveries.binding_id AND b.tenant_id=tkg_alert_deliveries.tenant_id
+                    WHERE b.id={table}.binding_id AND b.tenant_id={table}.tenant_id
                       AND b.enabled)""",
             row["id"], state, status, processing, code, failures, delay, row["reconcile_fence"],
         )
@@ -111,22 +113,36 @@ async def fetch_status(pool, http, row, settings):
         row["id"], row["receipt_id"], row["tenant_id"], state, code,
         round((time.monotonic() - started) * 1000), updated == "UPDATE 1",
     )
-    metrics.receipt_polls.labels("fenced" if updated != "UPDATE 1" else "poll_failure" if failures else state).inc()
+    outcome = "fenced" if updated != "UPDATE 1" else "poll_failure" if failures else state
+    metrics.receipt_polls.labels(outcome).inc()
+    metrics.record_transitions.labels(row["record_kind"] if derived_lane else "alert", "receipt", outcome).inc()
     metrics.receipt_seconds.observe(time.monotonic() - started)
 
 
 async def reconcile_batch(pool, http, settings):
     # A slow wave can span the polling interval. Do not reclaim its rows in this batch.
-    processed = []
+    processed = {False: [], True: []}
+    derived_claim = CLAIM.replace("tkg_alert_deliveries", derived.TABLE).rstrip() + ",d.record_kind"
+    prefer_derived = False
     for remaining in range(settings.batch_size, 0, -settings.concurrency):
+        size = min(settings.concurrency, remaining)
         async with pool.acquire() as conn:
-            rows = await conn.fetch(CLAIM, min(settings.concurrency, remaining), settings.lease_seconds, processed)
+            lane = prefer_derived
+            rows = await conn.fetch(derived_claim if lane else CLAIM, size, settings.lease_seconds, processed[lane])
+            if not rows and settings.derived_enabled:
+                lane = not lane
+                rows = await conn.fetch(derived_claim if lane else CLAIM, size, settings.lease_seconds, processed[lane])
         if not rows:
             break
-        processed.extend(row["id"] for row in rows)
+        processed[lane].extend(row["id"] for row in rows)
         async with asyncio.TaskGroup() as group:
             for row in rows:
-                group.create_task(fetch_status(pool, http, row, settings))
+                if lane:
+                    group.create_task(fetch_status(pool, http, row, settings, derived_lane=True))
+                else:
+                    group.create_task(fetch_status(pool, http, row, settings))
+        if settings.derived_enabled:
+            prefer_derived = not prefer_derived
     async with pool.acquire() as conn:
         health = await conn.fetchrow(
             """SELECT count(*) pending, coalesce(max(extract(epoch from now()-coalesce(receipt_accepted_at,created_at))),0) oldest

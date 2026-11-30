@@ -16,7 +16,7 @@ from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.tkg.binding import Binding, BindingError, tls_context
-from app.services.tkg import metrics
+from app.services.tkg import derived, metrics
 from app.services.tkg.projection import freeze
 from app.services.tkg_evaluation.sender import RecordError
 
@@ -35,6 +35,7 @@ ORDER BY d.next_attempt,d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
 
 class WorkerSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AISOC_TKG_WORKER_", extra="ignore", env_ignore_empty=True)
+    derived_enabled: bool = False
     max_attempts: int = Field(6, ge=1, le=12)
     lease_seconds: float = Field(60, ge=30, le=300)
     request_timeout_seconds: float = Field(15, ge=1, le=60)
@@ -119,15 +120,15 @@ def receipt_state(status, delivery_state=None):
     raise DeliveryError("unknown_receipt_delivery_state")
 
 
-def validate_preview(preview, binding, alert_row):
+def validate_preview(preview, binding, source_record, event_type="security_alert"):
     """The source bearer authenticates the route; additional scope fields are optional in v1."""
     event = preview.get("canonical_event")
     expected = {
-        "source_record_id": str(alert_row),
+        "source_record_id": str(source_record),
         "tenant_id": binding.tkg_tenant,
         "source_system": binding.source_system,
         "source_instance": binding.source_instance,
-        "event_type": "security_alert",
+        "event_type": event_type,
     }
     if (
         preview.get("schema_version") != "soorin.ingestion-preview.v1"
@@ -140,29 +141,36 @@ def validate_preview(preview, binding, alert_row):
         raise DeliveryError("preview_scope_or_identity_mismatch")
 
 
-async def deliver(conn, http, settings=None):
+async def deliver(conn, http, settings=None, *, derived_lane=False):
     settings = settings or WorkerSettings()
+    table = derived.TABLE if derived_lane else "tkg_alert_deliveries"
+    active_binding = "b.enabled AND b.derived_knowledge" if derived_lane else "b.enabled"
     async with conn.transaction():
-        row = await conn.fetchrow(CLAIM)
+        row = await conn.fetchrow(derived.CLAIM if derived_lane else CLAIM)
         if row is None:
             return False
+        kind = row["record_kind"] if derived_lane else "alert"
+        metrics.record_transitions.labels(kind, "submission", "claimed").inc()
         delivery = row["delivery"]
         binding = Binding.from_row(row, row["tenant_id"])
         try:
             if row["attempts"] >= settings.max_attempts:
                 raise RecordError("attempts_exhausted")
-            payload = row["payload"] or freeze(json.loads(row["snapshot"]), binding)
-        except (RecordError, ValueError, TypeError) as exc:
+            payload = row["payload"]
+            if payload is None:
+                payload = derived.freeze(row) if derived_lane else freeze(json.loads(row["snapshot"]), binding)
+        except (RecordError, ValueError, TypeError, KeyError) as exc:
             await conn.execute(
-                "UPDATE tkg_alert_deliveries SET state='quarantined',snapshot=NULL,error_code=$2,updated_at=now() WHERE id=$1",
+                f"UPDATE {table} SET state='quarantined',snapshot=NULL,error_code=$2,updated_at=now() WHERE id=$1",
                 delivery,
                 getattr(exc, "code", "invalid_snapshot"),
             )
             metrics.deliveries.labels("quarantined").inc()
+            metrics.record_transitions.labels(kind, "submission", "quarantined").inc()
             return True
         attempt = row["attempts"] + 1
         await conn.execute(
-            """UPDATE tkg_alert_deliveries SET state='submitting',attempts=$2,payload=$3,
+            f"""UPDATE {table} SET state='submitting',attempts=$2,payload=$3,
             payload_hash=$4,snapshot=NULL,next_attempt=now()+$5::double precision*interval '1 second',updated_at=now()
             WHERE id=$1""",
             delivery,
@@ -180,20 +188,27 @@ async def deliver(conn, http, settings=None):
         base = f"{binding.origin()}/api/v1/sources/{binding.source_id}/soc"
         token = binding.credential("ingest")
         preview = await request_json(http, "POST", base + "/preview", token, payload, timeout=settings.request_timeout_seconds)
-        validate_preview(preview, binding, row["alert_row_id"])
+        if derived_lane:
+            profile, event_type, source_record = derived.source_identity(row)
+            validate_preview(preview, binding, source_record, event_type)
+            if preview["canonical_event"].get("curated_payload_version") != profile:
+                raise DeliveryError("derived_profile_mismatch")
+        else:
+            validate_preview(preview, binding, row["alert_row_id"])
         # Recheck disable and lease ownership after preview. An ingest already
         # in flight can finish after disable; no lock spans network I/O.
         live = await conn.fetchval(
-            """SELECT EXISTS (
-            SELECT 1 FROM tkg_alert_deliveries d JOIN workspace_tkg_bindings b
+            f"""SELECT EXISTS (
+            SELECT 1 FROM {table} d JOIN workspace_tkg_bindings b
             ON (d.binding_id,d.tenant_id)=(b.id,b.tenant_id)
             WHERE d.id=$1 AND d.attempts=$2 AND d.state='submitting'
-              AND d.next_attempt > clock_timestamp() AND b.enabled)""",
+              AND d.next_attempt > clock_timestamp() AND {active_binding})""",
             delivery,
             attempt,
         )
         if not live:
             metrics.deliveries.labels("fenced").inc()
+            metrics.record_transitions.labels(kind, "submission", "fenced").inc()
             return True
         phase = "ingest"
         try:
@@ -220,7 +235,7 @@ async def deliver(conn, http, settings=None):
         state = "retry_scheduled" if retry else "quarantined"
         delay = random.uniform(1, min(settings.retry_max_seconds, settings.retry_base_seconds * 2**attempt)) if retry else 0
     updated = await conn.execute(
-        """UPDATE tkg_alert_deliveries SET state=$2,receipt_id=$3,receipt_status=$4,
+        f"""UPDATE {table} SET state=$2,receipt_id=$3,receipt_status=$4,
         error_code=$5,next_attempt=now()+$6::double precision*interval '1 second',updated_at=now(),receipt_delivery_state=$8,
         receipt_accepted_at=CASE WHEN $3::uuid IS NULL THEN receipt_accepted_at ELSE COALESCE(receipt_accepted_at,now()) END
         WHERE id=$1 AND attempts=$7 AND state='submitting'""",
@@ -244,7 +259,9 @@ async def deliver(conn, http, settings=None):
         round((time.monotonic() - submission_started) * 1000),
         updated == "UPDATE 1",
     )
-    metrics.deliveries.labels(state if updated == "UPDATE 1" else "fenced").inc()
+    outcome = state if updated == "UPDATE 1" else "fenced"
+    metrics.deliveries.labels(outcome).inc()
+    metrics.record_transitions.labels(kind, "submission", outcome).inc()
     metrics.delivery_seconds.observe(time.monotonic() - submission_started)
     return True
 
@@ -354,8 +371,13 @@ async def main():
                 if args.mode == "receipts":
                     await refresh_receipts(conn, http, args)
                     return
+                prefer_derived = False
                 while True:
-                    worked = await deliver(conn, http, settings)
+                    worked = await deliver(conn, http, settings, derived_lane=prefer_derived)
+                    if not worked and settings.derived_enabled:
+                        worked = await deliver(conn, http, settings, derived_lane=not prefer_derived)
+                    if settings.derived_enabled:
+                        prefer_derived = not prefer_derived
                     if time.monotonic() >= next_metrics:
                         await report_queue(conn)
                         next_metrics = time.monotonic() + settings.metrics_interval_seconds
