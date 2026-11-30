@@ -33,6 +33,13 @@ export function KnowledgeCoverageView({ coverage, compact = false }: { coverage:
       </dl>
       <p className={`mt-3 ${quiet}`}>Last delivery update {stamp(coverage.last_updated)}</p>
       <p className={quiet}>Last bound delivery update {stamp(coverage.last_bound_delivery_updated_at ?? coverage.last_materialized)}</p>
+      {coverage.derived_delivery_counts && Object.keys(coverage.derived_delivery_counts).length > 0 && (
+        <dl className="flex flex-wrap gap-3" aria-label={compact ? 'Triage decision deliveries' : 'Latest Case revision deliveries'}>
+          {Object.entries(coverage.derived_delivery_counts).map(([state, count]) => (
+            <div key={state}><dt className={quiet}>{label(state)}</dt><dd>{count}</dd></div>
+          ))}
+        </dl>
+      )}
       {!!coverage.pipeline?.length && <details><summary>Delivery pipeline</summary>
         <p className={quiet}>Eligible alert → Outbox → Submission → Accepted receipt → Materialization → Bound knowledge</p>
         <div className="overflow-x-auto"><table className="w-full text-left text-xs">

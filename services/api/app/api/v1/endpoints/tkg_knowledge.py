@@ -57,6 +57,7 @@ class Coverage(BaseModel):
     alerts: int
     eligible_alerts: int
     missing_deliveries: int = 0
+    derived_delivery_counts: dict[str, int] = Field(default_factory=dict)
     configured_bindings: int
     enabled_bindings: int
     covered_bindings: int
@@ -188,6 +189,10 @@ async def _coverage(db, user, kind: Resource, resource_id):
     _permit(user, kind)
     tenant = user.tenant_id
     await _require_owner(db, tenant, kind, resource_id)
+    derived_scope = {
+        "case": "d.record_kind='case_record' AND d.record_id=:id",
+        "alert": "d.record_kind='triage_decision' AND d.required_alert_ids @> ARRAY[CAST(:id AS uuid)]",
+    }[kind]
     result = await db.execute(text(f"""
         WITH members AS ({_MEMBERS[kind]}),
         owned_bindings AS (
@@ -211,7 +216,14 @@ async def _coverage(db, user, kind: Resource, resource_id):
                    d.error_code,d.created_at,d.updated_at
             FROM eligible e LEFT JOIN deliveries d ON (d.alert_row_id,d.binding_id)=(e.alert_id,e.binding_id)
             ORDER BY d.updated_at DESC NULLS LAST,e.alert_id,e.binding_id LIMIT 50
-        ), totals AS (SELECT state,count(*) AS n FROM deliveries GROUP BY state)
+        ), totals AS (SELECT state,count(*) AS n FROM deliveries GROUP BY state),
+        derived_revisions AS (
+            SELECT d.state,dense_rank() OVER (PARTITION BY d.binding_id,d.record_id ORDER BY d.observed_at DESC) AS age
+            FROM tkg_knowledge_deliveries d JOIN owned_bindings b ON b.id=d.binding_id
+            WHERE d.tenant_id=:tenant AND {derived_scope}
+        ), derived_totals AS (
+            SELECT state,count(*) AS n FROM derived_revisions WHERE age=1 GROUP BY state
+        )
         SELECT (SELECT count(*) FROM members) AS alerts,
             (SELECT count(DISTINCT alert_id) FROM eligible) AS eligible_alerts,
             (SELECT count(*) FROM eligible e WHERE NOT EXISTS (
@@ -220,6 +232,7 @@ async def _coverage(db, user, kind: Resource, resource_id):
             (SELECT count(*) FROM workspace_tkg_bindings WHERE tenant_id=:tenant AND source_system='splunk') AS configured_bindings,
             (SELECT count(*) FROM owned_bindings) AS enabled_bindings,
             (SELECT count(DISTINCT binding_id) FROM eligible) AS covered_bindings,
+            coalesce((SELECT jsonb_object_agg(state,n) FROM derived_totals),'{{}}'::jsonb) AS derived_delivery_counts,
             coalesce((SELECT jsonb_object_agg(state,n) FROM totals),'{{}}'::jsonb) AS delivery_counts,
             (SELECT count(*) FROM deliveries WHERE receipt_id IS NOT NULL) AS accepted_receipts,
             (SELECT count(*) FROM deliveries WHERE state='pending_materialization'
