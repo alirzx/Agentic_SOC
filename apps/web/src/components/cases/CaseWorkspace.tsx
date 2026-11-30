@@ -17,6 +17,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { investigationPollDelay, investigationRetryKey, useInvestigationPolling } from '@/lib/investigationPolling';
 import { useTenant } from '@/components/layout/TenantProvider';
 import { useSearchParams } from 'next/navigation';
 import useSWR from 'swr';
@@ -311,19 +312,21 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
   const [correlationOpen, setCorrelationOpen] = useState(false);
 
   // ─── Investigation state ───────────────────────────────────────────────────
+  const retryKey = useRef<string | undefined>(undefined);
+  const polling = useInvestigationPolling(workspace);
   const [investigating, setInvestigating] = useState(false);
   const [investigationRunId, setInvestigationRunId] = useState<string | null>(null);
   const [investigationStatus, setInvestigationStatus] = useState<string>('idle');
   const [investigationData, setInvestigationData] = useState<Record<string, unknown> | null>(null);
   const [reportMd, setReportMd] = useState<string>('');
   const [liveSteps, setLiveSteps] = useState<Array<{ kind: string; agent: string; summary: string; ts: string }>>([]);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeRun = useRef<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   const stopPolling = useCallback(() => {
     if (pollRef.current) {
-      clearInterval(pollRef.current);
+      clearTimeout(pollRef.current);
       pollRef.current = null;
     }
   }, []);
@@ -389,7 +392,7 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
         // WebSocket not available — polling fallback is already running
       }
     })();
-  }, [caseId, closeWs]);
+  }, [closeWs]);
 
   const startInvestigation = useCallback(async () => {
     if (!caseRecord || investigating || activeRun.current === 'starting') return;
@@ -404,7 +407,11 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
     setLiveSteps([]);
     setActiveTab('investigation');
     try {
-      const result = await casesApi.investigate(caseId, caseRecord.description ?? caseRecord.title);
+      retryKey.current ??= investigationRetryKey();
+      const headers: Record<string, string> = { 'X-Idempotency-Key': retryKey.current };
+      if (workspace) headers['X-Tenant-Id'] = workspace;
+      const result = await casesApi.investigate(caseId, caseRecord.description ?? caseRecord.title, headers);
+      retryKey.current = undefined;
       if (activeRun.current !== 'starting') return;
       activeRun.current = result.run_id;
       setInvestigationRunId(result.run_id);
@@ -415,16 +422,20 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
       connectWs(result.run_id);
 
       // Polling as a reliable fallback / data sync
-      let reading = false;
-      pollRef.current = setInterval(async () => {
-        if (reading || activeRun.current !== result.run_id) return;
-        reading = true;
+      const launchedAt = Date.now();
+      const poll = async () => {
+        if (activeRun.current !== result.run_id) return;
+        let terminal = false;
         try {
-          const inv = await casesApi.getInvestigation(caseId, result.run_id);
+          const inv = await casesApi.getInvestigation(caseId, result.run_id, {
+            headers: workspace ? { 'X-Tenant-Id': workspace } : undefined,
+            signal: AbortSignal.timeout(10000),
+          });
           if (activeRun.current !== result.run_id) return;
           setInvestigationData(inv as Record<string, unknown>);
           setInvestigationStatus(inv.status);
           if (['completed', 'failed', 'cancelled'].includes(inv.status)) {
+            terminal = true;
             closeWs();
             stopPolling();
             setInvestigating(false);
@@ -443,12 +454,21 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
               toast.error(`Investigation failed: ${inv.error ?? 'unknown error'}`);
             }
           }
-        } catch {
-          // Retry the same run after transient transport failures.
+        } catch (error) {
+          const status = (error as { status?: number })?.status;
+          if (activeRun.current === result.run_id && (status === 401 || status === 403 || status === 404)) {
+            terminal = true;
+            closeWs();
+            setInvestigationStatus('unavailable');
+            setInvestigating(false);
+          }
         } finally {
-          reading = false;
+          if (!terminal && activeRun.current === result.run_id) {
+            pollRef.current = setTimeout(() => void poll(), investigationPollDelay(Date.now() - launchedAt, polling));
+          }
         }
-      }, 5000);
+      };
+      void poll();
     } catch (e: unknown) {
       const message = e instanceof Error ? e.message : 'Backend offline';
       if (activeRun.current !== 'starting') return;
@@ -457,7 +477,7 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
       setInvestigationStatus('failed');
       setInvestigating(false);
     }
-  }, [caseRecord, caseId, investigating, stopPolling, closeWs, connectWs]);
+  }, [caseRecord, caseId, investigating, stopPolling, closeWs, connectWs, polling, workspace]);
 
   // ─── Local mutations (optimistic) ──────────────────────────────────────────
 

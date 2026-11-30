@@ -1,5 +1,6 @@
 'use client';
 
+import { investigationPollDelay, investigationRetryKey, useInvestigationPolling } from '@/lib/investigationPolling';
 import { useTenant } from '@/components/layout/TenantProvider';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import useSWR from 'swr';
@@ -742,10 +743,12 @@ function AlertIncidentReportPanel({
 
 function AIInvestigation({ alertId }: { alertId: string }) {
   const workspace = useTenant().current?.id;
-  return workspace ? <InvestigationForAlert key={`${workspace}/${alertId}`} alertId={alertId} /> : null;
+  return workspace ? <InvestigationForAlert key={`${workspace}/${alertId}`} alertId={alertId} workspace={workspace} /> : null;
 }
 
-function InvestigationForAlert({ alertId }: { alertId: string }) {
+function InvestigationForAlert({ alertId, workspace }: { alertId: string; workspace: string }) {
+  const polling = useInvestigationPolling(workspace);
+  const retryKey = useRef<string | undefined>(undefined);
   const [investigation, setInvestigation] = useState<AgentInvestigation | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -773,7 +776,10 @@ function InvestigationForAlert({ alertId }: { alertId: string }) {
       actions: [],
     });
     try {
-      const started = await agentsApi.investigate(alertId);
+      retryKey.current ??= investigationRetryKey();
+      const headers = { 'X-Idempotency-Key': retryKey.current, 'X-Tenant-Id': workspace };
+      const started = await agentsApi.investigate(alertId, headers);
+      retryKey.current = undefined;
       if (active !== generation.current) return;
       setInvestigation(started);
       const relatedCount = started.pivot?.related_count ?? Math.max(0, (started.relatedAlertIds?.length ?? 1) - 1);
@@ -804,10 +810,10 @@ function InvestigationForAlert({ alertId }: { alertId: string }) {
       }
       let latest = started;
       while (latest.status === 'pending' || latest.status === 'running') {
-        await new Promise((resolve) => setTimeout(resolve, Date.now() - launchedAt < 300_000 ? 2500 : 15000));
+        await new Promise((resolve) => setTimeout(resolve, investigationPollDelay(Date.now() - launchedAt, polling)));
         if (active !== generation.current) return;
         try {
-          latest = await agentsApi.getInvestigation(started.id);
+          latest = await agentsApi.getInvestigation(started.id, { headers: { 'X-Tenant-Id': workspace }, signal: AbortSignal.timeout(10000) });
         } catch (error) {
           const status = (error as {status?: number}).status;
           if (status === 401 || status === 403 || status === 404) throw error;

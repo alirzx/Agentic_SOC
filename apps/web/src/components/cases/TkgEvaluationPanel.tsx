@@ -1084,13 +1084,8 @@ export function TkgEvaluationPanel({ caseId, workspace, engineVerdict }: { caseI
 
       {health && !health.configured && (
         <p className="rounded border border-amber-500/25 bg-amber-500/[0.05] p-2 text-xs text-amber-100/90">
-          TKG credentials are not set on the API (
-          <code className="text-amber-200/90">AISOC_TKG_URL</code>,{' '}
-          <code className="text-amber-200/90">EMAIL</code>,{' '}
-          <code className="text-amber-200/90">PASSWORD</code>,{' '}
-          <code className="text-amber-200/90">KB_ID</code>
-          ). The Soorin TKG service can be up while AiSOC still cannot call it — add those env vars to the API
-          runtime override and recreate the API container.
+          Second Opinion has no usable knowledge source for this workspace. Check its workspace bindings
+          and deployment settings.
         </p>
       )}
 

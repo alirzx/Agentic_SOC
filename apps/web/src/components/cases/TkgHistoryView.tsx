@@ -147,6 +147,14 @@ export function TkgHistoryView({ run, compact = false }: { run: KnowledgeRun; co
             <dt>Admission estimate (tokens)</dt><dd>{history.admitted_tokens ?? 'Unavailable'}</dd>
             <dt>Provider-reported tokens</dt><dd>{history.reported_calls ? history.reported_tokens : 'Unavailable'}</dd>
             <dt>Retrieved facts</dt><dd>{history.facts.length}</dd>
+            <dt>Provider-reported input / output</dt><dd>{history.reported_calls ? `${history.reported_input_tokens ?? '—'} / ${history.reported_output_tokens ?? '—'}` : 'Unavailable'}</dd>
+            <dt>Recon budget remaining</dt><dd>{history.limits.model_tokens !== undefined && history.reserved_tokens_charged !== null
+              ? `${Math.max(0, history.limits.model_tokens - history.reserved_tokens_charged)} tokens` : 'Unavailable'}</dd>
+            <dt>Estimated cost from reported usage</dt><dd>{history.reported_cost_usd == null ? 'Unavailable' : `$${history.reported_cost_usd.toFixed(6)}`}</dd>
+            <dt>Estimated cost ceiling</dt><dd>{history.cost_ceiling_usd == null ? 'Unavailable' : `$${history.cost_ceiling_usd.toFixed(4)}`}</dd>
+            {history.unknown_input_usd_per_1k != null && history.unknown_output_usd_per_1k != null && <>
+              <dt>Estimated rates for unmapped models</dt><dd>${history.unknown_input_usd_per_1k} input / ${history.unknown_output_usd_per_1k} output per 1,000 tokens</dd>
+            </>}
             <dt>Recon estimated cost</dt><dd>{history.estimated_cost_usd === null ? 'Unavailable' : `$${history.estimated_cost_usd.toFixed(4)}`}</dd>
             {Object.entries(history.coverage).filter(([, value]) => typeof value === 'number').map(([name, value]) => (
               <div key={name} className="contents"><dt className="capitalize">{label(name)}</dt><dd>{Number(value)}</dd></div>

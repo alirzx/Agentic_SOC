@@ -5,6 +5,7 @@ import useSWR from 'swr';
 
 import { Skeleton } from '@/components/ui/Skeleton';
 import { useTenant } from '@/components/layout/TenantProvider';
+import { investigationPollDelay, useInvestigationPolling } from '@/lib/investigationPolling';
 import { ledgerApi } from '@/lib/api';
 import { type KnowledgeResource, tkgKnowledgeApi } from '@/lib/tkgKnowledge';
 
@@ -48,6 +49,7 @@ interface RunProps {
 
 function HistoryForWorkspace({ kind, resourceId, runId, chooseRun, compact, workspace }: RunProps & { workspace: string }) {
   const [selected, select] = useState<string>();
+  const polling = useInvestigationPolling(workspace);
   const listing = useSWR(
     chooseRun && kind === 'case' ? ['tkg.case-runs', workspace, resourceId] as const : null,
     ([, tenant, id]) => ledgerApi.listRuns({ caseId: id, limit: 20, workspaceId: tenant }),
@@ -59,7 +61,9 @@ function HistoryForWorkspace({ kind, resourceId, runId, chooseRun, compact, work
     ([, tenant, resourceKind, id, active]) => tkgKnowledgeApi.history(tenant, resourceKind, id, active),
     {
       ...readOptions,
-      refreshInterval: (value) => value?.run_status === 'running' ? (Date.now() - Date.parse(value.started_at) < 300_000 ? 4000 : 15000) : 0,
+      shouldRetryOnError: (error) => ![401, 403].includes(error?.status),
+      errorRetryCount: 3,
+      refreshInterval: (value) => value && ['running', 'pending'].includes(value.run_status) ? investigationPollDelay(Date.now() - Date.parse(value.started_at), polling) : 0,
     },
   );
   return (

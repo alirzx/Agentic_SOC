@@ -52,6 +52,12 @@ export interface ReconHistory {
   admitted_tokens?: number | null;
   reported_tokens?: number | null;
   reported_calls?: number | null;
+  reported_input_tokens?: number | null;
+  reported_output_tokens?: number | null;
+  reported_cost_usd?: number | null;
+  cost_ceiling_usd?: number | null;
+  unknown_input_usd_per_1k?: number | null;
+  unknown_output_usd_per_1k?: number | null;
   reserved_tokens_charged: number | null;
   estimated_cost_usd: number | null;
   tools: { tool: string; status: string; seed_id: string | null; duration_ms: number | null; fact_count: number; truncated: boolean }[];

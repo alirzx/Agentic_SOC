@@ -1,3 +1,5 @@
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 
@@ -38,4 +40,40 @@ describe('historical TKG presentation', () => {
     for (const value of ['tool budget', '32 ms', 'Conflicting evidence', 'Unverified search candidates', 'Valid from',
       'Recorded time', '2026-10-01', '2026-11-10', 'doc-one']) expect(html).toContain(value);
   });
+});
+
+it('distinguishes a corrupt saved projection from a run without historical data', () => {
+  const html = renderToStaticMarkup(<TkgHistoryView run={{
+    run_id: 'run-failed-projection', run_status: 'completed', started_at: '2026-11-25T00:00:00Z',
+    history_state: 'unavailable', history: null,
+  }} />);
+  expect(html).toContain('The saved historical result is unavailable');
+});
+
+it('inspects a retrieved edge and filters the timeline to its knowledge base and entity', async () => {
+  const user = userEvent.setup();
+  render(<TkgHistoryView run={{
+    run_id: 'selected-run', run_status: 'completed', started_at: '2026-11-25T00:00:00Z',
+    history: {
+      profile: 'standard', historical_status: 'partial', stop_reason: null, coverage: {}, limits: {},
+      tool_calls: 1, tool_requests: 1, llm_calls: 2, provider_calls: 2, reserved_tokens_charged: 400,
+      estimated_cost_usd: null, truncated: false, tools: [], entities: [], candidates: [], claims: [],
+      facts: [
+        { id: 'fact-one', kb_id: 'base-one', root_id: 'endpoint', other_id: 'identity', direction: 'out',
+          predicate_key: 'associated_with', stale: false, contested: false, inferred: true,
+          recorded_at: '2026-10-15T00:00:00Z', sources: [{ document_id: 'owned-document', chunk_id: 'owned-chunk' }] },
+        { id: 'fact-two', kb_id: 'base-two', root_id: 'endpoint', other_id: 'identity', direction: 'out',
+          predicate_key: 'observed_on', stale: false, contested: true, inferred: false,
+          recorded_at: '2026-11-15T00:00:00Z', sources: [] },
+      ],
+    },
+  }} />);
+  const table = screen.getByRole('table', { name: 'Retrieved facts and temporal provenance' });
+  expect(within(table).getByRole('button', { name: 'fact-two' })).toBeInTheDocument();
+  await user.selectOptions(screen.getByLabelText('Entity'), 'base-one/endpoint');
+  expect(within(table).queryByRole('button', { name: 'fact-two' })).not.toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'associated with' }));
+  expect(screen.getAllByText(/owned-document/).length).toBeGreaterThan(0);
+  await user.selectOptions(screen.getByLabelText('Order by'), 'recorded_at');
+  expect(within(table).getByText('2026-10-15T00:00:00Z')).toBeInTheDocument();
 });
