@@ -168,13 +168,15 @@ async def record_analyst_feedback(
     }
 
     try:
-        await institutional_set(
+        durable = await institutional_set(
             tenant_id,
             key,
             updated_prior,
             tags=["outcome_prior", disposition, author, f"feedback_{feedback}"],
             analyst_override=(author == HUMAN),
         )
+        if not durable:
+            return {}
         logger.info(
             "outcome_memory.analyst_feedback_recorded",
             signature=signature,
@@ -185,7 +187,8 @@ async def record_analyst_feedback(
         logger.warning(
             "outcome_memory.feedback_write_failed",
             signature=signature,
-            error=str(exc),
+            category=type(exc).__name__,
         )
+        return {}
 
     return updated_prior

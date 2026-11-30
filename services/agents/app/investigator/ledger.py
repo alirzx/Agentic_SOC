@@ -609,7 +609,7 @@ async def record_suppression(
                 """
                 INSERT INTO aisoc_outcome_suppressions
                     (id, tenant_id, signature, alert_id, disposition, prior_author, created_at)
-                VALUES (uuid_generate_v4(), $1, $2, $3, $4, $5, now())
+                VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, now())
                 """,
                 tenant_id,
                 signature,
@@ -660,7 +660,7 @@ async def create_task_for_needs_review(
                   (id, tenant_id, alert_id, task_type, title, description, status,
                    created_by, created_at, signature)
                 VALUES
-                  (uuid_generate_v4(), $1, $2, 'manual_review',
+                  (gen_random_uuid(), $1, $2, 'manual_review',
                    'Verify Alert Triage (Low AI Confidence)',
                    $3,
                    'pending', 'system', now(), $4)
