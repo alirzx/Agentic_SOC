@@ -72,7 +72,7 @@ class Limits(BaseSettings):
         if values.get("profile") == "deep_case":
             values = {
                 "max_iterations": 11, "max_llm_calls": 12, "max_tool_calls": 15,
-                "max_transport_requests": 48, "max_planner_output_tokens": 768,
+                "max_transport_requests": 48,
                 "max_output_tokens": 3072, "max_hops": 4, "max_entities": 64,
                 "max_results": 8, "timeout_seconds": 240, "context_bytes": 262144,
                 "max_case_seeds": 10, "history_context_tokens": 16000,

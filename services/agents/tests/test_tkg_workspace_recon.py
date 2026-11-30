@@ -45,13 +45,26 @@ def test_ledger_projection_is_bound_to_signed_resource_and_drops_search_text():
     assert not view["history"]["facts"] and "sensitive fixture" not in json.dumps(view)
 
 
+@pytest.mark.parametrize("profile", ["standard", "deep_case"])
+def test_planner_output_uses_shared_default_and_explicit_override(monkeypatch, profile):
+    monkeypatch.setenv("AISOC_TKG_RECON_PROFILE", profile)
+    monkeypatch.delenv("AISOC_TKG_RECON_MAX_PLANNER_OUTPUT_TOKENS", raising=False)
+    assert Limits().max_planner_output_tokens == 1024
+    monkeypatch.setenv("AISOC_TKG_RECON_MAX_PLANNER_OUTPUT_TOKENS", "1536")
+    assert Limits().max_planner_output_tokens == 1536
+
+
 def test_profile_overrides_and_budget_reserves_final_request(monkeypatch):
     from langchain_core.messages import HumanMessage
 
     monkeypatch.setenv("AISOC_TKG_RECON_PROFILE", "deep_case")
     monkeypatch.setenv("AISOC_TKG_RECON_MAX_HOPS", "")
     monkeypatch.setenv("AISOC_TKG_RECON_MAX_RESULTS", "4")
-    limits = Limits(max_model_tokens=25000, max_llm_calls=2)
+    # Fit one 1024-token planner call plus the deep-case assessment reserve;
+    # the large input below must still be rejected before dispatch.
+    monkeypatch.delenv("AISOC_TKG_RECON_MAX_PLANNER_OUTPUT_TOKENS", raising=False)
+    limits = Limits(max_model_tokens=26000, max_llm_calls=2)
+    assert limits.max_planner_output_tokens == 1024
     assert (limits.max_hops, limits.max_results, limits.resolve_timeout_seconds) == (4, 4, 15)
     budget = ModelBudget(limits)
     with pytest.raises(ModelBudgetStop, match="model_price_unavailable"):
@@ -59,6 +72,7 @@ def test_profile_overrides_and_budget_reserves_final_request(monkeypatch):
     with pytest.raises(ModelBudgetStop, match="model_token_budget"):
         budget.admit("gpt-4o-mini", [HumanMessage(content="x" * 8000)], final=False)
     budget.admit("gpt-4o-mini", [HumanMessage(content="synthetic")], final=False)
+    assert budget.tokens + limits.assessment_reserved_input + limits.assessment_tokens <= limits.max_model_tokens
     with pytest.raises(ModelBudgetStop, match="llm_budget"):
         budget.admit("gpt-4o-mini", [HumanMessage(content="synthetic")], final=False)
     budget.admit("gpt-4o-mini", [HumanMessage(content="synthetic")], final=True)
