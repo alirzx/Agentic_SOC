@@ -48,8 +48,11 @@ def protected(workspace):
     return privacy_required() and gateway is not None and str(gateway.tenant_id) == str(workspace)
 
 
+_SOC_VERDICTS = {"true_positive", "benign_true_positive", "false_positive", "benign", "needs_review"}
 _DERIVED_LABELS = {
-    "soc_verdict": {"true_positive", "benign_true_positive", "false_positive", "benign", "needs_review"},
+    "soc_verdict": _SOC_VERDICTS,
+    "soc_human_override": _SOC_VERDICTS,
+    "soc_confidence_semantics": {"soc_reported_score_0_1"},
     "soc_review_status": {"pending", "approved", "rejected", "overridden"},
     "soc_decision_source": {"llm", "deterministic", "cached", "memory", "override", "business_context"},
     "soc_severity": {"info", "low", "medium", "high", "critical"},
@@ -60,6 +63,9 @@ _DERIVED_COUNTS = {"soc_alert_count", "soc_binding_alert_count", "soc_part", "so
 
 def derived_value(predicate, value):
     key = predicate.casefold().replace(" ", "_") if isinstance(predicate, str) else ""
+    # The native Statements graph wraps literal values in an object.
+    if isinstance(value, dict) and value.keys() == {"value"}:
+        value = value["value"]
     if key in _DERIVED_LABELS and isinstance(value, str) and value in _DERIVED_LABELS[key]:
         return value
     if key in _DERIVED_COUNTS:
