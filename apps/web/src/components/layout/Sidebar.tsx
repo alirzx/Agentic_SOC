@@ -82,9 +82,9 @@ const navSections: NavSection[] = [
         badgeColor: "bg-red-500",
       },
       {
-        label: "SOC Funnel",
-        href: "/soc-funnel",
-        icon: navIcon(Funnel),
+        label: "Workflow SOC",
+        href: "/workflow-soc",
+        icon: navIcon(Workflow),
       },
       {
         label: "Cases",
@@ -126,11 +126,6 @@ const navSections: NavSection[] = [
   {
     title: "Automation",
     items: [
-      {
-        label: "Workflow SOC",
-        href: "/workflow-soc",
-        icon: navIcon(Workflow),
-      },
       {
         label: "Playbooks",
         href: "/playbooks",
