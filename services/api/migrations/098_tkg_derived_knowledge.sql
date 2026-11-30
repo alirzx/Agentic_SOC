@@ -1,7 +1,20 @@
 BEGIN;
 
 ALTER TABLE workspace_tkg_bindings
-    ADD COLUMN derived_knowledge boolean NOT NULL DEFAULT false;
+    ADD COLUMN derived_knowledge boolean NOT NULL DEFAULT false,
+    ADD COLUMN derived_active_since timestamptz NOT NULL DEFAULT now();
+
+CREATE FUNCTION tkg_derived_binding_epoch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.enabled AND NEW.derived_knowledge AND NOT (OLD.enabled AND OLD.derived_knowledge) THEN
+        NEW.derived_active_since := clock_timestamp();
+    ELSE
+        NEW.derived_active_since := OLD.derived_active_since;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER tkg_derived_binding_activation BEFORE UPDATE ON workspace_tkg_bindings
+    FOR EACH ROW EXECUTE FUNCTION tkg_derived_binding_epoch();
 
 -- Alert deliveries retain their existing table, receipts and credentials.
 CREATE TABLE tkg_knowledge_deliveries (
@@ -87,7 +100,7 @@ LANGUAGE sql STABLE AS $$
         WHERE d.tenant_id=workspace AND d.record_id=target_case AND d.record_kind='case_record'
         ORDER BY d.binding_id,d.observed_at DESC
     ), parts AS (
-        SELECT d.binding_id, max(d.part_count) AS expected, count(*)::int AS present,
+        SELECT d.binding_id, l.observed_at, max(d.part_count) AS expected, count(*)::int AS present,
             count(*) FILTER (WHERE d.state='bound' AND d.receipt_id IS NOT NULL)::int AS bound,
             count(DISTINCT d.revision_id)=1 AND count(DISTINCT d.part_count)=1
                 AND count(DISTINCT d.part)=count(*) AND count(*)=max(d.part_count) AS complete_set,
@@ -95,7 +108,7 @@ LANGUAGE sql STABLE AS $$
             bool_or(d.error_code='case_member_limit_exceeded') AS oversized
         FROM latest l JOIN tkg_knowledge_deliveries d USING (binding_id,observed_at)
         WHERE d.tenant_id=workspace AND d.record_id=target_case AND d.record_kind='case_record'
-        GROUP BY d.binding_id
+        GROUP BY d.binding_id,l.observed_at
     ), binding_scope AS (
         SELECT p.binding_id FROM parts p
         UNION
@@ -107,6 +120,7 @@ LANGUAGE sql STABLE AS $$
     SELECT scope.binding_id,p.expected,COALESCE(p.present,0),COALESCE(p.bound,0),
         CASE WHEN NOT b.enabled OR NOT b.derived_knowledge THEN 'binding_disabled'
              WHEN p.binding_id IS NULL THEN 'revision_not_captured'
+             WHEN p.observed_at<b.derived_active_since THEN 'revision_before_activation'
              WHEN p.oversized THEN 'case_member_limit_exceeded'
              WHEN NOT p.complete_set THEN 'incomplete_parts'
              WHEN p.bound=p.expected THEN 'complete_bound_revision'
@@ -243,7 +257,7 @@ BEGIN
             revision := gen_random_uuid();
             revision_at := greatest(clock_timestamp(), prior_observed + interval '1 microsecond');
             IF member_count > 4096 THEN
-                IF prior_digest IS DISTINCT FROM 'case_member_limit_exceeded' THEN
+                IF prior_digest IS DISTINCT FROM 'case_member_limit_exceeded' OR prior_observed<binding.derived_active_since THEN
                     INSERT INTO tkg_knowledge_deliveries
                       (tenant_id,binding_id,kb_id,source_id,record_kind,record_id,revision_id,observed_at,
                        fingerprint,state,error_code,snapshot)
@@ -261,7 +275,7 @@ BEGIN
                 FROM tkg_knowledge_deliveries d WHERE d.tenant_id=workspace AND d.binding_id=binding.id
                   AND d.record_kind='case_record' AND d.record_id=target_case;
             current_digest := md5(attributes::text || members::text);
-            IF current_digest IS NOT DISTINCT FROM prior_digest THEN CONTINUE; END IF;
+            IF current_digest IS NOT DISTINCT FROM prior_digest AND prior_observed>=binding.derived_active_since THEN CONTINUE; END IF;
             FOR part_number IN 0..parts-1 LOOP
                 part_members := members[part_number*64+1:(part_number+1)*64];
                 INSERT INTO tkg_knowledge_deliveries

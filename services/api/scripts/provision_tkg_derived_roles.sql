@@ -1,61 +1,74 @@
--- Run as the schema owner after 094, 095 and 098. Provision the isolated
--- login roles separately. This script never changes credentials or membership.
+-- Run as the schema owner after 094, 095 and 098. Use existing role names.
+-- Select renamed roles via aisoc.tkg_sync_role and aisoc.tkg_reconcile_role.
 BEGIN;
 
-GRANT USAGE ON SCHEMA public TO aisoc_tkg_sync, aisoc_tkg_reconcile;
-GRANT SELECT ON workspace_tkg_bindings TO aisoc_tkg_sync;
-GRANT SELECT (id,tenant_id,instance,kb_id,source_id,tkg_tenant,source_system,source_instance,connector_id,enabled)
-    ON workspace_tkg_bindings TO aisoc_tkg_reconcile;
-DROP POLICY IF EXISTS tkg_sync_bindings ON workspace_tkg_bindings;
-CREATE POLICY tkg_sync_bindings ON workspace_tkg_bindings FOR SELECT TO aisoc_tkg_sync USING (enabled);
-DROP POLICY IF EXISTS tkg_reconcile_bindings ON workspace_tkg_bindings;
-CREATE POLICY tkg_reconcile_bindings ON workspace_tkg_bindings FOR SELECT TO aisoc_tkg_reconcile USING (enabled);
-
-GRANT SELECT ON tkg_alert_deliveries,tkg_knowledge_deliveries TO aisoc_tkg_sync;
-GRANT UPDATE (state,attempts,snapshot,payload,payload_hash,next_attempt,updated_at,error_code,
-              receipt_id,receipt_status,receipt_delivery_state,receipt_accepted_at)
-    ON tkg_alert_deliveries,tkg_knowledge_deliveries TO aisoc_tkg_sync;
-DROP POLICY IF EXISTS tkg_sync_deliveries ON tkg_alert_deliveries;
-CREATE POLICY tkg_sync_deliveries ON tkg_alert_deliveries TO aisoc_tkg_sync USING (true) WITH CHECK (true);
-DROP POLICY IF EXISTS tkg_sync_derived ON tkg_knowledge_deliveries;
-CREATE POLICY tkg_sync_derived ON tkg_knowledge_deliveries TO aisoc_tkg_sync USING (true) WITH CHECK (true);
-
-REVOKE ALL ON tkg_alert_deliveries,tkg_knowledge_deliveries FROM aisoc_tkg_reconcile;
-REVOKE SELECT (snapshot,payload,payload_hash), UPDATE (snapshot,payload,payload_hash)
-    ON tkg_alert_deliveries,tkg_knowledge_deliveries FROM aisoc_tkg_reconcile;
-GRANT SELECT (id,tenant_id,binding_id,state,receipt_id,receipt_status,receipt_delivery_state,
-              receipt_accepted_at,created_at,reconcile_after,reconcile_fence,reconcile_failures)
-    ON tkg_alert_deliveries,tkg_knowledge_deliveries TO aisoc_tkg_reconcile;
-GRANT SELECT (record_kind) ON tkg_knowledge_deliveries TO aisoc_tkg_reconcile;
-GRANT UPDATE (state,receipt_status,receipt_delivery_state,updated_at,error_code,
-              reconcile_after,reconcile_fence,reconcile_failures)
-    ON tkg_alert_deliveries,tkg_knowledge_deliveries TO aisoc_tkg_reconcile;
-DROP POLICY IF EXISTS tkg_reconcile_deliveries ON tkg_alert_deliveries;
-CREATE POLICY tkg_reconcile_deliveries ON tkg_alert_deliveries TO aisoc_tkg_reconcile
-    USING (receipt_id IS NOT NULL AND state IN ('pending_materialization','bound','quarantined'))
-    WITH CHECK (receipt_id IS NOT NULL AND state IN ('pending_materialization','bound','quarantined'));
-DROP POLICY IF EXISTS tkg_reconcile_derived ON tkg_knowledge_deliveries;
-CREATE POLICY tkg_reconcile_derived ON tkg_knowledge_deliveries TO aisoc_tkg_reconcile
-    USING (receipt_id IS NOT NULL AND state IN ('pending_materialization','bound','quarantined'))
-    WITH CHECK (receipt_id IS NOT NULL AND state IN ('pending_materialization','bound','quarantined'));
-
 DO $$
-DECLARE runtime_role text;
+DECLARE
+    sync_role text := nullif(current_setting('aisoc.tkg_sync_role',true),'');
+    reconcile_role text := coalesce(nullif(current_setting('aisoc.tkg_reconcile_role',true),''),'aisoc_tkg_reconcile');
+    runtime_role text;
 BEGIN
-    FOREACH runtime_role IN ARRAY ARRAY['aisoc_tkg_sync','aisoc_tkg_reconcile'] LOOP
-        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname=runtime_role AND (rolsuper OR rolbypassrls))
+    IF sync_role IS NULL THEN
+        SELECT CASE count(*) WHEN 1 THEN min(rolname::text) END INTO sync_role
+        FROM pg_roles WHERE rolname IN ('aisoc_tkg_worker','aisoc_tkg_sync');
+    END IF;
+    IF sync_role IS NULL OR sync_role !~ '^[a-z_][a-z0-9_]{0,62}$'
+       OR reconcile_role !~ '^[a-z_][a-z0-9_]{0,62}$' OR sync_role=reconcile_role
+       OR sync_role='aisoc_app' OR reconcile_role='aisoc_app' THEN
+        RAISE EXCEPTION 'Select distinct existing TKG delivery roles using aisoc.tkg_sync_role and aisoc.tkg_reconcile_role';
+    END IF;
+    FOREACH runtime_role IN ARRAY ARRAY[sync_role,reconcile_role] LOOP
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname=runtime_role AND NOT (rolsuper OR rolbypassrls))
             OR pg_has_role(runtime_role,'aisoc_app','MEMBER')
+            OR EXISTS (SELECT 1 FROM pg_database WHERE datname=current_database()
+                AND pg_has_role(runtime_role,datdba,'MEMBER'))
             OR EXISTS (SELECT 1 FROM pg_class c
                 WHERE c.oid IN ('workspace_tkg_bindings'::regclass,'tkg_alert_deliveries'::regclass,'tkg_knowledge_deliveries'::regclass)
                   AND pg_has_role(runtime_role,c.relowner,'MEMBER')) THEN
             RAISE EXCEPTION 'TKG runtime role has unsafe ownership or inherited privileges: %', runtime_role;
         END IF;
     END LOOP;
-    IF has_column_privilege('aisoc_tkg_reconcile','tkg_alert_deliveries','payload','SELECT')
-        OR has_column_privilege('aisoc_tkg_reconcile','tkg_knowledge_deliveries','snapshot','SELECT')
-        OR has_column_privilege('aisoc_tkg_reconcile','tkg_knowledge_deliveries','payload','SELECT')
-        OR has_column_privilege('aisoc_tkg_reconcile','tkg_alert_deliveries','snapshot','SELECT')
-        OR has_any_column_privilege('aisoc_tkg_reconcile','alerts','SELECT') THEN
+
+    EXECUTE format($sql$GRANT USAGE ON SCHEMA public TO %1$I, %2$I$sql$, sync_role, reconcile_role);
+    EXECUTE format($sql$GRANT SELECT ON workspace_tkg_bindings TO %1$I$sql$, sync_role, reconcile_role);
+    EXECUTE format($sql$GRANT SELECT (id,tenant_id,instance,kb_id,source_id,tkg_tenant,source_system,source_instance,connector_id,enabled)
+    ON workspace_tkg_bindings TO %2$I$sql$, sync_role, reconcile_role);
+    DROP POLICY IF EXISTS tkg_sync_bindings ON workspace_tkg_bindings;
+    EXECUTE format($sql$CREATE POLICY tkg_sync_bindings ON workspace_tkg_bindings FOR SELECT TO %1$I USING (enabled)$sql$, sync_role, reconcile_role);
+    DROP POLICY IF EXISTS tkg_reconcile_bindings ON workspace_tkg_bindings;
+    EXECUTE format($sql$CREATE POLICY tkg_reconcile_bindings ON workspace_tkg_bindings FOR SELECT TO %2$I USING (enabled)$sql$, sync_role, reconcile_role);
+    EXECUTE format($sql$GRANT SELECT ON tkg_alert_deliveries,tkg_knowledge_deliveries TO %1$I$sql$, sync_role, reconcile_role);
+    EXECUTE format($sql$GRANT UPDATE (state,attempts,snapshot,payload,payload_hash,next_attempt,updated_at,error_code,
+              receipt_id,receipt_status,receipt_delivery_state,receipt_accepted_at)
+    ON tkg_alert_deliveries,tkg_knowledge_deliveries TO %1$I$sql$, sync_role, reconcile_role);
+    DROP POLICY IF EXISTS tkg_sync_deliveries ON tkg_alert_deliveries;
+    EXECUTE format($sql$CREATE POLICY tkg_sync_deliveries ON tkg_alert_deliveries TO %1$I USING (true) WITH CHECK (true)$sql$, sync_role, reconcile_role);
+    DROP POLICY IF EXISTS tkg_sync_derived ON tkg_knowledge_deliveries;
+    EXECUTE format($sql$CREATE POLICY tkg_sync_derived ON tkg_knowledge_deliveries TO %1$I USING (true) WITH CHECK (true)$sql$, sync_role, reconcile_role);
+    EXECUTE format($sql$REVOKE ALL ON tkg_alert_deliveries,tkg_knowledge_deliveries FROM %2$I$sql$, sync_role, reconcile_role);
+    EXECUTE format($sql$REVOKE SELECT (snapshot,payload,payload_hash), UPDATE (snapshot,payload,payload_hash)
+    ON tkg_alert_deliveries,tkg_knowledge_deliveries FROM %2$I$sql$, sync_role, reconcile_role);
+    EXECUTE format($sql$GRANT SELECT (id,tenant_id,binding_id,state,receipt_id,receipt_status,receipt_delivery_state,
+              receipt_accepted_at,created_at,reconcile_after,reconcile_fence,reconcile_failures)
+    ON tkg_alert_deliveries,tkg_knowledge_deliveries TO %2$I$sql$, sync_role, reconcile_role);
+    EXECUTE format($sql$GRANT SELECT (record_kind) ON tkg_knowledge_deliveries TO %2$I$sql$, sync_role, reconcile_role);
+    EXECUTE format($sql$GRANT UPDATE (state,receipt_status,receipt_delivery_state,updated_at,error_code,
+              reconcile_after,reconcile_fence,reconcile_failures)
+    ON tkg_alert_deliveries,tkg_knowledge_deliveries TO %2$I$sql$, sync_role, reconcile_role);
+    DROP POLICY IF EXISTS tkg_reconcile_deliveries ON tkg_alert_deliveries;
+    EXECUTE format($sql$CREATE POLICY tkg_reconcile_deliveries ON tkg_alert_deliveries TO %2$I
+    USING (receipt_id IS NOT NULL AND state IN ('pending_materialization','bound','quarantined'))
+    WITH CHECK (receipt_id IS NOT NULL AND state IN ('pending_materialization','bound','quarantined'))$sql$, sync_role, reconcile_role);
+    DROP POLICY IF EXISTS tkg_reconcile_derived ON tkg_knowledge_deliveries;
+    EXECUTE format($sql$CREATE POLICY tkg_reconcile_derived ON tkg_knowledge_deliveries TO %2$I
+    USING (receipt_id IS NOT NULL AND state IN ('pending_materialization','bound','quarantined'))
+    WITH CHECK (receipt_id IS NOT NULL AND state IN ('pending_materialization','bound','quarantined'))$sql$, sync_role, reconcile_role);
+
+    IF has_column_privilege(reconcile_role,'tkg_alert_deliveries','payload','SELECT')
+        OR has_column_privilege(reconcile_role,'tkg_knowledge_deliveries','snapshot','SELECT')
+        OR has_column_privilege(reconcile_role,'tkg_knowledge_deliveries','payload','SELECT')
+        OR has_column_privilege(reconcile_role,'tkg_alert_deliveries','snapshot','SELECT')
+        OR has_any_column_privilege(reconcile_role,'alerts','SELECT') THEN
         RAISE EXCEPTION 'TKG reconciler has inherited access to delivery content';
     END IF;
 END $$;
