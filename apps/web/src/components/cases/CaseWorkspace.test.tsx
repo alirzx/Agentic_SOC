@@ -32,9 +32,17 @@ function isAttackPathKey(key: unknown): boolean {
   return typeof key === 'string' && key.startsWith('case:') && key.endsWith(':attack-path');
 }
 
+// The workspace now explicitly scopes its state and fetch keys to the active tenant.
+vi.mock('@/components/layout/TenantProvider', () => ({
+  useTenant: () => ({ current: { id: 'tenant-1' } }),
+}));
+
 vi.mock('swr', () => ({
   __esModule: true,
   default: (key: unknown) => {
+    if (key === null || (Array.isArray(key) && key[0] === 'investigation-polling-settings')) {
+      return { data: undefined, error: undefined, isLoading: false, mutate: vi.fn(async () => undefined) };
+    }
     if (isAttackChainKey(key)) {
       return {
         data: swrState.attackChainData,
@@ -59,7 +67,7 @@ vi.mock('swr', () => ({
       // The timeline / linked-alert streams the workspace now fetches. These
       // tests don't exercise them; resolve empty so no real request is made.
       return {
-        data: key[1] === 'case-timeline' ? { events: [] } : [],
+        data: key[0] === 'case-timeline' ? { events: [] } : [],
         error: undefined,
         isLoading: false,
         mutate: vi.fn(async () => undefined),
