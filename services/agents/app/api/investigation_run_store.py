@@ -74,24 +74,24 @@ async def put_run(run_id: str, data: dict[str, Any]) -> None:
 async def get_run(run_id: str) -> dict[str, Any] | None:
     """Return a run document, hydrating from Redis on memory miss."""
     cached = _MEMORY.get(run_id)
-    if cached is not None:
+    if cached is not None and cached.get("status") in {"completed", "failed", "cancelled"}:
         return cached
     client = await _get_redis()
     if client is None:
-        return None
+        return cached
     try:
         raw = await client.get(_redis_key(run_id))
     except Exception as exc:  # noqa: BLE001
         logger.warning("investigation_run_store.get_failed", run_id=run_id, error=str(exc))
-        return None
+        return cached
     if raw is None:
-        return None
+        return cached
     try:
         data = json.loads(raw)
     except (TypeError, ValueError, json.JSONDecodeError):
-        return None
+        return cached
     if not isinstance(data, dict):
-        return None
+        return cached
     _MEMORY[run_id] = data
     return data
 

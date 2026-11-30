@@ -339,8 +339,9 @@ async def complete_run(
     status: str,
     error: str | None = None,
     iterations: int = 0,
-    total_tokens: int = 0,
-    total_cost_usd: float = 0.0,
+    total_tokens: int | None = None,
+    total_cost_usd: float | None = None,
+    model_used: str | None = None,
 ) -> None:
     """Finalise the run. Status should be 'completed' or 'failed'."""
     pool = await get_pool()
@@ -356,10 +357,11 @@ async def complete_run(
                    SET status = $2,
                        error = $3,
                        iterations = $4,
-                       total_tokens = $5,
-                       total_cost_usd = $6,
+                       total_tokens = COALESCE(NULLIF($5::integer, 0), total_tokens),
+                       total_cost_usd = COALESCE(NULLIF($6::numeric, 0), total_cost_usd),
+                       model_used = COALESCE($7, model_used),
                        completed_at = now()
-                 WHERE id = $1
+                 WHERE id = $1 AND tenant_id = $8 AND status = 'running'
                 """,
                 run_id,
                 status,
@@ -367,6 +369,8 @@ async def complete_run(
                 iterations,
                 total_tokens,
                 total_cost_usd,
+                model_used,
+                tenant_id,
             )
             logger.info(
                 "ledger.run_completed",

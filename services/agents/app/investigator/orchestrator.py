@@ -11,6 +11,7 @@ and short-circuits to END.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import uuid
 from collections.abc import AsyncIterator
@@ -189,66 +190,76 @@ class InvestigatorOrchestrator:
 
             logger.info("investigation.start", case_id=case_id, run_id=str(run_uuid))
             scope = async_privacy_context(privacy_tenant) if privacy_tenant is not None else contextlib.nullcontext()
-            async with scope:
-                async with CostTracker(run_id=str(run_uuid), tenant_id=tenant_id) as tracker:
-                    result = await self._graph.ainvoke(initial.to_dict())
-                    final = InvestigatorState.from_dict(result)
-                    # Stash cost summary so the API/UI can surface it.
-                    final.cost_summary = tracker.summary()
+            tracker = CostTracker(run_id=str(run_uuid), tenant_id=tenant_id)
+            try:
+                async with scope:
+                    async with tracker:
+                        result = await self._graph.ainvoke(initial.to_dict())
+                        final = InvestigatorState.from_dict(result)
+                        # Stash cost summary so the API/UI can surface it.
+                        final.cost_summary = tracker.summary()
 
-            # Persist the full audit log post-hoc (one shot, no streaming)
-            if tenant_uuid is not None:
-                report_event_id = None
-                for seq, entry in enumerate(final.audit_log):
-                    kind_val = entry.kind.value if hasattr(entry.kind, "value") else str(entry.kind)
-                    event_id = await ledger.record_event(
+                # Persist the full audit log post-hoc (one shot, no streaming)
+                if tenant_uuid is not None:
+                    report_event_id = None
+                    for seq, entry in enumerate(final.audit_log):
+                        kind_val = entry.kind.value if hasattr(entry.kind, "value") else str(entry.kind)
+                        event_id = await ledger.record_event(
+                            run_id=run_uuid,
+                            tenant_id=tenant_uuid,
+                            seq=seq,
+                            kind=kind_val,
+                            agent=entry.agent,
+                            summary=entry.summary,
+                            payload=entry.metadata,
+                            input_hash=entry.input_hash,
+                            output_hash=entry.output_hash,
+                            duration_ms=int(entry.duration_ms),
+                            timestamp=entry.timestamp,
+                        )
+                        if kind_val == "report" and event_id is not None:
+                            report_event_id = event_id
+
+                    # Stash the final report as an artifact for replay/audit,
+                    # linked to the REPORT ledger step so explain UI can resolve it.
+                    if final.report_md:
+                        await ledger.record_artifact(
+                            run_id=run_uuid,
+                            tenant_id=tenant_uuid,
+                            kind="report_md",
+                            content=final.report_md,
+                            event_id=report_event_id,
+                        )
+
+                    await ledger.complete_run(
                         run_id=run_uuid,
                         tenant_id=tenant_uuid,
-                        seq=seq,
-                        kind=kind_val,
-                        agent=entry.agent,
-                        summary=entry.summary,
-                        payload=entry.metadata,
-                        input_hash=entry.input_hash,
-                        output_hash=entry.output_hash,
-                        duration_ms=int(entry.duration_ms),
-                        timestamp=entry.timestamp,
-                    )
-                    if kind_val == "report" and event_id is not None:
-                        report_event_id = event_id
-
-                # Stash the final report as an artifact for replay/audit,
-                # linked to the REPORT ledger step so explain UI can resolve it.
-                if final.report_md:
-                    await ledger.record_artifact(
-                        run_id=run_uuid,
-                        tenant_id=tenant_uuid,
-                        kind="report_md",
-                        content=final.report_md,
-                        event_id=report_event_id,
+                        status=final.status,
+                        error=final.error,
+                        iterations=final.iteration,
+                        **tracker.ledger_usage(),
                     )
 
-                await ledger.complete_run(
-                    run_id=run_uuid,
-                    tenant_id=tenant_uuid,
-                    status=final.status,
-                    error=final.error,
-                    iterations=final.iteration,
-                )
+            except (Exception, asyncio.CancelledError) as exc:
+                if tenant_uuid is not None:
+                    await ledger.complete_run(run_id=run_uuid, tenant_id=tenant_uuid,
+                                              status="cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
+                                              error=type(exc).__name__, **tracker.ledger_usage())
+                raise
 
             span.set_attribute("investigation.status", final.status)
             span.set_attribute("investigation.iterations", final.iteration)
             span.set_attribute("investigation.run_id", str(run_uuid))
             if final.cost_summary:
-                span.set_attribute("investigation.cost_usd", final.cost_summary.get("cost_usd", 0.0))
-                span.set_attribute("investigation.tokens_total", final.cost_summary.get("tokens_total", 0))
+                span.set_attribute("investigation.cost_usd", final.cost_summary.get("total_cost_usd", 0.0))
+                span.set_attribute("investigation.tokens_total", final.cost_summary.get("total_tokens", 0))
             logger.info(
                 "investigation.end",
                 case_id=case_id,
                 run_id=str(run_uuid),
                 status=final.status,
                 iterations=final.iteration,
-                cost_usd=final.cost_summary.get("cost_usd") if final.cost_summary else None,
+                cost_usd=final.cost_summary.get("total_cost_usd") if final.cost_summary else None,
             )
             return final
 
@@ -389,6 +400,7 @@ class InvestigatorOrchestrator:
                         status=last_state.status,
                         error=last_state.error,
                         iterations=last_state.iteration,
+                        **tracker.ledger_usage(),
                     )
                 yield {
                     "type": "done",
@@ -407,6 +419,11 @@ class InvestigatorOrchestrator:
                         "cost_summary": cost_summary,
                     },
                 }
+        except (asyncio.CancelledError, GeneratorExit):
+            if tenant_uuid is not None:
+                await ledger.complete_run(run_id=run_uuid, tenant_id=tenant_uuid, status="cancelled",
+                                          **tracker.ledger_usage())
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.error(
                 "investigation.stream.error",
@@ -419,7 +436,8 @@ class InvestigatorOrchestrator:
                     run_id=run_uuid,
                     tenant_id=tenant_uuid,
                     status="failed",
-                    error=str(exc),
+                    error=type(exc).__name__,
+                    **tracker.ledger_usage(),
                 )
             yield {
                 "type": "error",

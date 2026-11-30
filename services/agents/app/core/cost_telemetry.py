@@ -22,6 +22,9 @@ Usage::
 from __future__ import annotations
 
 import contextvars
+import json
+import uuid
+from decimal import Decimal
 import os
 import time
 from dataclasses import dataclass, field
@@ -76,7 +79,7 @@ def model_token_prices(model: str) -> tuple[float, float] | None:
 
 def _estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
     in_price, out_price = model_token_prices(model) or _DEFAULT_PRICE
-    return (prompt_tokens / 1000) * in_price + (completion_tokens / 1000) * out_price
+    return float((prompt_tokens * Decimal(str(in_price)) + completion_tokens * Decimal(str(out_price))) / 1000)
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +96,8 @@ class CallRecord:
     cost_usd: float = 0.0
     tool: str | None = None
     step: str | None = None
+
+    call_id: uuid.UUID = field(default_factory=uuid.uuid4)
 
     def __post_init__(self) -> None:
         self.cost_usd = _estimate_cost(self.model, self.prompt_tokens, self.completion_tokens)
@@ -131,25 +136,6 @@ async def _get_pool() -> Any | None:
             min_size=1,
             max_size=2,
         )
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS aisoc_run_costs (
-                    run_id          TEXT NOT NULL,
-                    tenant_id       TEXT NOT NULL,
-                    model           TEXT,
-                    total_prompt_tokens     INTEGER NOT NULL DEFAULT 0,
-                    total_completion_tokens INTEGER NOT NULL DEFAULT 0,
-                    total_cost_usd  DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    total_latency_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    call_count      INTEGER NOT NULL DEFAULT 0,
-                    recorded_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    PRIMARY KEY (run_id, tenant_id, model)
-                );
-                CREATE INDEX IF NOT EXISTS aisoc_run_costs_tenant_run
-                    ON aisoc_run_costs (tenant_id, run_id);
-                """
-            )
         _POOL = pool
         return _POOL
     except Exception as exc:
@@ -168,43 +154,31 @@ async def _flush_to_db(
     if pool is None:
         return
 
-    # Aggregate by model
-    by_model: dict[str, dict] = {}
-    for r in records:
-        m = by_model.setdefault(r.model, {"prompt": 0, "completion": 0, "cost": 0.0, "latency": 0.0, "calls": 0})
-        m["prompt"] += r.prompt_tokens
-        m["completion"] += r.completion_tokens
-        m["cost"] += r.cost_usd
-        m["latency"] += r.latency_ms
-        m["calls"] += 1
-
+    rows = [{"call_id": str(r.call_id), "model": r.model, "prompt": r.prompt_tokens,
+             "completion": r.completion_tokens, "cost": r.cost_usd, "latency": r.latency_ms}
+            for r in records]
     try:
         async with pool.acquire() as conn:
-            for model, agg in by_model.items():
-                await conn.execute(
-                    """
-                    INSERT INTO aisoc_run_costs
-                        (run_id, tenant_id, model,
-                         total_prompt_tokens, total_completion_tokens,
-                         total_cost_usd, total_latency_ms, call_count)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                    ON CONFLICT (run_id, tenant_id, model) DO UPDATE
-                        SET total_prompt_tokens     = aisoc_run_costs.total_prompt_tokens + EXCLUDED.total_prompt_tokens,
-                            total_completion_tokens = aisoc_run_costs.total_completion_tokens + EXCLUDED.total_completion_tokens,
-                            total_cost_usd          = aisoc_run_costs.total_cost_usd + EXCLUDED.total_cost_usd,
-                            total_latency_ms        = aisoc_run_costs.total_latency_ms + EXCLUDED.total_latency_ms,
-                            call_count              = aisoc_run_costs.call_count + EXCLUDED.call_count,
-                            recorded_at             = now()
-                    """,
-                    run_id,
-                    tenant_id,
-                    model,
-                    agg["prompt"],
-                    agg["completion"],
-                    agg["cost"],
-                    agg["latency"],
-                    agg["calls"],
+            await conn.execute("""
+                WITH calls AS (
+                    SELECT * FROM jsonb_to_recordset($3::jsonb) AS c(
+                        call_id uuid, model text, prompt integer, completion integer, cost numeric, latency float8)
+                ), accepted AS (
+                    INSERT INTO aisoc_run_cost_call_ids(tenant_id, run_id, call_id)
+                    SELECT $2, $1, call_id FROM calls ORDER BY call_id
+                    ON CONFLICT DO NOTHING RETURNING call_id
                 )
+                INSERT INTO aisoc_run_costs(run_id, tenant_id, model, total_prompt_tokens,
+                    total_completion_tokens, total_cost_usd, total_latency_ms, call_count)
+                SELECT $1, $2, model, sum(prompt), sum(completion), sum(cost), sum(latency), count(*)
+                FROM calls JOIN accepted USING (call_id) GROUP BY model ORDER BY model
+                ON CONFLICT (run_id, tenant_id, model) DO UPDATE SET
+                    total_prompt_tokens = aisoc_run_costs.total_prompt_tokens + EXCLUDED.total_prompt_tokens,
+                    total_completion_tokens = aisoc_run_costs.total_completion_tokens + EXCLUDED.total_completion_tokens,
+                    total_cost_usd = aisoc_run_costs.total_cost_usd + EXCLUDED.total_cost_usd,
+                    total_latency_ms = aisoc_run_costs.total_latency_ms + EXCLUDED.total_latency_ms,
+                    call_count = aisoc_run_costs.call_count + EXCLUDED.call_count, recorded_at = now()
+            """, run_id, tenant_id, json.dumps(rows))
     except Exception as exc:
         logger.warning("cost_telemetry.flush_error", run_id=run_id, error=str(exc))
 
@@ -283,6 +257,12 @@ class CostTracker:
     def total_latency_ms(self) -> float:
         return sum(r.latency_ms for r in self._records)
 
+    def ledger_usage(self) -> dict:
+        summary = self.summary()
+        models = summary["models"]
+        return {"total_tokens": summary["total_tokens"], "total_cost_usd": summary["total_cost_usd"],
+                "model_used": models[0][:100] if len(models) == 1 else ("multiple" if models else None)}
+
     def summary(self) -> dict:
         return {
             "run_id": self.run_id,
@@ -290,8 +270,11 @@ class CostTracker:
             "total_cost_usd": self.total_cost_usd,
             "total_tokens": self.total_tokens,
             "total_latency_ms": self.total_latency_ms,
+            "prompt_tokens": sum(r.prompt_tokens for r in self._records),
+            "completion_tokens": sum(r.completion_tokens for r in self._records),
+            "calls_without_reported_tokens": sum(not (r.prompt_tokens or r.completion_tokens) for r in self._records),
             "call_count": len(self._records),
-            "models": list({r.model for r in self._records}),
+            "models": sorted({r.model for r in self._records}),
         }
 
     async def flush(self) -> None:

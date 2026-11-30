@@ -31,3 +31,41 @@ async def test_raw_memory_insert_generates_id(monkeypatch):
 def test_manual_task_and_suppression_use_pg16_uuid():
     sql = (Path(institutional.__file__).parents[1] / "investigator" / "ledger.py").read_text()
     assert "uuid_generate_v4()" not in sql
+
+
+def test_run_usage_reaches_ledger():
+    tracker = cost_telemetry.CostTracker("run", "tenant")
+    tracker.record("fixture", 29401, 20351, 1)
+    assert tracker.ledger_usage() == dict(total_tokens=49752, total_cost_usd=0.070103, model_used="fixture")
+    tracker.record("another", 1, 2, 3)
+    assert tracker.ledger_usage()["model_used"] == "multiple"
+
+
+@pytest.mark.asyncio
+async def test_stale_running_cache_reads_terminal_redis(monkeypatch):
+    from app.api import investigation_run_store as store
+    monkeypatch.setattr(store, "_MEMORY", {"run": {"status": "running", "_tenant_owner": "a"}})
+    client = AsyncMock()
+    client.get.return_value = '{"status":"completed","_tenant_owner":"a"}'
+    monkeypatch.setattr(store, "_get_redis", AsyncMock(return_value=client))
+    assert (await store.get_run("run"))["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_repeated_flush_keeps_original_call_id(monkeypatch):
+    import json
+
+    tracker = cost_telemetry.CostTracker("run", "tenant")
+    pool = MagicMock()
+    conn = AsyncMock()
+    pool.acquire.return_value.__aenter__.return_value = conn
+    monkeypatch.setattr(cost_telemetry, "_get_pool", AsyncMock(return_value=pool))
+    tracker.record("fixture", 8, 13, 1)
+    await tracker.flush()
+    tracker.record("fixture", 2, 3, 1)
+    await tracker.flush()
+    first, second = conn.execute.await_args_list
+    assert "JOIN accepted USING (call_id)" in second.args[0]
+    original, additional = json.loads(second.args[3])
+    assert [original] == json.loads(first.args[3])
+    assert additional["call_id"] != original["call_id"]
