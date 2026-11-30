@@ -243,13 +243,14 @@ class ReconInvestigationMemory:
 class Session:
     def __init__(self, pool, http, workspace, alert_id, connector, bindings, limits, *, seeds=None, case_total=None,
                  case_eligible=None, seed_metadata=None, omitted_bindings=0, investigation_id=None,
-                 case_identity=None, case_bindings=()):
+                 case_identity=None, case_bindings=(), case_revision_counts=None):
         self.pool, self.http = pool, http
         self.workspace, self.alert_id, self.connector = workspace, alert_id, connector
         self.bindings, self.limits = bindings, limits
         self.seeds = seeds if seeds is not None else {"seed-1": (alert_id, connector)}
         self.case_identity = case_identity
         self.case_bindings = frozenset(case_bindings)
+        self.case_revision_counts = case_revision_counts
         self.case_total = case_total
         self.case_eligible = case_eligible if case_eligible is not None else len(self.seeds)
         self.seed_metadata = seed_metadata or {}
@@ -320,6 +321,15 @@ class Session:
             case_root = args.get("case_root") is True
             if case_root and (self.case_identity is None or b.id not in self.case_bindings):
                 raise ReadError("unauthorized_seed")
+            if case_root and self.case_revision_counts is not None:
+                async with self.pool.acquire() as conn, conn.transaction():
+                    await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", str(self.workspace))
+                    complete = await conn.fetchval(
+                        """SELECT state='complete_bound_revision' FROM tkg_case_delivery_coverage($1,$2)
+                        WHERE binding_id=$3""", self.workspace, self.case_identity, b.id,
+                    )
+                if not complete:
+                    raise ReadError("case_revision_incomplete")
             body = dict(
                 tenant_id=b.tkg_tenant,
                 source_system=b.source_system,

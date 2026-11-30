@@ -26,6 +26,7 @@ async def test_raw_memory_insert_generates_id(monkeypatch):
     assert await institutional.institutional_set("a", "sample", {})
     sql, tenant, key, *_ = conn.execute.await_args.args
     assert "gen_random_uuid()" in sql and "ON CONFLICT (tenant_id, key)" in sql
+    assert "override_reason, created_at)" in sql and "$5, $6, now())" in sql
     assert (tenant, key) == ("a", "sample")
 
 

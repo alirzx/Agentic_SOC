@@ -30,7 +30,8 @@ WHERE b.enabled AND b.derived_knowledge AND d.state IN ('not_submitted','retry_s
    WHERE (previous.tenant_id,previous.binding_id,previous.record_kind,previous.record_id)
        = (d.tenant_id,d.binding_id,d.record_kind,d.record_id)
      AND previous.observed_at < d.observed_at AND previous.state <> 'bound'
-     AND previous.error_code IS DISTINCT FROM 'case_member_limit_exceeded'
+     AND NOT (previous.state='quarantined' AND previous.receipt_id IS NULL
+              AND previous.error_code IS NOT DISTINCT FROM 'case_member_limit_exceeded')
  )
 ORDER BY d.next_attempt,d.observed_at,d.part,d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
 """

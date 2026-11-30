@@ -108,14 +108,14 @@ async def institutional_set(
                 await conn.execute(
                     """
                     INSERT INTO aisoc_institutional_memory
-                        (id, tenant_id, key, value, tags, analyst_override, override_reason)
-                    VALUES (gen_random_uuid(), $1, $2, $3::jsonb, $4, $5, $6)
+                        (id, tenant_id, key, value, tags, analyst_override, override_reason, created_at)
+                    VALUES (gen_random_uuid(), $1, $2, $3::jsonb, $4, $5, $6, now())
                     ON CONFLICT (tenant_id, key) DO UPDATE
                         SET value            = EXCLUDED.value,
                             tags             = EXCLUDED.tags,
                             analyst_override = EXCLUDED.analyst_override,
                             override_reason  = EXCLUDED.override_reason,
-                            created_at       = now()
+                            created_at       = EXCLUDED.created_at
                     """,
                     tenant_id,
                     key,

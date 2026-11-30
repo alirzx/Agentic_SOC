@@ -40,6 +40,22 @@ export function KnowledgeCoverageView({ coverage, compact = false }: { coverage:
           ))}
         </dl>
       )}
+      {!!Object.keys(coverage.derived_diagnostics ?? {}).length && <details className="mt-2">
+        <summary>Derived delivery diagnostics</summary>
+        {Object.entries(coverage.derived_diagnostics ?? {}).map(([kind, states]) => (
+          <dl key={kind} className="flex flex-wrap gap-3" aria-label={label(kind)}>
+            {Object.entries(states).map(([state, count]) => (
+              <div key={state}><dt className={quiet}>{label(state)}</dt><dd>{count}</dd></div>
+            ))}
+          </dl>
+        ))}
+      </details>}
+      {!!Object.keys(coverage.case_revision_counts ?? {}).length && <dl className="mt-2 flex flex-wrap gap-3" aria-label="Case revisions by binding">
+        {Object.entries(coverage.case_revision_counts ?? {}).map(([state, count]) => (
+          <div key={state}><dt className={quiet}>{label(state)}</dt><dd>{count}</dd></div>
+        ))}
+      </dl>}
+      {!!coverage.unrouted_case_alerts && <p className={quiet}>{coverage.unrouted_case_alerts} linked Alerts outside derived routing</p>}
       {!!coverage.pipeline?.length && <details><summary>Delivery pipeline</summary>
         <p className={quiet}>Eligible alert → Outbox → Submission → Accepted receipt → Materialization → Bound knowledge</p>
         <div className="overflow-x-auto"><table className="w-full text-left text-xs">

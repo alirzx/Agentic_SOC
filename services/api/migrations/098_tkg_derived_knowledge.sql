@@ -8,7 +8,9 @@ CREATE TABLE tkg_knowledge_deliveries (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id uuid NOT NULL, binding_id uuid NOT NULL, kb_id uuid NOT NULL, source_id uuid NOT NULL,
     record_kind text NOT NULL CHECK (record_kind IN ('triage_decision','case_record')),
-    record_id uuid NOT NULL, revision_id uuid NOT NULL, part integer NOT NULL DEFAULT 0 CHECK (part BETWEEN 0 AND 63),
+    record_id uuid NOT NULL, revision_id uuid NOT NULL,
+    part_count integer NOT NULL DEFAULT 1 CHECK (part_count BETWEEN 1 AND 64),
+    part integer NOT NULL DEFAULT 0 CHECK (part >= 0 AND part < part_count),
     observed_at timestamptz NOT NULL, fingerprint text,
     required_alert_ids uuid[] NOT NULL DEFAULT '{}',
     snapshot jsonb, payload bytea, payload_hash text,
@@ -20,6 +22,8 @@ CREATE TABLE tkg_knowledge_deliveries (
     reconcile_after timestamptz NOT NULL DEFAULT now(),
     reconcile_fence bigint NOT NULL DEFAULT 0, reconcile_failures int NOT NULL DEFAULT 0,
     created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (state <> 'bound' OR receipt_id IS NOT NULL),
+    CHECK (record_kind='case_record' OR part_count=1),
     UNIQUE (tenant_id,binding_id,record_kind,record_id,revision_id,part),
     FOREIGN KEY (tenant_id,binding_id,kb_id,source_id)
         REFERENCES workspace_tkg_bindings(tenant_id,id,kb_id,source_id)
@@ -31,17 +35,113 @@ CREATE INDEX tkg_derived_receipts ON tkg_knowledge_deliveries(reconcile_after,id
 CREATE INDEX tkg_derived_alert_dependencies ON tkg_knowledge_deliveries USING gin(required_alert_ids);
 CREATE INDEX tkg_derived_history
     ON tkg_knowledge_deliveries(tenant_id,binding_id,record_kind,record_id,observed_at DESC,part DESC);
+CREATE INDEX tkg_case_legacy_alert_ids ON aisoc_cases USING gin(alert_ids);
 ALTER TABLE tkg_knowledge_deliveries ENABLE ROW LEVEL SECURITY;
 CREATE POLICY tkg_derived_workspace ON tkg_knowledge_deliveries
     USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
 REVOKE ALL ON tkg_knowledge_deliveries FROM PUBLIC, aisoc_app;
-GRANT SELECT, INSERT ON tkg_knowledge_deliveries TO aisoc_app;
+GRANT SELECT (id,tenant_id,binding_id,record_kind,record_id,revision_id,part_count,part,observed_at,
+              fingerprint,required_alert_ids,state,error_code,receipt_id)
+    ON tkg_knowledge_deliveries TO aisoc_app;
+GRANT INSERT (tenant_id,binding_id,kb_id,source_id,record_kind,record_id,revision_id,observed_at,
+              required_alert_ids,snapshot,part,part_count,fingerprint,state,error_code)
+    ON tkg_knowledge_deliveries TO aisoc_app;
+
+CREATE FUNCTION tkg_derived_delivery_blockers(workspace uuid, target_delivery uuid)
+RETURNS TABLE(reason text) LANGUAGE sql STABLE AS $$
+    SELECT DISTINCT why.reason
+    FROM tkg_knowledge_deliveries d JOIN workspace_tkg_bindings b
+      ON (b.tenant_id,b.id)=(d.tenant_id,d.binding_id)
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN NOT b.enabled OR NOT b.derived_knowledge THEN 'binding_disabled' END AS reason
+        UNION ALL SELECT 'source_unavailable' WHERE d.error_code IN
+            ('http_401','http_403','http_404','binding_credential_unavailable','binding_credential_invalid',
+             'instance_origin_invalid','receipt_binding_unavailable')
+        UNION ALL SELECT CASE WHEN p.state='quarantined' THEN 'terminal_predecessor' ELSE 'pending_predecessor' END
+            FROM tkg_knowledge_deliveries p WHERE (p.tenant_id,p.binding_id,p.record_kind,p.record_id)=
+                (workspace,d.binding_id,d.record_kind,d.record_id) AND p.observed_at<d.observed_at
+                AND p.state<>'bound' AND NOT (p.state='quarantined' AND p.receipt_id IS NULL
+                    AND p.error_code IS NOT DISTINCT FROM 'case_member_limit_exceeded')
+        UNION ALL SELECT CASE WHEN ad.state='bound' THEN NULL
+            WHEN a.id IS NULL THEN 'unauthorized_or_removed_alert'
+            WHEN ad.state='quarantined' THEN 'terminal_alert_dependency'
+            WHEN ad.id IS NOT NULL THEN 'pending_alert_dependency'
+            WHEN NOT b.auto_ingest THEN 'alert_binding_disabled'
+            ELSE 'missing_alert_dependency' END
+          FROM unnest(d.required_alert_ids) rid(id)
+          LEFT JOIN alerts a ON a.id=rid.id AND a.tenant_id=workspace AND a.connector_id=b.connector_id
+            AND a.connector_type='splunk'
+          LEFT JOIN tkg_alert_deliveries ad ON ad.tenant_id=workspace AND ad.binding_id=d.binding_id AND ad.alert_row_id=rid.id
+    ) why WHERE d.tenant_id=workspace AND d.id=target_delivery AND why.reason IS NOT NULL
+$$;
+
+-- Shared by coverage and Recon. A receipt for one part cannot qualify a Case.
+CREATE FUNCTION tkg_case_delivery_coverage(workspace uuid, target_case uuid)
+RETURNS TABLE(binding_id uuid, expected_parts int, present_parts int, bound_parts int, state text)
+LANGUAGE sql STABLE AS $$
+    WITH owned_case AS (
+        SELECT c.id,c.alert_ids FROM aisoc_cases c WHERE c.id=target_case AND c.tenant_id=workspace
+    ), latest AS (
+        SELECT DISTINCT ON (d.binding_id) d.binding_id, d.observed_at
+        FROM tkg_knowledge_deliveries d
+        WHERE d.tenant_id=workspace AND d.record_id=target_case AND d.record_kind='case_record'
+        ORDER BY d.binding_id,d.observed_at DESC
+    ), parts AS (
+        SELECT d.binding_id, max(d.part_count) AS expected, count(*)::int AS present,
+            count(*) FILTER (WHERE d.state='bound' AND d.receipt_id IS NOT NULL)::int AS bound,
+            count(DISTINCT d.revision_id)=1 AND count(DISTINCT d.part_count)=1
+                AND count(DISTINCT d.part)=count(*) AND count(*)=max(d.part_count) AS complete_set,
+            bool_or(d.state='quarantined') AS quarantined,
+            bool_or(d.error_code='case_member_limit_exceeded') AS oversized
+        FROM latest l JOIN tkg_knowledge_deliveries d USING (binding_id,observed_at)
+        WHERE d.tenant_id=workspace AND d.record_id=target_case AND d.record_kind='case_record'
+        GROUP BY d.binding_id
+    ), binding_scope AS (
+        SELECT p.binding_id FROM parts p
+        UNION
+        SELECT b.id FROM workspace_tkg_bindings b
+        JOIN alerts a ON a.tenant_id=b.tenant_id AND a.connector_id=b.connector_id
+        JOIN owned_case c ON a.case_id=c.id OR (a.case_id IS NULL AND a.id=ANY(c.alert_ids))
+        WHERE b.tenant_id=workspace AND b.derived_knowledge AND b.source_system='splunk' AND a.connector_type='splunk'
+    )
+    SELECT scope.binding_id,p.expected,COALESCE(p.present,0),COALESCE(p.bound,0),
+        CASE WHEN NOT b.enabled OR NOT b.derived_knowledge THEN 'binding_disabled'
+             WHEN p.binding_id IS NULL THEN 'revision_not_captured'
+             WHEN p.oversized THEN 'case_member_limit_exceeded'
+             WHEN NOT p.complete_set THEN 'incomplete_parts'
+             WHEN p.bound=p.expected THEN 'complete_bound_revision'
+             WHEN p.quarantined THEN 'quarantined_revision'
+             WHEN p.bound>0 THEN 'partially_bound_revision'
+             ELSE 'pending_revision' END
+    FROM binding_scope scope JOIN workspace_tkg_bindings b ON b.id=scope.binding_id AND b.tenant_id=workspace
+    LEFT JOIN parts p USING (binding_id)
+    WHERE EXISTS (SELECT 1 FROM owned_case)
+$$;
+
+CREATE FUNCTION tkg_repair_derived_alert(workspace uuid, delivery uuid, target_alert uuid)
+RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN
+    IF workspace IS DISTINCT FROM NULLIF(current_setting('app.current_tenant_id', true),'')::uuid THEN
+        RETURN false;
+    END IF;
+    PERFORM tkg_enqueue(a,b) FROM tkg_knowledge_deliveries d
+    JOIN workspace_tkg_bindings b ON (b.tenant_id,b.id)=(d.tenant_id,d.binding_id)
+    JOIN alerts a ON a.id=target_alert AND a.tenant_id=workspace AND a.connector_id=b.connector_id
+    WHERE d.tenant_id=workspace AND d.id=delivery AND target_alert=ANY(d.required_alert_ids)
+      AND d.state IN ('not_submitted','retry_scheduled','submitting')
+      AND b.enabled AND b.auto_ingest AND b.derived_knowledge AND b.source_system='splunk' AND a.connector_type='splunk'
+      AND NOT EXISTS (SELECT 1 FROM tkg_alert_deliveries prior
+          WHERE prior.tenant_id=workspace AND prior.binding_id=b.id AND prior.alert_row_id=target_alert);
+    RETURN FOUND;
+END $$;
+REVOKE ALL ON FUNCTION tkg_repair_derived_alert(uuid,uuid,uuid) FROM PUBLIC;
 
 -- This is an allowlisted projection, with an additional conservative filter for
 -- free text. Original evidence, prompts and response proposals stay in SOC.
 CREATE FUNCTION tkg_derived_text(value text, max_chars integer) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT AS $$
     SELECT CASE WHEN value !~* '\m(password|passwd|credentials?|authorization|bearer|secrets?|api[_ -]?key|access[_ -]?token|private key)\M'
+        AND value !~ '(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(AKIA|ASIA)[A-Z0-9]{16}|(sk-|xox[baprs]-)[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.)'
         THEN nullif(left(btrim(regexp_replace(value, '[[:space:][:cntrl:]]+', ' ', 'g')),max_chars),'') END
 $$;
 
@@ -49,6 +149,7 @@ CREATE FUNCTION tkg_capture_triage() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     previous_tenant text := current_setting('app.current_tenant_id', true);
     canonical_verdict text := coalesce(NEW.payload->>'canonical_verdict', NEW.payload->>'verdict', '');
+    source_tier text := substring(NEW.agent from length('auto_triage:')+1);
 BEGIN
     IF NEW.agent NOT LIKE 'auto_triage:%'
        OR canonical_verdict NOT IN
@@ -60,23 +161,21 @@ BEGIN
         RETURN NEW;
     END IF;
     PERFORM set_config('app.current_tenant_id',NEW.tenant_id::text,true);
+    IF NOT EXISTS (SELECT 1 FROM workspace_tkg_bindings b WHERE b.tenant_id=NEW.tenant_id
+                           AND b.enabled AND b.derived_knowledge AND b.source_system='splunk') THEN
+        PERFORM set_config('app.current_tenant_id',coalesce(previous_tenant,''),true);
+        RETURN NEW;
+    END IF;
     INSERT INTO tkg_knowledge_deliveries
         (tenant_id,binding_id,kb_id,source_id,record_kind,record_id,revision_id,observed_at,required_alert_ids,snapshot)
     SELECT NEW.tenant_id,b.id,b.kb_id,b.source_id,'triage_decision',NEW.id,NEW.id,NEW.ts,ARRAY[a.id],
         jsonb_strip_nulls(jsonb_build_object(
           'decision_id',NEW.id,'alert_row_id',a.id,'investigation_run_id',NEW.run_id,
-          'agent_id',NEW.agent,'tier',substring(NEW.agent from length('auto_triage:')+1),
+          'agent_id',NEW.agent,'tier',tkg_derived_text(source_tier,128),
           'verdict',canonical_verdict,'confidence',NEW.payload->'confidence',
           'confidence_semantics','soc_reported_score_0_1','decided_at',NEW.ts,
-          'model_version',tkg_derived_text(NEW.payload->>'model_version',128),
-          'decision_source',tkg_derived_text(NEW.payload->>'decision_source',128),
-          'rationale',tkg_derived_text(NEW.payload->>'rationale',1000),
-          'findings', (SELECT jsonb_agg(clean ORDER BY position) FROM (
-              SELECT tkg_derived_text(item #>> '{}',320) AS clean, position
-              FROM jsonb_array_elements(CASE WHEN jsonb_typeof(NEW.payload->'findings')='array'
-                  THEN NEW.payload->'findings' ELSE '[]'::jsonb END) WITH ORDINALITY AS source(item,position)
-              WHERE position <= 8 AND jsonb_typeof(item)='string'
-            ) bounded WHERE clean IS NOT NULL),
+          'model_version',CASE WHEN source_tier='llm' THEN tkg_derived_text(NEW.payload->>'model_version',128) END,
+          'decision_source',CASE WHEN source_tier IN ('llm','deterministic','cached','memory','override') THEN source_tier END,
           'auto_closed',NEW.payload->'auto_closed','associated_case_id',c.id,'revision',1))
     FROM investigation_runs r
     JOIN alerts a ON a.tenant_id=r.tenant_id AND a.id=CASE
@@ -96,7 +195,6 @@ CREATE TRIGGER tkg_durable_triage AFTER INSERT ON investigation_events
 CREATE FUNCTION tkg_capture_case(workspace uuid, target_case uuid) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE
-    previous_tenant text := current_setting('app.current_tenant_id', true);
     case_row aisoc_cases;
     binding workspace_tkg_bindings;
     members uuid[];
@@ -113,22 +211,22 @@ DECLARE
     attributes jsonb;
     part_members uuid[];
 BEGIN
-    IF workspace IS NULL OR target_case IS NULL THEN RETURN; END IF;
-    PERFORM set_config('app.current_tenant_id',workspace::text,true);
+    IF workspace IS NULL OR target_case IS NULL OR
+       workspace IS DISTINCT FROM NULLIF(current_setting('app.current_tenant_id', true),'')::uuid THEN RETURN; END IF;
     IF NOT EXISTS (SELECT 1 FROM workspace_tkg_bindings b WHERE b.tenant_id=workspace
                            AND b.enabled AND b.derived_knowledge AND b.source_system='splunk') THEN
-        PERFORM set_config('app.current_tenant_id',coalesce(previous_tenant,''),true);
         RETURN;
     END IF;
-    -- Serialize snapshots for concurrent successful claims of a Case.
-    PERFORM pg_advisory_xact_lock(hashtext(workspace::text),hashtext(target_case::text));
+    -- A committed transfer can touch several Cases. Use one workspace capture
+    -- lock so deferred callbacks cannot take per-Case locks in opposing orders.
+    PERFORM pg_advisory_xact_lock(hashtext('tkg_case_capture'),hashtext(workspace::text));
     SELECT * INTO case_row FROM aisoc_cases c WHERE c.id=target_case AND c.tenant_id=workspace;
     IF FOUND THEN
         SELECT count(*) INTO total_count FROM alerts a WHERE a.tenant_id=workspace
             AND (a.case_id=target_case OR (a.case_id IS NULL AND a.id=ANY(case_row.alert_ids)));
         attributes := jsonb_strip_nulls(jsonb_build_object(
            'case_id',target_case,'case_number',tkg_derived_text(case_row.case_number,128),
-           'title',tkg_derived_text(case_row.title,256),'summary',tkg_derived_text(case_row.description,1000),
+           'title',tkg_derived_text(case_row.title,256),
            'severity',case_row.severity,'status',case_row.status,'creation_method',case_row.creation_method,
            'created_at',case_row.created_at,'alert_count',total_count));
         FOR binding IN SELECT b.* FROM workspace_tkg_bindings b WHERE b.tenant_id=workspace
@@ -167,39 +265,56 @@ BEGIN
             FOR part_number IN 0..parts-1 LOOP
                 part_members := members[part_number*64+1:(part_number+1)*64];
                 INSERT INTO tkg_knowledge_deliveries
-                  (tenant_id,binding_id,kb_id,source_id,record_kind,record_id,revision_id,part,observed_at,
+                  (tenant_id,binding_id,kb_id,source_id,record_kind,record_id,revision_id,part,part_count,observed_at,
                    fingerprint,required_alert_ids,snapshot)
                 VALUES (workspace,binding.id,binding.kb_id,binding.source_id,'case_record',target_case,revision,
-                        part_number,revision_at,current_digest,part_members,attributes || jsonb_build_object(
+                        part_number,parts,revision_at,current_digest,part_members,attributes || jsonb_build_object(
                           'revision_id',revision,'observed_at',revision_at,'part',part_number,'part_count',parts,
                           'binding_alert_count',member_count,'member_alert_ids',part_members));
             END LOOP;
         END LOOP;
     END IF;
-    PERFORM set_config('app.current_tenant_id',coalesce(previous_tenant,''),true);
 END $$;
 
 CREATE FUNCTION tkg_after_case_write() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE previous_tenant text := current_setting('app.current_tenant_id', true);
 BEGIN
+    IF NEW.tenant_id IS NULL THEN RETURN NEW; END IF;
+    PERFORM set_config('app.current_tenant_id',NEW.tenant_id::text,true);
     PERFORM tkg_capture_case(NEW.tenant_id,NEW.id);
+    PERFORM set_config('app.current_tenant_id',coalesce(previous_tenant,''),true);
     RETURN NEW;
 END $$;
 -- Read final linked membership after all writes in the source transaction.
-CREATE CONSTRAINT TRIGGER tkg_committed_case AFTER INSERT OR UPDATE OF alert_ids,title,description,severity,status,creation_method
+CREATE CONSTRAINT TRIGGER tkg_committed_case AFTER INSERT OR UPDATE OF alert_ids,case_number,title,severity,status,creation_method
     ON aisoc_cases DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION tkg_after_case_write();
 
 CREATE FUNCTION tkg_after_case_membership() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE old_case uuid; new_case uuid; target uuid; workspace uuid;
+        previous_tenant text := current_setting('app.current_tenant_id', true);
+        legacy_alert uuid;
 BEGIN
     IF TG_OP <> 'INSERT' THEN old_case := OLD.case_id; END IF;
     IF TG_OP <> 'DELETE' THEN new_case := NEW.case_id; END IF;
     IF TG_OP='UPDATE' AND old_case IS NOT DISTINCT FROM new_case THEN RETURN NULL; END IF;
     workspace := CASE WHEN TG_OP='DELETE' THEN OLD.tenant_id ELSE NEW.tenant_id END;
+    IF TG_OP<>'INSERT' AND old_case IS NULL THEN legacy_alert := OLD.id; END IF;
+    IF old_case IS NULL AND new_case IS NULL AND legacy_alert IS NULL THEN RETURN NULL; END IF;
+    PERFORM set_config('app.current_tenant_id',workspace::text,true);
+    IF NOT EXISTS (SELECT 1 FROM workspace_tkg_bindings b WHERE b.tenant_id=workspace
+                           AND b.enabled AND b.derived_knowledge AND b.source_system='splunk') THEN
+        PERFORM set_config('app.current_tenant_id',coalesce(previous_tenant,''),true);
+        RETURN NULL;
+    END IF;
     FOR target IN
-        SELECT id FROM unnest(ARRAY[old_case,new_case]) id WHERE id IS NOT NULL ORDER BY id
+        SELECT id FROM unnest(ARRAY[old_case,new_case]) id WHERE id IS NOT NULL
+        UNION SELECT c.id FROM aisoc_cases c
+            WHERE legacy_alert IS NOT NULL AND c.tenant_id=workspace AND c.alert_ids @> ARRAY[legacy_alert]
+        ORDER BY id
     LOOP
         PERFORM tkg_capture_case(workspace,target);
     END LOOP;
+    PERFORM set_config('app.current_tenant_id',coalesce(previous_tenant,''),true);
     RETURN NULL;
 END $$;
 CREATE CONSTRAINT TRIGGER tkg_committed_alert_membership AFTER INSERT OR UPDATE OF case_id OR DELETE

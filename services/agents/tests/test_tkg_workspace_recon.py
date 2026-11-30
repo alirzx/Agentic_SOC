@@ -497,6 +497,28 @@ def test_derived_fact_projection_preserves_zero_and_does_not_forward_arbitrary_s
     assert all("object_value" not in fact for fact in prompt_evidence([data])[0]["facts"])
 
 
+def test_derived_provenance_and_membership_remain_attributed():
+    from app.integrations.tkg.recon import coverage, derived_value, prompt_evidence
+
+    for tier in ("llm", "deterministic", "cached", "memory", "override"):
+        assert derived_value("soc decision source", {"value": tier}) == tier
+    assert derived_value("soc creation method", "graph_correlation_manual") == "graph_correlation_manual"
+    revision = str(uuid4())
+    assert derived_value("soc case revision id", {"value": revision}) == revision
+    assert derived_value("soc model version", "arbitrary-stored-model") is None
+
+    observation = {"tool": "tkg.get_neighbors", "status": "ok", "data": {"facts": [
+        {"predicate_key": "part_of_case", "other_id": str(uuid4())},
+    ]}}
+    facts = prompt_evidence([observation], derived_context=True)[0]["facts"]
+    assert facts[0]["membership_completeness"] == "unverified_graph_slice"
+    session = Session(None, None, uuid4(), None, None, [], Limits(), seeds={}, case_total=1,
+                      case_revision_counts={"complete_bound_revision": 1, "incomplete_parts": 1})
+    stats = coverage(session)
+    assert stats["complete_case_revisions"] == 1 and stats["incomplete_case_revisions"] == 1
+    assert stats["case_graph_snapshot_unverified"] and not stats["complete_case_coverage"]
+
+
 @pytest.mark.asyncio
 async def test_case_root_resolution_requires_bound_scope(binding):
     from unittest.mock import AsyncMock
@@ -516,3 +538,18 @@ async def test_case_root_resolution_requires_bound_scope(binding):
     assert result[0]["status"] == "resolved"
     assert session.post.await_args.args[2]["source_identifier"] == str(session.case_identity)
     assert session.post.await_args.args[2]["authority_name"] == "soc_case_id"
+
+
+@pytest.mark.asyncio
+async def test_case_root_rechecks_revision_before_remote_lookup(binding):
+    from unittest.mock import AsyncMock, MagicMock
+
+    pool, conn = MagicMock(), MagicMock()
+    pool.acquire.return_value.__aenter__.return_value = conn
+    conn.execute, conn.fetchval = AsyncMock(), AsyncMock(return_value=False)
+    session = Session(pool, None, binding.tenant_id, None, None, [binding], Limits(), seeds={},
+                      case_identity=uuid4(), case_bindings={binding.id}, case_revision_counts={})
+    session.post = AsyncMock()
+    result = await session.execute("resolve_entity", {"case_root": True})
+    assert result[0]["status"] == "case_revision_incomplete"
+    session.post.assert_not_awaited()

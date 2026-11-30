@@ -7,6 +7,9 @@ export interface KnowledgeCoverage {
   eligible_alerts: number;
   missing_deliveries?: number;
   derived_delivery_counts?: Record<string, number>;
+  derived_diagnostics?: Record<string, Record<string, number>>;
+  case_revision_counts?: Record<string, number>;
+  unrouted_case_alerts?: number;
   configured_bindings: number;
   enabled_bindings: number;
   covered_bindings: number;

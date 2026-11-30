@@ -133,6 +133,15 @@ jobs:
       - run: python -m py_compile scripts/qualify_tkg_compose.py
       - run: docker compose version
       - run: python -m pytest -q tests/test_server55_production_arguments.py -k 'not cross_repository'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Rehearse derived migrations and roles in memory
+        run: |
+          fixture=$(mktemp -d)
+          npm pack @electric-sql/pglite@0.3.14 --ignore-scripts --pack-destination "$fixture"
+          tar -xzf "$fixture/electric-sql-pglite-0.3.14.tgz" -C "$fixture"
+          node tests/test_tkg_derived_postgres.mjs "$fixture/package/dist/index.js"
 
   release-gate:
     runs-on: ubuntu-latest

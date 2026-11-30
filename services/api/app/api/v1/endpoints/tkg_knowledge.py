@@ -58,6 +58,9 @@ class Coverage(BaseModel):
     eligible_alerts: int
     missing_deliveries: int = 0
     derived_delivery_counts: dict[str, int] = Field(default_factory=dict)
+    derived_diagnostics: dict[str, dict[str, int]] = Field(default_factory=dict)
+    case_revision_counts: dict[str, int] = Field(default_factory=dict)
+    unrouted_case_alerts: int = 0
     configured_bindings: int
     enabled_bindings: int
     covered_bindings: int
@@ -190,9 +193,20 @@ async def _coverage(db, user, kind: Resource, resource_id):
     tenant = user.tenant_id
     await _require_owner(db, tenant, kind, resource_id)
     derived_scope = {
-        "case": "d.record_kind='case_record' AND d.record_id=:id",
+        "case": """(d.record_kind='case_record' AND d.record_id=:id) OR
+                    (d.record_kind='triage_decision' AND EXISTS
+                        (SELECT 1 FROM members m WHERE d.required_alert_ids @> ARRAY[m.id]))""",
         "alert": "d.record_kind='triage_decision' AND d.required_alert_ids @> ARRAY[CAST(:id AS uuid)]",
     }[kind]
+    record_kind = "case_record" if kind == "case" else "triage_decision"
+    unrouted = """(SELECT count(*) FROM members m WHERE NOT EXISTS (
+        SELECT 1 FROM workspace_tkg_bindings b WHERE b.tenant_id=:tenant AND b.enabled AND b.derived_knowledge
+        AND b.source_system='splunk' AND m.connector_type='splunk' AND b.connector_id=m.connector_id
+    ))""" if kind == "case" else "0"
+    case_revisions = (
+        "SELECT state,count(*) AS n FROM tkg_case_delivery_coverage(:tenant,:id) GROUP BY state"
+        if kind == "case" else "SELECT NULL::text AS state,0 AS n WHERE false"
+    )
     result = await db.execute(text(f"""
         WITH members AS ({_MEMBERS[kind]}),
         owned_bindings AS (
@@ -218,12 +232,25 @@ async def _coverage(db, user, kind: Resource, resource_id):
             ORDER BY d.updated_at DESC NULLS LAST,e.alert_id,e.binding_id LIMIT 50
         ), totals AS (SELECT state,count(*) AS n FROM deliveries GROUP BY state),
         derived_revisions AS (
-            SELECT d.state,dense_rank() OVER (PARTITION BY d.binding_id,d.record_id ORDER BY d.observed_at DESC) AS age
-            FROM tkg_knowledge_deliveries d JOIN owned_bindings b ON b.id=d.binding_id
-            WHERE d.tenant_id=:tenant AND {derived_scope}
+            SELECT d.id,d.record_kind,d.state,b.enabled,
+                dense_rank() OVER (PARTITION BY d.binding_id,d.record_kind,d.record_id ORDER BY d.observed_at DESC) AS age
+            FROM tkg_knowledge_deliveries d
+            JOIN workspace_tkg_bindings b ON (b.id,b.tenant_id)=(d.binding_id,d.tenant_id)
+            WHERE d.tenant_id=:tenant AND ({derived_scope})
         ), derived_totals AS (
-            SELECT state,count(*) AS n FROM derived_revisions WHERE age=1 GROUP BY state
-        )
+            SELECT state,count(*) AS n FROM derived_revisions WHERE age=1 AND enabled
+              AND record_kind='{record_kind}' GROUP BY state
+        ), kind_totals AS (
+            SELECT record_kind,state,count(*) AS n FROM derived_revisions WHERE age=1 GROUP BY record_kind,state
+        ), blockers AS (
+            SELECT d.record_kind,why.reason FROM derived_revisions d
+            CROSS JOIN LATERAL tkg_derived_delivery_blockers(:tenant,d.id) why WHERE d.age=1
+        ), diagnostics AS (
+            SELECT record_kind,jsonb_object_agg(reason,n) AS counts FROM (
+                SELECT record_kind,reason,count(*) AS n FROM blockers GROUP BY record_kind,reason
+                UNION ALL SELECT record_kind,state,n FROM kind_totals
+            ) totals GROUP BY record_kind
+        ), revisions AS ({case_revisions})
         SELECT (SELECT count(*) FROM members) AS alerts,
             (SELECT count(DISTINCT alert_id) FROM eligible) AS eligible_alerts,
             (SELECT count(*) FROM eligible e WHERE NOT EXISTS (
@@ -232,6 +259,9 @@ async def _coverage(db, user, kind: Resource, resource_id):
             (SELECT count(*) FROM workspace_tkg_bindings WHERE tenant_id=:tenant AND source_system='splunk') AS configured_bindings,
             (SELECT count(*) FROM owned_bindings) AS enabled_bindings,
             (SELECT count(DISTINCT binding_id) FROM eligible) AS covered_bindings,
+            {unrouted} AS unrouted_case_alerts,
+            coalesce((SELECT jsonb_object_agg(record_kind,counts) FROM diagnostics),'{{}}'::jsonb) AS derived_diagnostics,
+            coalesce((SELECT jsonb_object_agg(state,n) FROM revisions),'{{}}'::jsonb) AS case_revision_counts,
             coalesce((SELECT jsonb_object_agg(state,n) FROM derived_totals),'{{}}'::jsonb) AS derived_delivery_counts,
             coalesce((SELECT jsonb_object_agg(state,n) FROM totals),'{{}}'::jsonb) AS delivery_counts,
             (SELECT count(*) FROM deliveries WHERE receipt_id IS NOT NULL) AS accepted_receipts,

@@ -94,6 +94,8 @@ Peak child RSS was approximately 150 MiB small and 147 MiB medium. User/system C
 
 ### Reconciler database role
 
+For migration 098 and the paired derived release, use the [derived role script and rehearsal](SOC_DERIVED_KNOWLEDGE_V1.md#activation-and-roles). The example below covers the original Alert delivery path.
+
 Provision a dedicated login through the operator's secret manager. The following example assumes `aisoc_tkg_reconcile` already exists and has no inherited application rights. Run as the owning migration administrator. Use the deployment database and schema explicitly.
 
 ```sql

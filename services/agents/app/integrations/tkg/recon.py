@@ -54,9 +54,11 @@ _DERIVED_LABELS = {
     "soc_human_override": _SOC_VERDICTS,
     "soc_confidence_semantics": {"soc_reported_score_0_1"},
     "soc_review_status": {"pending", "approved", "rejected", "overridden"},
-    "soc_decision_source": {"llm", "deterministic", "cached", "memory", "override", "business_context"},
+    "soc_decision_source": {"llm", "deterministic", "cached", "memory", "override"},
+    "soc_tier": {"llm", "deterministic", "cached", "memory", "override"},
     "soc_severity": {"info", "low", "medium", "high", "critical"},
     "soc_status": {"new", "triaged", "investigating", "contained", "resolved", "closed"},
+    "soc_creation_method": {"graph_correlation", "graph_correlation_manual", "agentic_funnel", "manual", "system"},
 }
 _DERIVED_COUNTS = {"soc_alert_count", "soc_binding_alert_count", "soc_part", "soc_part_count", "soc_revision"}
 
@@ -68,6 +70,11 @@ def derived_value(predicate, value):
         value = value["value"]
     if key in _DERIVED_LABELS and isinstance(value, str) and value in _DERIVED_LABELS[key]:
         return value
+    if key == "soc_case_revision_id" and isinstance(value, str) and len(value) == 36:
+        try:
+            return str(UUID(value))
+        except ValueError:
+            return None
     if key in _DERIVED_COUNTS:
         if type(value) is int and 0 <= value <= 2**31 - 1:
             return value
@@ -143,6 +150,8 @@ def prompt_evidence(items, excerpt_chars=360, *, derived_context=False):
                     entry["contested"] = True
                 literal = row.get("object_value")
                 predicate = row.get("predicate_key") or row.get("predicate_label")
+                if derived_context and isinstance(predicate, str) and predicate.casefold().replace(" ", "_") == "part_of_case":
+                    entry["membership_completeness"] = "unverified_graph_slice"
                 is_soc_value = isinstance(predicate, str) and predicate.casefold().replace(" ", "_").startswith("soc_")
                 if is_soc_value:
                     if derived_context and (value := derived_value(predicate, literal)) is not None:
@@ -394,7 +403,12 @@ def coverage(session):
         "binding_count": len(session.bindings),
         "omitted_bindings": session.omitted_bindings,
         "complete_seed_examination": complete,
-        "complete_case_coverage": bool(complete and session.case_total == retained and not session.omitted_bindings),
+        "complete_case_coverage": bool(complete and session.case_total == retained and not session.omitted_bindings
+                                       and session.case_revision_counts is None),
+        "complete_case_revisions": (session.case_revision_counts or {}).get("complete_bound_revision", 0),
+        "incomplete_case_revisions": sum(count for state, count in (session.case_revision_counts or {}).items()
+                                         if state != "complete_bound_revision"),
+        "case_graph_snapshot_unverified": session.case_revision_counts is not None,
     }
 
 
@@ -413,7 +427,7 @@ def history_status(stats, observations, stop):
     if stats["complete_seed_examination"] and stats["complete_context_seeds"] == stats["eligible_seeds_retained"] and not any(
         item["status"] in {"partial", "unavailable", "context_truncated"} or (item.get("data") or {}).get("truncated")
         for item in observations
-    ) and not stats["omitted_bindings"] and stop in {"assessed", "conclude"}:
+    ) and not stats["omitted_bindings"] and not stats.get("case_graph_snapshot_unverified") and stop in {"assessed", "conclude"}:
         return "complete"
     return "partial"
 
@@ -659,6 +673,7 @@ async def create_session(scope, case_scope, limits, state):
         raise ConnectionError("investigation database unavailable")
     case_total = case_eligible = None
     case_bindings = []
+    case_revision_counts = None
     async with asyncio.timeout(10), pool.acquire() as conn, conn.transaction():
         await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", str(scope[0]))
         if case_scope:
@@ -683,15 +698,13 @@ async def create_session(scope, case_scope, limits, state):
             "observed": row["event_time"].isoformat() if row["event_time"] else None, "pending": row["pending"],
         } for key, row in roots.items()}
         if case_scope and limits.derived_context_enabled:
-            case_bindings = await conn.fetchval(
-                """WITH revisions AS (
-                    SELECT binding_id,state,dense_rank() OVER (PARTITION BY binding_id ORDER BY observed_at DESC) AS age
-                    FROM tkg_knowledge_deliveries WHERE tenant_id=$1 AND record_id=$2 AND record_kind='case_record'
-                ), committed AS (
-                    SELECT binding_id FROM revisions WHERE age=1 GROUP BY binding_id HAVING bool_and(state='bound')
-                )
-                SELECT coalesce(array_agg(binding_id),'{}') FROM committed""", *scope,
-            )
+            revisions = await conn.fetch("SELECT binding_id,state FROM tkg_case_delivery_coverage($1,$2)", *scope)
+            case_revision_counts = {}
+            for revision in revisions:
+                status = revision["state"]
+                case_revision_counts[status] = case_revision_counts.get(status, 0) + 1
+                if status == "complete_bound_revision":
+                    case_bindings.append(revision["binding_id"])
         binding_rows = []
         if seeds or case_bindings:
             connector_ids = sorted({connector for _, connector in seeds.values() if connector})
@@ -707,6 +720,7 @@ async def create_session(scope, case_scope, limits, state):
                    seeds=seeds, case_total=case_total, case_eligible=case_eligible, seed_metadata=metadata,
                    omitted_bindings=omitted_bindings, investigation_id=str(state.run_id),
                    case_identity=scope[1] if case_scope else None,
+                   case_revision_counts=case_revision_counts,
                    case_bindings={binding.id for binding in bindings if binding.id in case_bindings})
 
 
