@@ -49,6 +49,8 @@ services:
   postgres:
     image: postgres:16-alpine
     container_name: aisoc-demo-postgres
+    # Survive host reboot — without this, API comes up and every DB route 500s.
+    restart: unless-stopped
     environment:
       POSTGRES_DB: aisoc
       POSTGRES_USER: aisoc
@@ -70,6 +72,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: aisoc-demo-redis
+    restart: unless-stopped
     command: redis-server --appendonly yes --requirepass redis_dev_secret
     ports:
       - "127.0.0.1:${AISOC_REDIS_PORT:-16379}:6379"
@@ -86,6 +89,7 @@ services:
   zookeeper:
     image: confluentinc/cp-zookeeper:7.5.0
     container_name: aisoc-demo-zookeeper
+    restart: unless-stopped
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
@@ -100,6 +104,7 @@ services:
   kafka:
     image: confluentinc/cp-kafka:7.5.0
     container_name: aisoc-demo-kafka
+    restart: unless-stopped
     depends_on:
       zookeeper:
         condition: service_healthy
