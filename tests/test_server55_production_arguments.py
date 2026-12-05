@@ -97,7 +97,8 @@ def test_static_production_matrix(tmp_path, cross_repository):
            "--soc-env", str(env_file), "--tkg-env", str(env_file), "--private-ca"], ROOT, {}, True)
 
 
-def test_investigation_settings_reach_the_owning_containers(tmp_path):
+def test_investigation_and_graph_settings_reach_the_owning_containers(tmp_path):
+    bindings = '{"00000000-0000-4000-8000-000000000001":"00000000-0000-4000-8000-000000000002"}'
     env = tmp_path / "fixture.env"
     env.write_text(
         "AISOC_INVESTIGATION_DEADLINE_SECONDS=800\n"
@@ -105,6 +106,10 @@ def test_investigation_settings_reach_the_owning_containers(tmp_path):
         "AISOC_TKG_RECON_ASSESSMENT_INPUT_OVERHEAD_TOKENS=6000\n"
         "AISOC_INVESTIGATION_POLL_INTERVAL_MS=7000\n"
         "AISOC_LLM_MAX_RETRIES=1\n"
+        "AISOC_TKG_GRAPH_ENABLED=true\n"
+        "AISOC_TKG_GRAPH_PROOFS_ENABLED=true\n"
+        f"AISOC_TKG_GRAPH_BINDINGS='{bindings}'\n"
+        "AISOC_TKG_GRAPH_REFRESH_SECONDS=40\n"
     )
     result = subprocess.run(
         ["docker", "compose", "--env-file", str(env), "-f", "infra/compose/docker-compose.demo.yml",
@@ -117,4 +122,10 @@ def test_investigation_settings_reach_the_owning_containers(tmp_path):
     assert agents["AISOC_TKG_RECON_MAX_PLANNER_OUTPUT_TOKENS"] == "1536"
     assert agents["AISOC_TKG_RECON_ASSESSMENT_INPUT_OVERHEAD_TOKENS"] == "6000"
     assert agents["AISOC_LLM_MAX_RETRIES"] == "1"
-    assert services["api"]["environment"]["AISOC_INVESTIGATION_POLL_INTERVAL_MS"] == "7000"
+    api = services["api"]["environment"]
+    assert api["AISOC_INVESTIGATION_POLL_INTERVAL_MS"] == "7000"
+    assert api["AISOC_TKG_GRAPH_ENABLED"] == "true"
+    assert api["AISOC_TKG_GRAPH_PROOFS_ENABLED"] == "true"
+    assert api["AISOC_TKG_GRAPH_BINDINGS"] == bindings
+    assert api["AISOC_TKG_GRAPH_REFRESH_SECONDS"] == "40"
+    assert all(not key.startswith("AISOC_TKG_GRAPH_") for key in services["web"]["environment"])

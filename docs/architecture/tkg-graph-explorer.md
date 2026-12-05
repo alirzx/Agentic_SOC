@@ -27,6 +27,8 @@ sequenceDiagram
 
 Enable the gateway with `AISOC_TKG_GRAPH_ENABLED=true`. The current workspace comes from the signed session and active membership. A supplied workspace header must match that session. An enabled binding can be chosen automatically when every enabled row has the same TKG instance and KB. Otherwise set `AISOC_TKG_GRAPH_BINDINGS` to a JSON object mapping the SOC workspace UUID to the approved existing binding UUID. Disabled explicit selections and missing rows fail closed. These rules reuse `workspace_tkg_bindings` and add no database migration.
 
+With `SOC_TKG_OVERLAY=on` or `private-ca`, the Compose overlay forwards all four Graph Gateway settings to the API service. Keep the gateway and proofs disabled until each activation check passes. The web service uses the existing same-origin SOC API configuration.
+
 ```mermaid
 flowchart TD
     Workspace[Authorized workspace] --> Rows[Read this workspace's binding rows]
