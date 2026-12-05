@@ -28,7 +28,7 @@ function serveReads() {
       return { nodes: [{ ...common, name: `${name} host` }], edges: [], total_nodes: 1, total_edges: 0 };
     }
     if (route === '/entities') return {
-      entities: [{ ...common, name: params.offset ? 'Page two host' : `${name} result` }], total: 26,
+      entities: [{ ...common, name: params.offset ? 'Page two host' : `${name} result` }], total: 122,
     };
     if (route.startsWith('/entities/')) return {
       entity: { ...common, name: `${name} host` }, names: [], facts: [], derived: [], blocked: [],
@@ -49,6 +49,7 @@ describe('Graph Explorer', () => {
     const search = await screen.findByRole('searchbox', { name: 'Search all entities' });
     fireEvent.change(search, { target: { value: 'server' } });
     await screen.findByRole('button', { name: 'Synthetic CAO result · Host' });
+    expect(screen.getByText('122 matching entities')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Next results' }));
     fireEvent.click(await screen.findByRole('button', { name: /Page two host/ }));
     await waitFor(() => expect(graphRead.mock.calls.some(([, route, query]) =>
@@ -56,6 +57,28 @@ describe('Graph Explorer', () => {
     expect(graphRead.mock.calls.some(([workspace, route, params]) =>
       workspace === 'cao' && route === '/entities' && params.q === 'server' && params.offset === 20)).toBe(true);
     expect(await screen.findByRole('heading', { name: 'Synthetic CAO host' })).toBeVisible();
+  });
+
+  it('shows blocked relationships and opens only the authorized violation proof', async () => {
+    serveReads();
+    const reads = graphRead.getMockImplementation()!;
+    graphRead.mockImplementation(async (workspace, route, params) => {
+      if (route === '/graph/overview') return {
+        nodes: [{ ...common, name: 'Source host' }, { ...common, id: 'node-2', name: 'Target host' }],
+        edges: [{ id: 'violation-1', source: common.id, target: 'node-2', predicate: 'observed_on',
+          label: 'Observed on', blocked: true, contested: true, derived: true }],
+        total_nodes: 2, total_edges: 1,
+      };
+      if (route === '/violations/violation-1/proof') return { steps: null };
+      return reads(workspace, route, params);
+    });
+    render(<GraphExplorer />);
+    fireEvent.click(await screen.findByText('Visible relationships'));
+    fireEvent.click(screen.getByRole('button', { name: 'Observed on · Blocked' }));
+    expect(screen.getByRole('region', { name: 'Selected relationship' })).toHaveTextContent('Source host → Target host');
+    expect(await screen.findByText('No proof is available.')).toBeVisible();
+    expect(graphRead.mock.calls.filter(([, route]) => route.endsWith('/proof')).map(([, route]) => route))
+      .toEqual(['/violations/violation-1/proof']);
   });
 
   it('discards the prior workspace and sends distinct time parameters', async () => {

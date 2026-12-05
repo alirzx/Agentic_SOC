@@ -1,9 +1,9 @@
 'use client';
 
 import cytoscape, { type Core, type ElementDefinition } from 'cytoscape';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
-import { displayGraphName, type KnowledgeEdge, type KnowledgeGraph } from '@/lib/tkgGraph';
+import { displayGraphName, graphEdgeKind, type KnowledgeEdge, type KnowledgeGraph } from '@/lib/tkgGraph';
 
 interface CanvasProps {
   graph: KnowledgeGraph;
@@ -15,6 +15,7 @@ interface CanvasProps {
 export function KnowledgeCanvas({ graph, selected, onNode, onEdge }: CanvasProps) {
   const host = useRef<HTMLDivElement>(null);
   const core = useRef<Core | null>(null);
+  const [expanded, setExpanded] = useState(false);
   const actions = useRef({ onNode, onEdge });
   const currentGraph = useRef(graph);
   useEffect(() => { actions.current = { onNode, onEdge }; }, [onNode, onEdge]);
@@ -40,6 +41,9 @@ export function KnowledgeCanvas({ graph, selected, onNode, onEdge }: CanvasProps
           'line-color': '#8296a7', 'target-arrow-color': '#8296a7',
         } },
         { selector: 'edge[derived = "yes"]', style: { 'line-style': 'dashed' } },
+        { selector: 'edge[kind = "Open predicate"]', style: { 'line-style': 'dotted' } },
+        { selector: 'edge[kind = "Contested"]', style: { 'line-color': '#a54c19', 'line-style': 'dashed' } },
+        { selector: 'edge[kind = "Blocked"]', style: { 'line-color': '#a03542', 'line-style': 'dotted', 'target-arrow-shape': 'tee' } },
         { selector: 'edge:selected', style: {
           label: 'data(label)', 'font-size': 10, color: '#334658',
           'text-outline-color': '#f5f8fa', 'text-outline-width': 2,
@@ -67,7 +71,7 @@ export function KnowledgeCanvas({ graph, selected, onNode, onEdge }: CanvasProps
       ...graph.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)).map(edge => ({
         group: 'edges' as const,
         data: { id: `edge:${edge.id}`, edgeId: edge.id, source: edge.source, target: edge.target,
-          label: edge.label ?? edge.predicate ?? '', derived: edge.derived ? 'yes' : 'no' },
+          label: edge.label ?? edge.predicate ?? '', derived: edge.derived ? 'yes' : 'no', kind: graphEdgeKind(edge) },
       })),
     ];
     const existing = new Set(cy.nodes().map(node => node.id()));
@@ -92,16 +96,20 @@ export function KnowledgeCanvas({ graph, selected, onNode, onEdge }: CanvasProps
     if (selected) core.current?.getElementById(selected).addClass('focused');
   }, [graph, selected]);
 
+  useEffect(() => { core.current?.resize(); }, [expanded]);
+
   return (
-    <div className="relative min-h-[30rem] flex-1 overflow-hidden rounded-xl border border-border-subtle bg-slate-50">
+    <div className={`relative flex-1 overflow-hidden rounded-xl border border-border-subtle bg-surface-raised ${expanded ? 'min-h-[70vh]' : 'min-h-[30rem]'}`}>
       <div ref={host} className="absolute inset-0" aria-label="Interactive directed graph" />
-      <div className="absolute bottom-3 right-3 flex gap-1 rounded-lg bg-white p-1 shadow-sm">
+      <div className="absolute bottom-3 right-3 flex flex-wrap gap-1 rounded-lg border border-border-subtle bg-surface p-1 text-fg-primary shadow-sm">
         <button type="button" className="rounded px-3 py-1 text-slate-700" aria-label="Zoom out"
           onClick={() => { const cy = core.current; if (cy) cy.zoom(cy.zoom() / 1.2); }}>−</button>
         <button type="button" className="rounded px-3 py-1 text-slate-700" aria-label="Fit graph"
           onClick={() => core.current?.fit(undefined, 38)}>Fit</button>
         <button type="button" className="rounded px-3 py-1 text-slate-700" aria-label="Zoom in"
           onClick={() => { const cy = core.current; if (cy) cy.zoom(cy.zoom() * 1.2); }}>+</button>
+        <button type="button" className="rounded px-3 py-1" aria-pressed={expanded}
+          onClick={() => setExpanded(!expanded)}>{expanded ? 'Reduce canvas' : 'Expand canvas'}</button>
       </div>
     </div>
   );

@@ -35,7 +35,7 @@ jobs:
           src/test/a11y.test.tsx
           --maxWorkers=1
   api-contracts:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 12
     defaults:
       run:
@@ -46,25 +46,20 @@ jobs:
       TKG_TEST_POSTGRES_DSN: postgresql://postgres:synthetic_ci@127.0.0.1:5432/postgres
       TKG_TEST_CHAIN_DSN: postgresql://postgres:synthetic_ci@127.0.0.1:5432/postgres
       AISOC_MIGRATIONS_REQUIRED: '1'
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: synthetic_ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd 'pg_isready -U postgres'
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - run: python -m pip install poetry==2.5.1
-      - run: sudo apt-get update && sudo apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 shared-mime-info
+      - run: >-
+          sudo apt-get update && sudo apt-get install -y
+          postgresql-16 libpango-1.0-0 libpangocairo-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 shared-mime-info
+      - name: Start PostgreSQL 16 on the CI runner
+        run: |
+          sudo pg_ctlcluster 16 main status || sudo pg_ctlcluster --skip-systemctl-redirect 16 main start
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'synthetic_ci'"
+          sudo -u postgres psql -tAc 'SHOW server_version_num' | grep -Ex '16[0-9]{4}'
       - run: poetry install --no-root
       - run: poetry run python -m pip check
       - run: poetry run python -m app.scripts.run_migrations
@@ -167,25 +162,13 @@ jobs:
           done
 
   derived-postgres:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         case-id-type: ['varchar(200)', uuid]
         role: [aisoc_tkg_worker, aisoc_tkg_sync]
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: synthetic_ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd 'pg_isready -U postgres'
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
     env:
       TKG_DERIVED_POSTGRES_URL: postgresql://postgres:synthetic_ci@127.0.0.1:5432/postgres
       TKG_TEST_CASE_ID_TYPE: ${{ matrix.case-id-type }}
@@ -198,6 +181,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Start PostgreSQL 16 on the CI runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16
+          sudo pg_ctlcluster 16 main status || sudo pg_ctlcluster --skip-systemctl-redirect 16 main start
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'synthetic_ci'"
+          sudo -u postgres psql -tAc 'SHOW server_version_num' | grep -Ex '16[0-9]{4}'
       - name: Qualify migration 098 to 099 on PostgreSQL 16
         run: |
           fixture=$(mktemp -d)

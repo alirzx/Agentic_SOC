@@ -28,6 +28,9 @@ export interface KnowledgeEdge {
   derived: boolean;
   contested?: boolean;
   blocked?: boolean;
+  inferred?: boolean;
+  holds_from?: string | null;
+  holds_to?: string | null;
 }
 
 export interface KnowledgeGraph {
@@ -103,4 +106,12 @@ export function graphRead<T>(workspace: string, route: string, params: GraphPara
 
 export function displayGraphName(name: string | null | undefined) {
   return !name || /^soorin:[a-z_]+:[0-9a-f]{24,}$/i.test(name.trim()) ? 'Unnamed entity' : name;
+}
+
+export function graphEdgeKind(edge: KnowledgeEdge) {
+  if (edge.blocked) return 'Blocked';
+  if (edge.contested) return 'Contested';
+  if (edge.derived) return 'Derived';
+  if (edge.inferred) return 'Open predicate';
+  return 'Ontology relation';
 }

@@ -7,7 +7,7 @@ import useSWR, { SWRConfig } from 'swr';
 import { useTenant } from '@/components/layout/TenantProvider';
 import { ApiError } from '@/lib/api';
 import {
-  displayGraphName, graphRead, type EntityInspector, type EntityMatches, type GraphBinding,
+  displayGraphName, graphEdgeKind, graphRead, type EntityInspector, type EntityMatches, type GraphBinding,
   type GraphEvidence, type GraphHistory, type GraphOntology, type GraphParams, type GraphProofStep,
   type KnowledgeEdge, type KnowledgeGraph, type KnowledgeNode,
 } from '@/lib/tkgGraph';
@@ -18,7 +18,7 @@ const CONTROL = 'rounded-lg border border-border-subtle bg-surface px-3 py-2 tex
 const ACTION = 'rounded-lg border border-border-subtle px-3 py-1.5 text-sm disabled:opacity-50';
 const EMPTY_GRAPH: KnowledgeGraph = { nodes: [], edges: [] };
 
-type RequestGraph = <T>(route: string, params?: GraphParams) => Promise<T>;
+type RequestGraph = <T>(route: string, params?: GraphParams, signal?: AbortSignal) => Promise<T>;
 type EvidenceSelection = { kind: 'facts' | 'derived' | 'violations'; id: string; label: string };
 type ProofResponse = { evidence?: GraphEvidence[]; proof?: { steps: GraphProofStep[] } | null; steps?: GraphProofStep[] | null };
 
@@ -106,29 +106,43 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
   const [proof, setProof] = useState<EvidenceSelection | null>(null);
   const detail = useSWR(entity ? ['tkg-entity', entity, asOf] : null,
     () => read<EntityInspector>(`/entities/${entity}`, { as_of: asOf }));
-  const history = useSWR(entity && historyOpen ? ['tkg-history', entity, page] : null,
+  const historical = !!(at || asOf);
+  const history = useSWR(entity && historyOpen && !historical ? ['tkg-history', entity, page] : null,
     () => read<GraphHistory>(`/entities/${entity}/history`, { page, per: PAGE }));
   const selectedProof = proof ?? (selectedEdge ? {
     kind: selectedEdge.blocked ? 'violations' as const : selectedEdge.derived ? 'derived' as const : 'facts' as const,
     id: selectedEdge.id,
     label: selectedEdge.label ?? selectedEdge.predicate ?? 'Relationship',
   } : null);
-  const evidence = useSWR(selectedProof && !asOf ? ['tkg-proof', selectedProof.kind, selectedProof.id] : null, () =>
+  const evidence = useSWR(selectedProof && !historical ? ['tkg-proof', selectedProof.kind, selectedProof.id] : null, () =>
     read<ProofResponse>(`/${selectedProof!.kind}/${selectedProof!.id}/${selectedProof!.kind === 'facts' ? 'evidence' : 'proof'}`));
   const evidenceRows = evidence.data?.evidence;
   const steps = evidence.data?.proof?.steps ?? evidence.data?.steps;
-  const data = detail.data;
+  const data = detail.error ? undefined : detail.data;
   const validAt = at ? Date.parse(at) : null;
+  const nodeName = (id: string) => displayGraphName(graph.nodes.find(node => node.id === id)?.name);
 
   return <aside aria-label="Entity and evidence inspector" className="space-y-4 overflow-auto rounded-xl border border-border-subtle bg-surface p-4 xl:max-h-[48rem]">
     <h2 className="text-base font-semibold">Inspector</h2>
     {!entity && !selectedEdge && <p className="text-sm text-fg-muted">Select an entity or a relationship.</p>}
+    {selectedEdge && <section aria-label="Selected relationship" className="space-y-2 text-sm">
+      <h3 className="font-semibold">{selectedEdge.label ?? selectedEdge.predicate ?? 'Relationship'}</h3>
+      <p>{graphEdgeKind(selectedEdge)}{selectedEdge.derived && selectedEdge.contested && !selectedEdge.blocked && ' · Derived'}</p>
+      <p><button type="button" className="underline" onClick={() => onNode(selectedEdge.source)}>{nodeName(selectedEdge.source)}</button>
+        {' → '}<button type="button" className="underline" onClick={() => onNode(selectedEdge.target)}>{nodeName(selectedEdge.target)}</button></p>
+      {(selectedEdge.holds_from || selectedEdge.holds_to) && <p className="text-fg-muted">
+        Effective {selectedEdge.holds_from ? new Date(selectedEdge.holds_from).toLocaleString() : 'from an unknown start'}
+        {' to '}{selectedEdge.holds_to ? new Date(selectedEdge.holds_to).toLocaleString() : 'present'}
+      </p>}
+      {historical && <p className="text-fg-muted">Evidence and proof are available in the current graph.</p>}
+    </section>}
     {detail.isLoading && <p role="status">Loading entity…</p>}
     {detail.error && <p role="alert" className="text-sm">{errorText(detail.error)}</p>}
     {data && <>
       <div>
         <h3 className="break-words text-lg font-semibold">{displayGraphName(data.entity.name)}</h3>
         <p className="text-sm text-fg-muted">{data.entity.type_label ?? 'Unclassified'} · {data.entity.degree} facts</p>
+        {data.entity.disambiguator && <p className="text-sm text-fg-muted">{data.entity.disambiguator}</p>}
         <details className="mt-2 text-xs text-fg-muted"><summary>Entity identifier</summary>{data.entity.id}</details>
       </div>
       {data.names.filter(name => displayGraphName(name.name) !== data.entity.name && displayGraphName(name.name) !== 'Unnamed entity').length > 0 &&
@@ -145,14 +159,18 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
             {fact.direction === 'out' ? '→' : '←'} {fact.predicate_label ?? fact.predicate_key ?? 'Related'}
             {fact.other_id ? <button type="button" className="ml-1 break-words text-left underline" onClick={() => onNode(fact.other_id!)}>
               {displayGraphName(fact.other_name)}</button> : <span className="ml-1 break-words">{displayFactValue(fact.object_value)}</span>}
-            {!asOf && fact.evidence_count > 0 && <button type="button" className="ml-2 underline"
+            {(fact.holds_from || fact.holds_to) && <p className="text-xs text-fg-muted">
+              Effective {fact.holds_from ? new Date(fact.holds_from).toLocaleString() : 'from an unknown start'}
+              {' to '}{fact.holds_to ? new Date(fact.holds_to).toLocaleString() : 'present'}
+            </p>}
+            {!historical && fact.evidence_count > 0 && <button type="button" className="ml-2 underline"
               onClick={() => setProof({ kind: 'facts', id: fact.id, label: fact.predicate_label ?? 'Fact evidence' })}>
               {fact.evidence_count} source{fact.evidence_count > 1 ? 's' : ''}
             </button>}
           </li>)}
         </ul>
       </details>
-      {!asOf && data.derived.length > 0 && <details className="text-sm">
+      {!historical && data.derived.length > 0 && <details className="text-sm">
         <summary>Derived facts</summary>
         <ul className="mt-2 space-y-1">{data.derived.map(fact => <li key={fact.id}>
           <button type="button" className="text-left underline"
@@ -161,7 +179,7 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
           </button>
         </li>)}</ul>
       </details>}
-      {!asOf && data.blocked.length > 0 && <details className="text-sm">
+      {!historical && data.blocked.length > 0 && <details className="text-sm">
         <summary>Blocked derivations</summary>
         <ul className="mt-2 space-y-1">{data.blocked.map(fact => <li key={fact.violation_id}>
           <button type="button" className="text-left underline"
@@ -170,7 +188,7 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
           </button>
         </li>)}</ul>
       </details>}
-      {asOf ? <p className="text-sm text-fg-muted">Live evidence, proof and the full history are available in the current knowledge view.</p> :
+      {historical ? <p className="text-sm text-fg-muted">Evidence, proof and the full history are available in the current graph.</p> :
         <button type="button" className={ACTION} aria-expanded={historyOpen} onClick={() => setHistoryOpen(!historyOpen)}>Entity history</button>}
     </>}
     {historyOpen && <section aria-label="Recorded history" className="space-y-2 text-sm">
@@ -189,12 +207,8 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
           onClick={() => setPage(page + 1)}>Next</button>
       </div>}
     </section>}
-    {selectedProof && !asOf && <section aria-label="Evidence and proof" className="space-y-2 border-t border-border-subtle pt-3">
+    {selectedProof && !historical && <section aria-label="Evidence and proof" className="space-y-2 border-t border-border-subtle pt-3">
       <h3 className="text-sm font-semibold">{selectedProof.label}</h3>
-      {selectedEdge && <p className="text-sm text-fg-muted">
-        {displayGraphName(graph.nodes.find(node => node.id === selectedEdge.source)?.name)} →{' '}
-        {displayGraphName(graph.nodes.find(node => node.id === selectedEdge.target)?.name)}
-      </p>}
       {evidence.isLoading && <p role="status" className="text-sm">Loading evidence…</p>}
       {evidence.error && <p role="alert" className="text-sm">{errorText(evidence.error)}</p>}
       {evidenceRows && <EvidenceList evidence={evidenceRows} />}
@@ -204,16 +218,21 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
   </aside>;
 }
 
-function WorkspaceGraph({ workspace, binding, read }: { workspace: string; binding: GraphBinding; read: RequestGraph }) {
+function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
+  workspace: string; workspaceName: string; binding: GraphBinding; read: RequestGraph;
+}) {
   const [entity, setEntity] = useState<string | null>(null);
   const [selectedEdge, setSelectedEdge] = useState<KnowledgeEdge | null>(null);
   const [hops, setHops] = useState(1);
   const [limit, setLimit] = useState(150);
   const [kind, setKind] = useState('');
+  const [relation, setRelation] = useState('');
+  const [contestedOnly, setContestedOnly] = useState(false);
   const [showDerived, setShowDerived] = useState(true);
   const [queryInput, setQueryInput] = useState('');
   const [query, setQuery] = useState('');
   const [searchPage, setSearchPage] = useState(0);
+  const activeSearch = useRef<AbortController | null>(null);
   const [draftAt, setDraftAt] = useState('');
   const [draftAsOf, setDraftAsOf] = useState('');
   const [{ at, asOf }, setTime] = useState<{ at?: string; asOf?: string }>({});
@@ -221,7 +240,12 @@ function WorkspaceGraph({ workspace, binding, read }: { workspace: string; bindi
   const kb = binding.knowledge_base!.id;
 
   useEffect(() => {
-    const timer = window.setTimeout(() => { setQuery(queryInput.trim()); setSearchPage(0); }, 250);
+    const timer = window.setTimeout(() => {
+      const next = queryInput.trim();
+      if (!next) activeSearch.current?.abort();
+      setQuery(next);
+      setSearchPage(0);
+    }, 250);
     return () => window.clearTimeout(timer);
   }, [queryInput]);
 
@@ -236,16 +260,21 @@ function WorkspaceGraph({ workspace, binding, read }: { workspace: string; bindi
     keepPreviousData: false,
   });
   const ontology = useSWR(['tkg-ontology', workspace, kb], () => read<GraphOntology>('/ontology'));
-  const search = useSWR(query ? ['tkg-search', workspace, kb, query, searchPage, asOf] : null, () =>
-    read<EntityMatches>('/entities', { q: query, limit: PAGE, offset: searchPage * PAGE, as_of: asOf }));
+  const search = useSWR(query ? ['tkg-search', workspace, kb, query, searchPage, asOf] : null, () => {
+    activeSearch.current?.abort();
+    const request = new AbortController();
+    activeSearch.current = request;
+    return read<EntityMatches>('/entities', { q: query, limit: PAGE, offset: searchPage * PAGE, as_of: asOf }, request.signal);
+  }, { shouldRetryOnError: error => error?.name !== 'AbortError' });
   const choose = (node: string) => { setEntity(node); setSelectedEdge(null); };
   const fullGraph = snapshot.data?.graph ?? EMPTY_GRAPH;
   const displayed = useMemo(() => {
     const nodes = fullGraph.nodes.filter(node => !kind || node.type_key === kind || node.id === entity);
     const ids = new Set(nodes.map(node => node.id));
     return { ...fullGraph, nodes,
-      edges: fullGraph.edges.filter(edge => (showDerived || !edge.derived) && ids.has(edge.source) && ids.has(edge.target)) };
-  }, [fullGraph, entity, kind, showDerived]);
+      edges: fullGraph.edges.filter(edge => (showDerived || !edge.derived) && (!contestedOnly || edge.contested || edge.blocked) &&
+        (!relation || edge.predicate === relation) && ids.has(edge.source) && ids.has(edge.target)) };
+  }, [fullGraph, entity, kind, relation, showDerived, contestedOnly]);
 
   const duplicateNames = new Set<string>();
   const seenNames = new Set<string>();
@@ -256,7 +285,7 @@ function WorkspaceGraph({ workspace, binding, read }: { workspace: string; bindi
   }
   const label = (node: KnowledgeNode) => {
     const name = displayGraphName(node.name);
-    return duplicateNames.has(name) || searchPage > 0
+    return duplicateNames.has(name) || node.disambiguator
       ? `${name} · ${node.disambiguator || node.id.slice(-8)}`
       : name;
   };
@@ -276,6 +305,7 @@ function WorkspaceGraph({ workspace, binding, read }: { workspace: string; bindi
   return <div className="space-y-4">
     <div className="flex flex-wrap items-end justify-between gap-3">
       <div><h1 className="text-2xl font-semibold">Graph Explorer</h1>
+        <p className="text-sm font-medium">{workspaceName}</p>
         <p className="text-sm text-fg-muted">{binding.knowledge_base!.name} · {historical ? 'Historical snapshot' : 'Current graph'}</p></div>
       <button type="button" className={ACTION} disabled={snapshot.isValidating}
         onClick={() => { void snapshot.mutate(); }}>Refresh graph</button>
@@ -336,12 +366,21 @@ function WorkspaceGraph({ workspace, binding, read }: { workspace: string; bindi
           </> : <label>Overview nodes <select className={CONTROL} value={limit} onChange={event => setLimit(Number(event.target.value))}>
             <option value={50}>50</option><option value={150}>150</option><option value={300}>300</option>
           </select></label>}
-          <label>Entity type <select className={CONTROL} value={kind} onChange={event => setKind(event.target.value)}>
+          <label>Entity type <select aria-label="Entity type" className={CONTROL} value={kind} onChange={event => setKind(event.target.value)}>
             <option value="">All types</option>
             {ontology.data?.entity_types.map(type => <option key={type.id} value={type.key}>{type.label}</option>)}
           </select></label>
+          <label>Relation type <select aria-label="Relation type" className={CONTROL} value={relation} onChange={event => setRelation(event.target.value)}>
+            <option value="">All relations</option>
+            {ontology.data?.relation_types.map(type => <option key={type.id} value={type.key}>{type.label}</option>)}
+            {[...new Set(fullGraph.edges.filter(edge => edge.inferred).flatMap(edge => edge.predicate ? [edge.predicate] : []))]
+              .map(predicate => <option key={predicate} value={predicate}>{predicate}</option>)}
+          </select></label>
           <label className="inline-flex items-center gap-2">
             <input type="checkbox" checked={showDerived} onChange={event => setShowDerived(event.target.checked)} /> Derived edges
+          </label>
+          <label className="inline-flex items-center gap-2">
+            <input type="checkbox" checked={contestedOnly} onChange={event => setContestedOnly(event.target.checked)} /> Contested and blocked only
           </label>
         </div>
         <div role="status" className="text-sm text-fg-muted">
@@ -356,6 +395,11 @@ function WorkspaceGraph({ workspace, binding, read }: { workspace: string; bindi
         {snapshot.data && <>
           {displayed.nodes.length === 0 ? <p className="rounded-xl border border-border-subtle p-6 text-sm">No nodes match this view.</p> :
             <KnowledgeCanvas graph={displayed} selected={entity} onNode={choose} onEdge={setSelectedEdge} />}
+          <p className="text-xs text-fg-muted">Visible graph filters affect this view. Search covers the full knowledge base.</p>
+          <details className="rounded-lg border border-border-subtle p-3 text-sm">
+            <summary>Graph legend</summary>
+            <p className="mt-2 text-fg-muted">Arrows point from subject to object. Solid lines show ontology relations, dots show open predicates, and dashes show derived or contested relations. A T-shaped end marks a blocked claim. Circles and squares follow the knowledge base ontology.</p>
+          </details>
           <details className="rounded-lg border border-border-subtle p-3 text-sm">
             <summary>Visible entities</summary>
             <ul className="mt-2 max-h-44 overflow-auto">{displayed.nodes.map(node => <li key={node.id}>
@@ -363,6 +407,15 @@ function WorkspaceGraph({ workspace, binding, read }: { workspace: string; bindi
                 {displayGraphName(node.name)} · {node.type_label ?? 'Unclassified'}
               </button>
             </li>)}</ul>
+          </details>
+          <details className="rounded-lg border border-border-subtle p-3 text-sm">
+            <summary>Visible relationships</summary>
+            <ul className="mt-2 max-h-44 overflow-auto">{displayed.edges.slice(0, 30).map(edge => <li key={edge.id}>
+              <button type="button" className="py-1 text-left underline" onClick={() => setSelectedEdge(edge)}>
+                {edge.label ?? edge.predicate ?? 'Relationship'} · {graphEdgeKind(edge)}
+              </button>
+            </li>)}</ul>
+            {displayed.edges.length > 30 && <p className="text-fg-muted">Showing 30 relationships. Filter the view or open a neighborhood to explore more.</p>}
           </details>
         </>}
       </div>
@@ -372,17 +425,17 @@ function WorkspaceGraph({ workspace, binding, read }: { workspace: string; bindi
   </div>;
 }
 
-function BoundWorkspace({ workspace }: { workspace: string }) {
+function BoundWorkspace({ workspace, workspaceName }: { workspace: string; workspaceName: string }) {
   const controller = useRef<AbortController | null>(null);
   useEffect(() => () => controller.current?.abort(), []);
-  const read: RequestGraph = (route, params = {}) => {
+  const read: RequestGraph = (route, params = {}, signal) => {
     if (!controller.current || controller.current.signal.aborted) controller.current = new AbortController();
-    return graphRead(workspace, route, params, controller.current.signal);
+    return graphRead(workspace, route, params, signal ? AbortSignal.any([signal, controller.current.signal]) : controller.current.signal);
   };
   const binding = useSWR(['tkg-binding', workspace], () => read<GraphBinding>('/binding'));
   const content = binding.data;
-  if (content?.enabled && content.knowledge_base && content.workspace_id === workspace) {
-    return <WorkspaceGraph key={content.knowledge_base.id} workspace={workspace} binding={content} read={read} />;
+  if (!binding.error && content?.enabled && content.knowledge_base && content.workspace_id === workspace) {
+    return <WorkspaceGraph key={content.knowledge_base.id} workspace={workspace} workspaceName={workspaceName} binding={content} read={read} />;
   }
   return <section className="space-y-3">
     <h1 className="text-2xl font-semibold">Graph Explorer</h1>
@@ -401,5 +454,5 @@ export function GraphExplorer() {
     <h1 className="text-2xl font-semibold">Graph Explorer</h1>
     <p role="status">{loading ? 'Loading workspace…' : 'Select a workspace to open its graph.'}</p>
   </section>;
-  return <SWRConfig key={current.id} value={config}><BoundWorkspace workspace={current.id} /></SWRConfig>;
+  return <SWRConfig key={current.id} value={config}><BoundWorkspace workspace={current.id} workspaceName={current.name} /></SWRConfig>;
 }

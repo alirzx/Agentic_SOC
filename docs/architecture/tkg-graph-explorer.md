@@ -2,6 +2,8 @@
 
 Intelligence → Graph Explorer uses the existing SOC login and signed workspace selection. The browser sends read requests to the SOC origin. The SOC API validates the current membership, requires `alerts:read` and resolves the graph binding server-side. The TKG origin, KB and reader credentials come from deployment and database configuration. Direct TKG Graph access still supports the native TKG user session.
 
+See the [frontend handoff](tkg-graph-frontend-handoff.md) and [curl quick reference](tkg-graph-curl.md).
+
 ```mermaid
 flowchart LR
     Browser[Graph Explorer] --> SOC[SOC API]
@@ -68,9 +70,9 @@ A SOC session error remains HTTP 401. Invalid or unauthorized workspace access r
 
 ## Browser behavior
 
-Cytoscape renders bounded directed graphs with stable UUIDs. The inspector shows selected entities, links, facts and recorded history. Entity search spans the whole KB, preserves exact names and provides offset paging. The overview keeps server totals separate from rendered counts. Colors and shapes follow the ontology. An accessible entity list provides an alternative to selecting from the canvas.
+Cytoscape renders bounded directed graphs with stable UUIDs. The inspector shows selected entities, links, effective intervals and recorded history. Entity search spans the whole KB, preserves exact names and provides offset paging. Entity and relation filters apply to the loaded view. The overview keeps server totals separate from rendered counts. TKG defines circle and square ontology nodes. Line patterns distinguish ontology, open, derived and contested relations. A T-shaped ending marks a blocked claim. The entity and relationship lists support keyboard exploration.
 
-The current graph polls at `AISOC_TKG_GRAPH_REFRESH_SECONDS`, normally 20 seconds. Polling pauses while hidden or pinned to a historical snapshot. Manual refresh and retry remain available. Within the same view, revalidation updates graph elements while holding zoom, pan and current selection. The browser clears its graph state when switching workspaces. Live evidence, proof and the full history are available in the current knowledge view.
+The current graph polls at `AISOC_TKG_GRAPH_REFRESH_SECONDS`, normally 20 seconds. Polling pauses while hidden or pinned to a historical snapshot. Manual refresh and retry remain available. Within the same view, revalidation updates graph elements while holding zoom, pan and current selection. The browser clears its graph state when switching workspaces. Evidence, proof and the full recorded history are available in the current graph. The evidence endpoints have no snapshot parameters.
 
 ```mermaid
 flowchart LR
@@ -85,6 +87,8 @@ flowchart LR
 
 The bounded gateway client reads only a fixed set of GET routes. It reuses connections, checks the upstream identity, blocks redirects, enforces an overall request deadline and discards upstream cookies. Each read reloads the reader secret at `reader/<workspace UUID>/<binding UUID>`. Reader, ingestion and diagnostics files remain independent. Rotate a reader by replacing that file atomically and revoking the old TKG PAT after verification.
 
+Alerts, attributed Auto-Triage verdicts and versioned Cases enter through the existing durable outbox. TKG admission returns a receipt before graph materialization finishes. The reconcile worker polls receipt status independently of interactive SOC sessions. The Splunk producer forwards source IP and supported supplied payload fields. Authoritative destination and host roles, network scope and field-level provenance depend on the originating data and should be expanded through a separately qualified producer change.
+
 ```mermaid
 flowchart LR
     SOCSession[SOC browser session] --> Gateway[Graph Gateway]
@@ -97,54 +101,11 @@ flowchart LR
     Reconcile --> Receipts[TKG receipt status]
 ```
 
-## Quick reference for synthetic QA
-
-Enter the SOC origin and the workspace UUID in a private shell. Login and workspace selection require only SOC credentials. The example uses request bodies from stdin so the password stays out of the curl argument list. Run these commands on a trusted host over HTTPS. Local loopback tests may use HTTP.
-
-```bash
-read -r SOC_BASE
-read -r SOC_EMAIL
-read -rs SOC_PASSWORD
-printf '\n'
-SOC_LOGIN=$(printf '%s' "$SOC_PASSWORD" | jq -Rs --arg email "$SOC_EMAIL" '{email:$email,password:.}' |
-  curl -fsS "$SOC_BASE/api/v1/auth/login" -H 'Content-Type: application/json' --data-binary @- | jq -r .access_token)
-unset SOC_PASSWORD
-
-select_workspace() {
-  SOC_ACCESS=$(jq -n --arg workspace "$WORKSPACE" '{tenant_id:$workspace}' |
-    curl -fsS "$SOC_BASE/api/v1/auth/select-workspace" --header @<(printf "Authorization: Bearer %s\n" "$SOC_LOGIN") \
-      -H 'Content-Type: application/json' --data-binary @- | jq -r .access_token)
-}
-graph() {
-  curl -fsS "$SOC_BASE/api/v1/tkg$1" --header @<(printf "Authorization: Bearer %s\n" "$SOC_ACCESS") -H "X-Tenant-Id: $WORKSPACE"
-}
-read -r WORKSPACE
-select_workspace
-graph '/binding'
-graph '/kb'
-graph '/ontology'
-graph '/graph/overview?limit=150'
-graph '/entities?q=synthetic&limit=20&offset=0'
-read -r ENTITY
-graph "/graph/neighborhood?entity=$ENTITY&hops=1"
-graph "/entities/$ENTITY"
-graph "/entities/$ENTITY/history?page=0&per=30"
-graph '/graph/overview?at=2026-11-30&as_of=2026-12-01'
-read -r FACT
-graph "/facts/$FACT/evidence"
-read -r DERIVED
-graph "/derived/$DERIVED/proof"
-read -r VIOLATION
-graph "/violations/$VIOLATION/proof"
-read -r WORKSPACE
-select_workspace
-graph '/binding'
-unset SOC_LOGIN SOC_ACCESS
-```
-
 ## Future Server 55 rollout
 
 Qualify the pinned TKG candidate first. Verify matched PostgreSQL and application backups and restore them in an isolated rehearsal. Retain the previous images and environment for rollback. Rebuild TKG app, SOC API and SOC web for their exact source revisions. Reuse compatible CPU model images and read-only caches. Keep both stores’ existing volumes and the TKG service alias on `aisoc-tkg`. Leave `aisoc-privacy` with the privacy gateway. Verify the migration ledgers and use `SOORIN_VOLUME_MODE=preserve`. Enable the SOC Graph Gateway once scoped reads succeed in both KBs. Rerun existing coverage, receipt reconciliation and Historical Recon before enabling evidence and proof. Reverting the app images and feature flags uses the retained state.
+
+Before changing services, record the image IDs, database versions and extensions, role names, binding UUIDs, volume mounts, migration ledgers and pending delivery counts. Record reader expiry and scope without copying credential values. Drain active submission leases and retain pending outbox work. Apply SOC migrations through 099 with `AISOC_MIGRATIONS_REQUIRED=1` before restarting the SOC API and Web. Migration 099 replaces the Auto-Triage capture function and preserves both UUID and legacy text Case IDs without rewriting stored data. Keep the forward migration during an app-image rollback so the UUID trigger repair remains installed. Recreate delivery or reconciliation workers when they share the rebuilt API image. Recheck bound receipts, Case revisions, scope, model health and the privacy network before activating the proof flag.
 
 ```mermaid
 flowchart LR
