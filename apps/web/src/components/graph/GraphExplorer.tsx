@@ -38,12 +38,24 @@ const states: Record<string, string> = {
   graph_busy: 'The graph service is busy. Try again shortly.',
 };
 
+function gatewayCode(error: ApiError): string | undefined {
+  try {
+    const code = JSON.parse(error.body).detail?.code;
+    return typeof code === 'string' ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function accessLost(error: unknown) {
+  return error instanceof ApiError && ([401, 403, 404].includes(error.status) ||
+    ['reader_unavailable', 'reader_rejected', 'upstream_scope_mismatch'].includes(gatewayCode(error) ?? ''));
+}
+
 function errorText(error: unknown) {
   if (error instanceof ApiError) {
-    try {
-      const code = JSON.parse(error.body).detail?.code;
-      if (typeof code === 'string' && states[code]) return states[code];
-    } catch { /* The gateway can return an empty response when connectivity is interrupted. */ }
+    const code = gatewayCode(error);
+    if (code && states[code]) return states[code];
     if (error.status === 401) return 'Sign in to Agentic SOC to use Graph Explorer.';
     if (error.status === 403) return states.workspace_access_denied;
     if (error.status === 422) return states.invalid_graph_query;
@@ -101,7 +113,7 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
     id: selectedEdge.id,
     label: selectedEdge.label ?? selectedEdge.predicate ?? 'Relationship',
   } : null);
-  const evidence = useSWR(selectedProof ? ['tkg-proof', selectedProof.kind, selectedProof.id] : null, () =>
+  const evidence = useSWR(selectedProof && !asOf ? ['tkg-proof', selectedProof.kind, selectedProof.id] : null, () =>
     read<ProofResponse>(`/${selectedProof!.kind}/${selectedProof!.id}/${selectedProof!.kind === 'facts' ? 'evidence' : 'proof'}`));
   const evidenceRows = evidence.data?.evidence;
   const steps = evidence.data?.proof?.steps ?? evidence.data?.steps;
@@ -133,14 +145,14 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
             {fact.direction === 'out' ? '→' : '←'} {fact.predicate_label ?? fact.predicate_key ?? 'Related'}
             {fact.other_id ? <button type="button" className="ml-1 break-words text-left underline" onClick={() => onNode(fact.other_id!)}>
               {displayGraphName(fact.other_name)}</button> : <span className="ml-1 break-words">{displayFactValue(fact.object_value)}</span>}
-            {fact.evidence_count > 0 && <button type="button" className="ml-2 underline"
+            {!asOf && fact.evidence_count > 0 && <button type="button" className="ml-2 underline"
               onClick={() => setProof({ kind: 'facts', id: fact.id, label: fact.predicate_label ?? 'Fact evidence' })}>
               {fact.evidence_count} source{fact.evidence_count > 1 ? 's' : ''}
             </button>}
           </li>)}
         </ul>
       </details>
-      {data.derived.length > 0 && <details className="text-sm">
+      {!asOf && data.derived.length > 0 && <details className="text-sm">
         <summary>Derived facts</summary>
         <ul className="mt-2 space-y-1">{data.derived.map(fact => <li key={fact.id}>
           <button type="button" className="text-left underline"
@@ -149,7 +161,7 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
           </button>
         </li>)}</ul>
       </details>}
-      {data.blocked.length > 0 && <details className="text-sm">
+      {!asOf && data.blocked.length > 0 && <details className="text-sm">
         <summary>Blocked derivations</summary>
         <ul className="mt-2 space-y-1">{data.blocked.map(fact => <li key={fact.violation_id}>
           <button type="button" className="text-left underline"
@@ -158,7 +170,8 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
           </button>
         </li>)}</ul>
       </details>}
-      <button type="button" className={ACTION} aria-expanded={historyOpen} onClick={() => setHistoryOpen(!historyOpen)}>Entity history</button>
+      {asOf ? <p className="text-sm text-fg-muted">Live evidence, proof and the full history are available in the current knowledge view.</p> :
+        <button type="button" className={ACTION} aria-expanded={historyOpen} onClick={() => setHistoryOpen(!historyOpen)}>Entity history</button>}
     </>}
     {historyOpen && <section aria-label="Recorded history" className="space-y-2 text-sm">
       {history.isLoading && <p role="status">Loading recorded history…</p>}
@@ -176,7 +189,7 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
           onClick={() => setPage(page + 1)}>Next</button>
       </div>}
     </section>}
-    {selectedProof && <section aria-label="Evidence and proof" className="space-y-2 border-t border-border-subtle pt-3">
+    {selectedProof && !asOf && <section aria-label="Evidence and proof" className="space-y-2 border-t border-border-subtle pt-3">
       <h3 className="text-sm font-semibold">{selectedProof.label}</h3>
       {selectedEdge && <p className="text-sm text-fg-muted">
         {displayGraphName(graph.nodes.find(node => node.id === selectedEdge.source)?.name)} →{' '}
@@ -248,6 +261,18 @@ function WorkspaceGraph({ workspace, binding, read }: { workspace: string; bindi
       : name;
   };
 
+  if (accessLost(snapshot.error) || accessLost(search.error)) {
+    const error = accessLost(snapshot.error) ? snapshot.error : search.error;
+    return <section className="space-y-3">
+      <h1 className="text-2xl font-semibold">Graph Explorer</h1>
+      <p role="alert" className="text-sm">{errorText(error)}</p>
+      <button type="button" className={ACTION} onClick={() => {
+        void snapshot.mutate();
+        void search.mutate();
+      }}>Retry</button>
+    </section>;
+  }
+
   return <div className="space-y-4">
     <div className="flex flex-wrap items-end justify-between gap-3">
       <div><h1 className="text-2xl font-semibold">Graph Explorer</h1>
@@ -285,7 +310,7 @@ function WorkspaceGraph({ workspace, binding, read }: { workspace: string; bindi
           <input id="graph-explorer-search" type="search" className={`${CONTROL} mt-2 w-full`}
             placeholder="Search by name, address, title or identifier" maxLength={512} value={queryInput}
             onChange={event => setQueryInput(event.target.value)}
-            onKeyDown={event => { if (event.key === 'Enter' && search.data?.entities[0]) choose(search.data.entities[0].id); }} />
+            onKeyDown={event => { if (event.key === 'Enter' && queryInput.trim() === query && search.data?.entities[0]) choose(search.data.entities[0].id); }} />
           {search.isLoading && <p role="status" className="mt-2 text-sm">Searching…</p>}
           {search.error && <p role="alert" className="mt-2 text-sm">{errorText(search.error)} <button type="button" className="underline" onClick={() => void search.mutate()}>Retry</button></p>}
           {search.data && query && <div className="mt-2 text-sm">

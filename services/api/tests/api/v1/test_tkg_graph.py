@@ -132,11 +132,17 @@ async def test_graph_routes_validate_input_metadata_and_failure_responses(monkey
             return httpx.Response(200, json={"nodes": [], "edges": [], "total_nodes": 0, "total_edges": 0})
         return httpx.Response(200, json={"id": str(uuid4()), "name": "Foreign fixture"})
 
+    async def current_user():
+        return user
+
+    async def tenant_database():
+        return db
+
     app = FastAPI()
     app.include_router(router, prefix="/api/v1")
-    app.dependency_overrides[get_current_user] = lambda: user
-    app.dependency_overrides[get_current_active_user] = lambda: user
-    app.dependency_overrides[get_tenant_db] = lambda: db
+    app.dependency_overrides[get_current_user] = current_user
+    app.dependency_overrides[get_current_active_user] = current_user
+    app.dependency_overrides[get_tenant_db] = tenant_database
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as tkg:
         app.state.tkg_graph_gateway = GraphGateway(tkg)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://soc.test") as http:
