@@ -62,6 +62,8 @@ async def test_gateway_rechecks_workspace_before_loading_binding(monkeypatch):
     user.require_permission_db.assert_awaited_once_with("alerts:read", db)
     assert db.execute.await_args.args[1] == {"tenant": binding.tenant_id, "selected": None}
     assert "WHERE tenant_id=:tenant" in str(db.execute.await_args.args[0])
+    stale = await graph_access(user, db, binding.tenant_id, 'stale-generation')
+    assert stale.error and stale.error.status == 409 and stale.error.code == 'binding_changed'
 
 
 @pytest.mark.asyncio
@@ -162,3 +164,70 @@ async def test_graph_routes_validate_input_metadata_and_failure_responses(monkey
             assert response.json()["state"] == "upstream_scope_mismatch"
             assert response.json()["knowledge_base"] is None
             assert "Foreign fixture" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_public_graph_projection_keeps_documented_metadata_only(monkeypatch, tmp_path):
+    binding = make_binding()
+    reader_secret(monkeypatch, tmp_path, binding)
+    entity, fact, derived = (str(uuid4()) for _ in range(3))
+    node = {'id': entity, 'name': 'Host fixture', 'degree': 1, 'type_key': 'host', 'type_label': 'Host', 'color': '#a0b0c0', 'shape': 'circle'}
+    citation = {'quote': None, 'filename': 'synthetic.txt', 'doc_version': 1, 'stale': False, 'document_deleted': False,
+                'chunk_id': str(uuid4()), 'document_id': str(uuid4()), 'anchor': {'page': 1}, 'internal': 'discard-me'}
+    step = {'seq': 0, 'fact_id': fact, 'subject': 'Host fixture', 'predicate': None, 'object': None,
+            'evidence': [citation], 'premises': [], 'internal': 'discard-me'}
+    conclusion = {'id': derived, 'predicate': 'related', 'object': 'Host fixture', 'rule_name': 'Fixture rule'}
+    edge = {'id': fact, 'source': entity, 'target': entity, 'predicate': 'related', 'label': 'Related',
+            'derived': False, 'premises': [], 'said_as': None, 'internal': 'discard-me'}
+    graph = {'nodes': [node | {'internal': 'discard-me'}], 'edges': [edge]}
+    responses = {
+        Operation.KB: {'id': str(binding.kb_id), 'name': 'Synthetic KB', 'my_role': 'viewer'},
+        Operation.ONTOLOGY: {'entity_types': [{'id': entity, 'key': 'host', 'label': 'Host', 'internal': 'discard-me'}],
+                             'relation_types': []},
+        Operation.OVERVIEW: graph | {'total_nodes': 1, 'total_edges': 1},
+        Operation.NEIGHBORHOOD: graph,
+        Operation.SEARCH: {'entities': [node], 'total': 1},
+        Operation.ENTITY: {'entity': node, 'facts': [], 'names': [], 'derived': [conclusion], 'blocked': [], 'same_name': []},
+        Operation.HISTORY: {'events': [], 'total': 0},
+        Operation.EVIDENCE: {'evidence': [citation]},
+        Operation.DERIVED: {'proof': {'derived': conclusion, 'steps': [step | {'premises': [step]}]}},
+        Operation.VIOLATION: {'steps': None},
+    }
+    paths = {operation.value[0].format(resource=derived if operation is Operation.DERIVED else entity): data
+             for operation, data in responses.items()}
+
+    def upstream(req):
+        data = paths[req.url.path.split(str(binding.kb_id), 1)[1]]
+        return httpx.Response(200, json=data | {'internal': 'discard-me'})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        gateway = GraphGateway(client)
+        from uuid import UUID
+        for operation in responses:
+            result = await gateway.read(binding, operation, resource=UUID(derived if operation is Operation.DERIVED else entity))
+            assert 'discard-me' not in repr(result)
+            if operation is Operation.DERIVED:
+                assert result['proof']['steps'][0]['premises'][0]['evidence'][0]['anchor'] == {'page': 1}
+            if operation is Operation.OVERVIEW:
+                assert result['edges'][0]['said_as'] is None
+            if operation is Operation.VIOLATION:
+                assert result['steps'] is None
+
+        paths[f'/facts/{entity}/evidence'] = {'evidence': [citation | {'doc_version': 'one'}]}
+        with pytest.raises(GraphError, match='upstream_contract_invalid'):
+            await gateway.read(binding, Operation.EVIDENCE, resource=UUID(entity))
+        paths[f'/facts/{entity}/evidence'] = {'evidence': [{'filename': 'missing fields'}]}
+        with pytest.raises(GraphError, match='upstream_contract_invalid'):
+            await gateway.read(binding, Operation.EVIDENCE, resource=UUID(entity))
+
+
+@pytest.mark.asyncio
+async def test_graph_rejects_oversized_and_untyped_upstream_responses(monkeypatch, tmp_path):
+    binding = make_binding()
+    reader_secret(monkeypatch, tmp_path, binding)
+    monkeypatch.setattr('app.services.tkg.graph_gateway.MAX_RESPONSE_BYTES', 32)
+    for response, code in [(httpx.Response(200, json={'name': 'x' * 40}), 'upstream_response_limit'),
+                           (httpx.Response(200, content=b'{}'), 'upstream_contract_invalid')]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
+            with pytest.raises(GraphError, match=code):
+                await GraphGateway(client).read(binding, Operation.KB)

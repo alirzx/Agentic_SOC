@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from hashlib import sha256
 from typing import Annotated
 from uuid import UUID
 
@@ -14,21 +15,18 @@ from sqlalchemy import text
 from app.api.v1.deps import AuthUser
 from app.db.rls import TenantDBSession
 from app.services.tkg.binding import Binding
-from app.services.tkg.graph_gateway import (
+from app.services.tkg.graph_gateway import GraphError, GraphGateway, Operation, select_graph_binding
+from app.services.tkg.graph_contract import (
     KB,
     EntityDetail,
     EntitySearch,
     Evidence,
-    GraphError,
-    GraphGateway,
     History,
     Neighborhood,
     Ontology,
-    Operation,
     Overview,
     Proof,
     ViolationProof,
-    select_graph_binding,
 )
 
 router = APIRouter(prefix="/tkg", tags=["tkg-graph"])
@@ -51,6 +49,7 @@ class BindingStatus(BaseModel):
     knowledge_base: KB | None = None
     access: str | None = None
     refresh_seconds: int | None = None
+    binding_generation: str | None = None
 
 
 class GraphQuery(BaseModel):
@@ -104,10 +103,17 @@ class GraphAccess:
     error: GraphError | None = None
 
 
+def binding_generation(binding: Binding) -> str:
+    # The binding row's routing tuple is immutable. Rotation can replace a
+    # credential without changing any graph resource identity.
+    return sha256(binding.id.bytes + binding.tenant_id.bytes + binding.kb_id.bytes).hexdigest()
+
+
 async def graph_access(
     user: AuthUser,
     db: TenantDBSession,
     workspace_header: Annotated[UUID | None, Header(alias="X-Tenant-Id")] = None,
+    expected_binding: Annotated[str | None, Header(alias="X-Graph-Binding", max_length=64)] = None,
 ) -> GraphAccess:
     # Dependency resolution verifies the signed workspace and current membership.
     if not user.explicit_workspace or user.scopes is not None or (workspace_header is not None and workspace_header != user.tenant_id):
@@ -136,6 +142,8 @@ async def graph_access(
     bindings = [(Binding(**{name: row[name] for name in Binding.__dataclass_fields__}), row["enabled"]) for row in rows]
     try:
         access.binding = select_graph_binding(bindings, selected)
+        if expected_binding is not None and expected_binding != binding_generation(access.binding):
+            access.error = GraphError(409, "binding_changed")
     except GraphError as error:
         access.error = error
     return access
@@ -190,6 +198,7 @@ async def binding_status(request: Request, access: Access) -> JSONResponse:
             result.knowledge_base = KB(id=kb["id"], name=kb["name"])
             result.access = "read"
             result.refresh_seconds = access.settings.refresh_seconds
+            result.binding_generation = binding_generation(access.binding)
     return JSONResponse(result.model_dump(mode="json"), headers=NO_CACHE)
 
 

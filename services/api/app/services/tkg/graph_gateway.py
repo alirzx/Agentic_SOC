@@ -13,9 +13,11 @@ from uuid import UUID, uuid4
 
 import httpx
 import structlog
-from pydantic import BaseModel, ConfigDict
 
 from .binding import Binding, BindingError, tls_context
+from .graph_contract import (
+    KB, EntityDetail, EntitySearch, Evidence, History, Neighborhood, Ontology, Overview, Proof, ViolationProof,
+)
 
 logger = structlog.get_logger(__name__)
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -43,87 +45,6 @@ def select_graph_binding(bindings: Sequence[tuple[Binding, bool]], selected: UUI
     if len({(binding.instance, binding.kb_id) for binding in active}) != 1:
         raise GraphError(409, "binding_ambiguous")
     return min(active, key=lambda binding: binding.id)
-
-
-class UpstreamShape(BaseModel):
-    # Extra fields belong to the versioned TKG response and pass through.
-    model_config = ConfigDict(extra="allow")
-
-
-class KB(UpstreamShape):
-    id: UUID
-    name: str
-
-
-class GraphNode(UpstreamShape):
-    id: UUID
-    name: str
-    degree: int
-    color: str
-    shape: str
-    type_key: str | None
-    type_label: str | None
-    disambiguator: str | None = None
-
-
-class GraphEdge(UpstreamShape):
-    id: UUID
-    source: UUID
-    target: UUID
-    predicate: str | None
-    label: str | None
-    blocked: bool = False
-    contested: bool = False
-    derived: bool = False
-    inferred: bool = False
-    holds_from: str | None = None
-    holds_to: str | None = None
-
-
-class Neighborhood(UpstreamShape):
-    nodes: list[GraphNode]
-    edges: list[GraphEdge]
-
-
-class Overview(Neighborhood):
-    total_nodes: int
-    total_edges: int
-
-
-class EntitySearch(UpstreamShape):
-    entities: list[GraphNode]
-    total: int
-
-
-class EntityDetail(UpstreamShape):
-    entity: GraphNode
-    facts: list[dict[str, Any]]
-    names: list[dict[str, Any]]
-    derived: list[dict[str, Any]]
-    blocked: list[dict[str, Any]]
-    same_name: list[dict[str, Any]]
-
-
-class History(UpstreamShape):
-    events: list[dict[str, Any]]
-    total: int
-
-
-class Ontology(UpstreamShape):
-    entity_types: list[dict[str, Any]]
-    relation_types: list[dict[str, Any]]
-
-
-class Evidence(UpstreamShape):
-    evidence: list[dict[str, Any]]
-
-
-class Proof(UpstreamShape):
-    proof: dict[str, Any] | None
-
-
-class ViolationProof(UpstreamShape):
-    steps: list[dict[str, Any]] | None
 
 
 class Operation(Enum):
@@ -202,7 +123,9 @@ class GraphGateway:
                 raise GraphError(502, "upstream_scope_mismatch")
             if operation is Operation.ENTITY and validated.entity.id != resource:
                 raise GraphError(502, "upstream_scope_mismatch")
-            return data
+            if operation is Operation.DERIVED and validated.proof and validated.proof.derived.id != resource:
+                raise GraphError(502, "upstream_scope_mismatch")
+            return validated.model_dump(mode="json", exclude_unset=True)
         except BindingError as error:
             code = "reader_unavailable" if str(error).startswith("binding_credential") else "binding_configuration_invalid"
             raise GraphError(503, code) from None
@@ -239,6 +162,8 @@ class GraphGateway:
                 async with client.stream("GET", url, headers=headers, params=params, follow_redirects=False) as response:
                     status = response.status_code
                     if status == 200:
+                        if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+                            raise GraphError(502, "upstream_contract_invalid")
                         body = bytearray()
                         async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
                             if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
