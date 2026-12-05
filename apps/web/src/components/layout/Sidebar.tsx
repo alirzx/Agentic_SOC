@@ -112,6 +112,11 @@ const navSections: NavSection[] = [
         icon: navIcon(Radar),
       },
       {
+        label: "Graph Explorer",
+        href: "/graph-explorer",
+        icon: navIcon(Waypoints),
+      },
+      {
         label: "Attack Graph",
         href: "/graph",
         icon: navIcon(Waypoints),

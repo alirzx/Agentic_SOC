@@ -48,8 +48,11 @@ describe('Sidebar', () => {
     const workflow = screen.getByRole('link', { name: /workflow soc/i });
     expect(workflow).toHaveAttribute('href', '/workflow-soc');
 
-    const funnel = screen.getByRole('link', { name: /soc funnel/i });
-    expect(funnel).toHaveAttribute('href', '/soc-funnel');
+    const insights = screen.getByRole('link', { name: /soc insights/i });
+    expect(insights).toHaveAttribute('href', '/dashboards/soc-insights');
+
+    expect(screen.getByRole('link', { name: 'Graph Explorer' })).toHaveAttribute('href', '/graph-explorer');
+    expect(screen.getByRole('link', { name: 'Attack Graph' })).toHaveAttribute('href', '/graph');
 
     const users = screen.getByRole('link', { name: /^users$/i });
     expect(users).toHaveAttribute('href', '/settings/users');
