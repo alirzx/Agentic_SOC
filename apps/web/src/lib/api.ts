@@ -3786,6 +3786,8 @@ export const threatIntelApi = {
 // ─── AI Agents ────────────────────────────────────────────────────────────────
 
 export interface AgentInvestigation {
+  activity?: Array<{ schema_version: 1; sequence: number; timestamp: string; stage: string;
+    event_type: string; operation?: string | null; duration_ms?: number | null }>;
   id: string;
   alertId: string;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'closed';

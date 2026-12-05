@@ -94,6 +94,11 @@ async def _bounded_graph_events(events, deadline):
             yield event
 
 
+async def _activity(state, stage, event):
+    from app.api.investigation_run_store import record_activity
+    await record_activity(state.get("run_id"), state.get("tenant_id"), stage, event)
+
+
 def _safe_node(fn, stage, timeout_field):
     """Wrap an async node so exceptions are captured in state instead of crashing the graph.
     Also emits an OpenTelemetry span per node execution."""
@@ -108,15 +113,18 @@ def _safe_node(fn, stage, timeout_field):
             span.set_attribute("agent.name", fn.__name__)
             span.set_attribute("agent.stage", stage)
             await _publish_stage(state_dict, stage)
+            await _activity(state_dict, stage, "stage_started")
             try:
                 async with asyncio.timeout(getattr(investigation_settings(), timeout_field)):
                     result = await fn(state_dict)
                 span.set_attribute("agent.status", result.get("status", "unknown"))
+                await _activity(state_dict, stage, "stage_failed" if result.get("status") == "failed" else "stage_completed")
                 return result
             except Exception as exc:  # noqa: BLE001
                 category = "stage_deadline" if isinstance(exc, TimeoutError) else "stage_failure"
                 span.set_status(trace.StatusCode.ERROR, category)
                 state = InvestigatorState.from_dict(state_dict)
+                await _activity(state_dict, stage, "stage_failed")
                 state.status = "failed"
                 state.error = category
                 state.completed_at = datetime.now(UTC)
@@ -135,7 +143,7 @@ def _safe_node(fn, stage, timeout_field):
 async def _guard(state_dict: dict[str, Any]) -> str:
     """Conditional edge: 'continue' or 'end'."""
     status = state_dict.get("status", "")
-    if status in ("failed", "completed"):
+    if status in ("failed", "completed", "cancelled"):
         return "end"
     return "continue"
 

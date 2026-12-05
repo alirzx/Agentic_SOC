@@ -17,6 +17,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException
+from app.core.investigation_activity import InvestigationActivity
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -104,6 +105,7 @@ class AgentActionOut(BaseModel):
 
 
 class AgentInvestigationOut(BaseModel):
+    activity: list[InvestigationActivity] = Field(default_factory=list, max_length=64)
     id: str
     alertId: str
     status: str

@@ -972,6 +972,18 @@ function InvestigationForAlert({ alertId, workspace }: { alertId: string; worksp
         </div>
       )}
 
+      {!!investigation.activity?.length && <details open={running} className="rounded border border-border-subtle p-2 text-sm">
+        <summary>Investigation activity</summary>
+        <ol className="max-h-64 space-y-1 overflow-y-auto pt-2">
+          {investigation.activity.map(event => <li key={event.sequence}>
+            <time dateTime={event.timestamp}>{new Date(event.timestamp).toLocaleTimeString()}</time>
+            {' · '}{event.stage} · {event.event_type.replaceAll('_', ' ')}
+            {event.operation && <> · {event.operation.replaceAll('_', ' ')}</>}
+            {event.duration_ms != null && <> · {event.duration_ms} ms</>}
+          </li>)}
+        </ol>
+      </details>}
+
       {/* Findings */}
       {investigation.findings && (
         <div className="bg-dark-80/60 rounded-lg p-4 text-xs text-gray-300 font-mono leading-relaxed whitespace-pre-wrap max-h-64 overflow-y-auto">

@@ -2,7 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import http from 'http';
 import { WebSocketServer } from 'ws';
-import { Kafka } from 'kafkajs';
+import { Kafka, type Consumer } from 'kafkajs';
 import Redis from 'ioredis';
 import pino from 'pino';
 import rateLimit from 'express-rate-limit';
@@ -163,6 +163,9 @@ app.use(
 app.use(express.json());
 
 const server = http.createServer(app);
+const consumers = new Set<Consumer>();
+const streams = new Set<http.ServerResponse>();
+let stopping = false;
 
 // --- WebSocket server ---
 // Accept both `/ws` (legacy) and `/ws/:channel` (preferred). The channel lets
@@ -191,6 +194,7 @@ const VALID_CHANNELS: Channel[] = ['alerts', 'cases', 'agents', 'insights', 'gra
 const wss = new WebSocketServer({ noServer: true });
 
 server.on('upgrade', (req, socket, head) => {
+  if (stopping) { socket.destroy(); return; }
   const url = new URL(req.url || '/', `http://localhost`);
   const parts = url.pathname.split('/').filter(Boolean);
   // /ws            → channel "all"
@@ -342,9 +346,8 @@ function broadcastInsightsTick(): void {
 
 // In tests we set INSIGHTS_TICK_MS=0 to suppress the timer; production keeps
 // the 30s cadence the dashboard spec calls for.
-if (INSIGHTS_TICK_MS > 0) {
-  setInterval(broadcastInsightsTick, INSIGHTS_TICK_MS).unref?.();
-}
+const insightsTimer = INSIGHTS_TICK_MS > 0 ? setInterval(broadcastInsightsTick, INSIGHTS_TICK_MS) : undefined;
+insightsTimer?.unref();
 
 // Rate limiters using express-rate-limit (recognised by CodeQL js/missing-rate-limiting).
 const sseRateLimit = rateLimit({
@@ -394,6 +397,8 @@ app.get('/sse', sseRateLimit, (req, res) => {
   // `Access-Control-Allow-Credentials` on this endpoint — that eliminates
   // the entire "CORS misconfiguration for credentials transfer" attack
   // surface that CodeQL warns about.
+  if (stopping) { res.end(); return; }
+  streams.add(res);
   res.flushHeaders();
 
   const heartbeat = setInterval(() => {
@@ -407,7 +412,8 @@ app.get('/sse', sseRateLimit, (req, res) => {
     res.write(`data: ${message}\n\n`);
   });
 
-  req.on('close', () => {
+  res.on('close', () => {
+    streams.delete(res);
     clearInterval(heartbeat);
     sub.disconnect();
   });
@@ -425,7 +431,9 @@ const kafka = new Kafka({
 async function startKafkaConsumer() {
   const consumer = kafka.consumer({ groupId: 'aisoc-realtime-ws' });
 
+  consumers.add(consumer);
   await consumer.connect();
+  if (stopping) { await consumer.disconnect(); return; }
   await consumer.subscribe({ topic: KAFKA_TOPIC_FUSED, fromBeginning: false });
 
   log.info({ topic: KAFKA_TOPIC_FUSED }, 'Kafka consumer connected');
@@ -501,7 +509,9 @@ async function startGraphUpdateConsumer() {
 
   const consumer = kafka.consumer({ groupId: 'aisoc-realtime-graph' });
 
+  consumers.add(consumer);
   await consumer.connect();
+  if (stopping) { await consumer.disconnect(); return; }
   await consumer.subscribe({
     topic: KAFKA_TOPIC_GRAPH_UPDATES,
     // We never want to replay the full graph history on a realtime restart —
@@ -576,7 +586,9 @@ async function startRunbookTaskConsumer() {
 
   const consumer = kafka.consumer({ groupId: 'aisoc-realtime-runbook' });
 
+  consumers.add(consumer);
   await consumer.connect();
+  if (stopping) { await consumer.disconnect(); return; }
   await consumer.subscribe({
     topic: KAFKA_TOPIC_RUNBOOK,
     fromBeginning: false,
@@ -705,8 +717,8 @@ app.post('/internal/agent-event', internalEventRateLimit, (req, res) => {
     timestamp: new Date().toISOString(),
   });
   redisPub.publish(`aisoc:events:${tenantId}`, payload)
-    .then(() => redisPub.disconnect())
-    .catch((err: unknown) => log.warn({ err }, 'Redis publish failed'));
+    .catch((err: unknown) => log.warn({ err }, 'Redis publish failed'))
+    .finally(() => redisPub.disconnect());
 
   // Approval requests page on-call directly. Anything else stays
   // websocket-only so the device doesn't buzz on every reasoning step.
@@ -804,3 +816,26 @@ server.listen(PORT, '::', async () => {
     }
   })();
 });
+
+async function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  if (insightsTimer) clearInterval(insightsTimer);
+  const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+  for (const stream of streams) stream.end();
+  for (const socket of wss.clients) socket.close(1001, 'Server shutting down');
+  const deadline = setTimeout(() => {
+    for (const socket of wss.clients) socket.terminate();
+    server.closeAllConnections();
+    process.exit(1);
+  }, 8000);
+  deadline.unref();
+  const results = await Promise.allSettled([...consumers].map(consumer => consumer.disconnect()));
+  PUSH_REDIS.disconnect();
+  await closed;
+  clearTimeout(deadline);
+  if (results.some(result => result.status === 'rejected')) process.exitCode = 1;
+}
+
+process.on('SIGTERM', () => void shutdown());
+process.on('SIGINT', () => void shutdown());

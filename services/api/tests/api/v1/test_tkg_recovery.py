@@ -1,0 +1,69 @@
+import hashlib
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+from uuid import uuid4
+
+from app.services.tkg import recovery, worker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("remote", "local", "apply", "expected"), [
+    ("absent", False, False, "eligible"), ("absent", False, True, "recovered"),
+    ("accepted", True, True, "recovered"), ("absent", True, True, "conflicting"),
+    ("conflict", False, True, "conflicting"), ("old_receiver", False, True, "conflicting"),
+])
+async def test_selected_frozen_recovery(monkeypatch, remote, local, apply, expected):
+    workspace, binding, delivery, record, receipt, kb, source = (uuid4() for _ in range(7))
+    payload = b'{"profile":"fixture","record":{}}'
+    row = dict(payload=payload, payload_hash=hashlib.sha256(payload).hexdigest(),
+               alert_row_id=record, receipt_id=receipt if local else None, last_change=None)
+    scope = SimpleNamespace(kb_id=kb, source_id=source, source_system="splunk",
+                            source_instance="fixture", tkg_tenant="qa", origin=lambda: "https://example.invalid",
+                            credential=lambda role: "synthetic")
+    monkeypatch.setattr(recovery.Binding, "from_row", lambda *_: scope)
+    conn = SimpleNamespace(fetchrow=AsyncMock(return_value=row), fetchval=AsyncMock(return_value=True),
+                           execute=AsyncMock(return_value="UPDATE 1"), transaction=MagicMock(return_value=AsyncMock()))
+    def respond(request):
+        assert request.url.path.endswith("/preview") and request.content == payload
+        assert request.headers["X-Soorin-Receipt-Lookup"] == "1"
+        result = {"schema_version": "soorin.ingestion-preview.v1", "persistent_writes": False,
+                  "canonical_event": {"tenant_id": "qa", "source_system": "splunk", "source_instance": "fixture",
+                                      "source_record_id": str(record), "event_type": "security_alert"}}
+        if remote != "old_receiver":
+            result["receipt_lookup"] = {"state": remote}
+            if remote == "accepted":
+                result["receipt_lookup"]["receipt_id"] = str(receipt)
+        return httpx.Response(200, json=result)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        assert await recovery.recover(conn, http, workspace, binding, delivery, apply=apply, evidence="TEST-1") == expected
+    assert conn.fetchrow.await_args.args[1:] == (workspace, binding, delivery)
+    if expected == "recovered":
+        update, audit = conn.execute.await_args_list
+        assert update.args[4] == ("pending_materialization" if remote == "accepted" else "retry_scheduled")
+        assert "tkg_delivery_recovery_audit" in audit.args[0]
+    else:
+        conn.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "retry"), [("normalizer_import_failure", True), ("canonical_event_validation_failure", False),
+                                              ("untrusted value", True)])
+async def test_system_and_record_errors(code, retry):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(503, json={"code": code}))) as client:
+        with pytest.raises(worker.DeliveryError) as failure:
+            await worker.request_json(client, "POST", "https://example.invalid", "synthetic")
+    assert failure.value.transient is retry
+    assert failure.value.code == (code if code != "untrusted value" else "http_503")
+
+
+@pytest.mark.asyncio
+async def test_shutdown_interrupts_idle_wait():
+    import asyncio
+    from app.services.tkg.shutdown import worker_shutdown, sleep_or_stop
+    with worker_shutdown() as stop:
+        asyncio.get_running_loop().call_soon(stop.set)
+        await asyncio.wait_for(sleep_or_stop(stop, 60), timeout=1)
+        assert stop.is_set()

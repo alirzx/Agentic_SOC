@@ -39,6 +39,9 @@ async def store(tmp_path, monkeypatch):
               raw_event jsonb,rule_id text,rule_name text,ocsf_class_uid int,status text,title text);""")
         await conn.execute(MIGRATION.read_text())
         await conn.execute(MIGRATION.with_name("095_tkg_receipt_reconciliation.sql").read_text())
+        # The alert-only fixture omits the independent derived lane from migration 098.
+        await conn.execute("CREATE TABLE tkg_knowledge_deliveries(id uuid PRIMARY KEY)")
+        await conn.execute(MIGRATION.with_name("101_tkg_delivery_diagnostics.sql").read_text())
         monkeypatch.setenv("AISOC_TKG_SECRET_DIR", str(tmp_path))
         monkeypatch.setenv("AISOC_TKG_ORIGIN_FIXTURE", "https://fixture.test")
         owners = []

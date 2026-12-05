@@ -12,10 +12,11 @@ PROFILES = {
 }
 
 CLAIM = """
-SELECT d.id AS delivery,d.record_kind,d.record_id,d.part,d.snapshot,d.payload,d.attempts,b.*
+SELECT d.id AS delivery,d.record_kind,d.record_id,d.part,d.snapshot,d.payload,d.attempts,d.normalizer_deferrals,b.*
 FROM tkg_knowledge_deliveries d JOIN workspace_tkg_bindings b
  ON (d.tenant_id,d.binding_id)=(b.tenant_id,b.id)
 WHERE b.enabled AND b.derived_knowledge AND d.state IN ('not_submitted','retry_scheduled','submitting')
+ AND (b.normalizer_retry_after IS NULL OR b.normalizer_retry_after <= now())
  AND d.next_attempt <= now()
  AND NOT EXISTS (
    SELECT 1 FROM unnest(d.required_alert_ids) as required(alert_id)

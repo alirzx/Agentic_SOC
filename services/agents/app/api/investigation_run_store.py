@@ -11,6 +11,8 @@ and hydrates the in-process cache on miss so pollers survive restarts.
 
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime
 import hashlib
 import json
 import os
@@ -21,6 +23,7 @@ from uuid import UUID
 
 import structlog
 
+from app.core.investigation_activity import InvestigationActivity
 from app.core.investigation_settings import investigation_settings
 
 logger = structlog.get_logger()
@@ -133,6 +136,43 @@ async def advance_stage(run_id: str, tenant_id: str, stage: str) -> None:
     # Re-read after awaiting Redis so a local terminal write wins too.
     if updated := _next_stage(_cached_run(run_id), tenant_id, stage):
         _MEMORY[run_id] = (_MEMORY[run_id][0], updated)
+
+
+async def record_activity(run_id, tenant_id, stage, event_type, *, operation=None, duration_ms=None):
+    """Append bounded display metadata to the owned poll document, preserving its TTL."""
+    if not run_id or not tenant_id:
+        return
+    key = _redis_key(str(run_id))
+    timestamp = datetime.now(UTC)
+    def append(doc):
+        if not doc or doc.get("_tenant_owner") != str(tenant_id) or doc.get("status") not in {"pending", "running"}:
+            return None
+        events = doc.get("activity") or []
+        event = InvestigationActivity(sequence=events[-1]["sequence"] + 1 if events else 1, timestamp=timestamp,
+                                      stage=stage, event_type=event_type, operation=operation, duration_ms=duration_ms)
+        return {**doc, "activity": [*events[-63:], event.model_dump(mode="json")]}
+    try:
+        async with asyncio.timeout(0.25):
+            client = await _get_redis()
+            if client is not None:
+                for _ in range(3):
+                    raw = await client.get(key)
+                    if raw is None:
+                        return
+                    updated = append(json.loads(raw))
+                    if updated is None:
+                        return
+                    if await client.eval(_ADVANCE_STAGE, 1, key, raw, json.dumps(updated)):
+                        cached = _cached_run(str(run_id))
+                        if cached and cached.get("status") not in TERMINAL_STATES:
+                            _MEMORY[str(run_id)] = (_MEMORY[str(run_id)][0], updated)
+                        return
+                return
+            updated = append(_cached_run(str(run_id)))
+            if updated:
+                _MEMORY[str(run_id)] = (_MEMORY[str(run_id)][0], updated)
+    except Exception as exc:
+        logger.debug("investigation_activity_unavailable", error_type=type(exc).__name__)
 
 
 async def claim_launch(run_id: str, document: dict[str, Any], resource: str, nonce: UUID | None) -> str:

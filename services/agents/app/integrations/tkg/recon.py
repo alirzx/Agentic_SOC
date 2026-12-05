@@ -423,6 +423,9 @@ def history_status(stats, observations, stop):
             return "budget_exhausted"
         return "empty" if stop == "no_authorized_seed" else "unavailable"
     if all(item["status"] in {"empty", "not_found", "unresolved", "no_match"} for item in usable):
+        if any(item.get("status") in {"partial", "unavailable", "invalid_response", "binding_credential_unavailable",
+                                      "context_truncated"} for item in observations):
+            return "partial"
         return "pending_materialization" if stats["pending_seeds"] else "empty"
     if stats["complete_seed_examination"] and stats["complete_context_seeds"] == stats["eligible_seeds_retained"] and not any(
         item["status"] in {"partial", "unavailable", "context_truncated"} or (item.get("data") or {}).get("truncated")
@@ -501,9 +504,28 @@ async def reason(state, session, registry, assess, planner=choose):
             "estimated_cost_usd": session.model_budget.estimated_cost,
         }
 
+    async def activity(event, **details):
+        from app.api.investigation_run_store import record_activity
+        await record_activity(state.run_id, session.workspace, "recon", event, **details)
+
     async def explore(name, args):
-        async with asyncio.timeout(max(0, deadline - clock.time() - reserve)):
-            return await registry.execute("tkg." + name, args, ctx)
+        await activity("tool_started", operation=name)
+        begin = clock.time()
+        try:
+            async with asyncio.timeout(max(0, deadline - clock.time() - reserve)):
+                result = await registry.execute("tkg." + name, args, ctx)
+        except Exception:
+            await activity("tool_failed", operation=name, duration_ms=round((clock.time() - begin) * 1000))
+            raise
+        statuses = {row.get("status") for row in result}
+        if statuses & {"invalid_response", "unavailable", "binding_credential_unavailable"}:
+            event = "tool_failed"
+        elif not result or statuses <= {"visited_or_depth_limit", "call_budget", "unauthorized_seed", "unverified_entity", "no_source_binding"}:
+            event = "tool_skipped"
+        else:
+            event = "tool_completed"
+        await activity(event, operation=name, duration_ms=round((clock.time() - begin) * 1000))
+        return result
 
     async def preflight(name, args):
         nonlocal preflight_tool_calls
@@ -513,6 +535,7 @@ async def reason(state, session, registry, assess, planner=choose):
     try:
         try:
             if limits.preflight_enabled and session.bindings:
+                await activity("preflight_started")
                 if session.case_bindings and session.calls < limits.max_tool_calls - 1:
                     await preflight("resolve_entity", {"case_root": True})
                 for seed_id in list(session.seeds)[:min(limits.preflight_seeds, max(0, limits.max_tool_calls - 1))]:
@@ -526,6 +549,7 @@ async def reason(state, session, registry, assess, planner=choose):
                 iocs = extract_iocs(state.alert_summary)
                 if iocs and session.calls < limits.max_tool_calls - 1:
                     await preflight("search_history", {"q": iocs[0]["value"], "top_k": limits.max_results})
+                await activity("preflight_completed")
             for _ in range(limits.max_iterations if limits.loop_enabled and session.bindings else 0):
                 if clock.time() >= deadline - reserve:
                     outcome = "exploration_deadline"
@@ -543,7 +567,9 @@ async def reason(state, session, registry, assess, planner=choose):
                 planner_attempts += 1
                 try:
                     async with asyncio.timeout(min(limits.planner_timeout_seconds, max(0, deadline - clock.time() - reserve))):
+                        await activity("planner_started")
                         step = ReasoningStep.model_validate_json(await planner(state, session))
+                        await activity("planner_completed")
                     if step.action != "call_tool":
                         if step.tool or step.arguments:
                             raise ValueError("unexpected arguments")
@@ -626,6 +652,7 @@ async def reason(state, session, registry, assess, planner=choose):
         session.memory.stop_reason = outcome
         state.recon.history = snapshot(final=True)
         active.reset(token)
+        await activity("recon_stopped")
         logger.info("tkg.recon.completed", run_id=str(state.run_id), stop_reason=outcome,
                     elapsed_ms=round((clock.time() - started) * 1000), tool_calls=session.calls,
                     requests=session.requests, provider_calls=session.model_budget.provider_calls)

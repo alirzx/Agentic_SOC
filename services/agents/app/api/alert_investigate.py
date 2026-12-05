@@ -22,6 +22,7 @@ from uuid import UUID, uuid4
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request
+from app.core.investigation_activity import InvestigationActivity
 from pydantic import BaseModel, Field
 
 from app.api import investigation_run_store as run_store
@@ -58,6 +59,7 @@ class AgentActionOut(BaseModel):
 
 
 class AgentInvestigationOut(BaseModel):
+    activity: list[InvestigationActivity] = Field(default_factory=list, max_length=64)
     id: str
     alertId: str
     status: str
@@ -153,7 +155,7 @@ _TERMINAL_STAGE = {"completed": "done", "failed": "failed", "cancelled": "cancel
 
 async def _store_result(run_id: str, tenant_id: str, result: AgentInvestigationOut) -> None:
     # Preserve the launch's Case association, related alerts and pivot metadata.
-    fields = result.model_dump(exclude={"relatedAlertIds", "pivot"})
+    fields = result.model_dump(exclude={"relatedAlertIds", "pivot", "activity"})
     if await run_store.update_run(run_id, fields) is None:
         await run_store.put_run(run_id, {**fields, "_tenant_owner": tenant_id})
 
@@ -186,7 +188,7 @@ async def _run_investigation(
             run_id=run_uuid,
         )
         completed_at = datetime.now(UTC).isoformat()
-        status = state.status if state.status in ("completed", "failed", "cancelled", "running") else "completed"
+        status = state.status if state.status in ("completed", "cancelled") else "failed"
         if state.error and status not in {"failed", "cancelled"}:
             status = "failed"
         responder = state.responder.model_dump(mode="json") if state.responder else {}

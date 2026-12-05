@@ -12,6 +12,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from . import derived, metrics
 from .binding import Binding, BindingError, tls_context
+from .shutdown import sleep_or_stop, worker_shutdown
 from .worker import DeliveryError, receipt_state, request_json
 
 logger = logging.getLogger(__name__)
@@ -119,12 +120,14 @@ async def fetch_status(pool, http, row, settings, *, derived_lane=False):
     metrics.receipt_seconds.observe(time.monotonic() - started)
 
 
-async def reconcile_batch(pool, http, settings):
+async def reconcile_batch(pool, http, settings, *, stop=None):
     # A slow wave can span the polling interval. Do not reclaim its rows in this batch.
     processed = {False: [], True: []}
     derived_claim = CLAIM.replace("tkg_alert_deliveries", derived.TABLE).rstrip() + ",d.record_kind"
     prefer_derived = False
     for remaining in range(settings.batch_size, 0, -settings.concurrency):
+        if stop is not None and stop.is_set():
+            break
         size = min(settings.concurrency, remaining)
         async with pool.acquire() as conn:
             lane = prefer_derived
@@ -164,6 +167,11 @@ async def main():
     if not settings.database_url:
         raise ValueError("AISOC_TKG_RECONCILE_DATABASE_URL is required")
     logging.basicConfig(level=logging.INFO)
+    with worker_shutdown() as stop:
+        await run_reconciler(settings, stop)
+
+
+async def run_reconciler(settings, stop):
     async with (
         asyncpg.create_pool(settings.database_url.replace("postgresql+asyncpg://", "postgresql://"), min_size=0,
                             max_size=settings.concurrency, timeout=settings.db_timeout_seconds,
@@ -171,19 +179,19 @@ async def main():
         httpx.AsyncClient(trust_env=False, verify=tls_context(), timeout=settings.request_timeout_seconds) as http,
     ):
         delay = 1.0
-        while True:
+        while not stop.is_set():
             try:
                 try:
-                    await reconcile_batch(pool, http, settings)
+                    await reconcile_batch(pool, http, settings, stop=stop)
                 except* DATABASE_UNAVAILABLE as exc:
                     raise ConnectionError("receipt database temporarily unavailable") from exc
             except ConnectionError:
                 logger.warning("tkg_receipt_database_unavailable")
-                await asyncio.sleep(random.uniform(delay / 2, delay))
+                await sleep_or_stop(stop, random.uniform(delay / 2, delay))
                 delay = min(30, delay * 2)
             else:
                 delay = 1.0
-                await asyncio.sleep(settings.interval_seconds)
+                await sleep_or_stop(stop, settings.interval_seconds)
 
 
 if __name__ == "__main__":
