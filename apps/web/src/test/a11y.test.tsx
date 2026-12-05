@@ -143,19 +143,19 @@ describe('WCAG 2.1 AA — high-traffic surfaces', () => {
   it('Landing Hero has no accessibility violations', async () => {
     const { container } = render(<Hero />);
     const results = await axe(container, axeOptions);
-    expect(results).toHaveNoViolations();
+    expect(results.violations).toEqual([]);
   });
 
   it('Soorin splash hero has no accessibility violations', async () => {
     const { container } = render(<SoorinHero />);
     const results = await axe(container, axeOptions);
-    expect(results).toHaveNoViolations();
+    expect(results.violations).toEqual([]);
   });
 
   it('Onboarding StartHero has no accessibility violations', async () => {
     const { container } = render(<StartHero />);
     const results = await axe(container, axeOptions);
-    expect(results).toHaveNoViolations();
+    expect(results.violations).toEqual([]);
   });
 
   it('ThemeToggle has no accessibility violations', async () => {
@@ -165,7 +165,7 @@ describe('WCAG 2.1 AA — high-traffic surfaces', () => {
       </ThemeProvider>,
     );
     const results = await axe(container, axeOptions);
-    expect(results).toHaveNoViolations();
+    expect(results.violations).toEqual([]);
   });
 
   it('TopBar has no accessibility violations', async () => {
@@ -180,7 +180,7 @@ describe('WCAG 2.1 AA — high-traffic surfaces', () => {
       </ThemeProvider>,
     );
     const results = await axe(container, axeOptions);
-    expect(results).toHaveNoViolations();
+    expect(results.violations).toEqual([]);
   });
 
   it('Sidebar has no accessibility violations', async () => {
@@ -191,7 +191,7 @@ describe('WCAG 2.1 AA — high-traffic surfaces', () => {
       </ThemeProvider>,
     );
     const results = await axe(container, axeOptions);
-    expect(results).toHaveNoViolations();
+    expect(results.violations).toEqual([]);
   });
 
   it('EmptyState has no accessibility violations', async () => {
@@ -204,7 +204,7 @@ describe('WCAG 2.1 AA — high-traffic surfaces', () => {
               />,
     );
     const results = await axe(container, axeOptions);
-    expect(results).toHaveNoViolations();
+    expect(results.violations).toEqual([]);
   });
 
   it('CopilotDock (collapsed) has no accessibility violations', async () => {
@@ -215,6 +215,6 @@ describe('WCAG 2.1 AA — high-traffic surfaces', () => {
       </ThemeProvider>,
     );
     const results = await axe(container, axeOptions);
-    expect(results).toHaveNoViolations();
+    expect(results.violations).toEqual([]);
   });
 });
