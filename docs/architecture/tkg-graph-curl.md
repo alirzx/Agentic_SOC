@@ -42,3 +42,5 @@ select_workspace
 graph '/binding'
 unset SOC_LOGIN SOC_ACCESS
 ```
+
+Use the optional `X-Graph-Binding` header on data reads after acquiring `binding_generation` from `/binding`. Call `/binding` again if the gateway returns `409 binding_changed`.

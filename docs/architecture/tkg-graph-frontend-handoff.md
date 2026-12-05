@@ -13,9 +13,9 @@ sequenceDiagram
     SOC-->>UI: Same-origin response with private, no-store
 ```
 
-Use the existing SOC session. Send `Authorization: Bearer <SOC workspace access token>` and `X-Tenant-Id` equal to the selected workspace UUID. The workspace header is recommended and optional in the HTTP contract. After a workspace change, replace the signed workspace session, abort old reads, and start with `/binding` in a new cache. Remove any browser configuration that previously pointed directly at TKG. Reader credentials and TKG service addresses belong in SOC backend configuration.
+Use the existing SOC session. Send `Authorization: Bearer <SOC workspace access token>` and `X-Tenant-Id` equal to the selected workspace UUID. The workspace header is recommended and optional in the HTTP contract. Use the `binding_generation` from `/binding` in the optional `X-Graph-Binding` header on graph reads. A `409 binding_changed` means the current binding must be loaded again. After a workspace change, replace the signed workspace session, abort old reads, and start with `/binding` in a new cache. Remove any browser configuration that previously pointed directly at TKG. Reader credentials and TKG service addresses belong in SOC backend configuration.
 
-The [V2 endpoint and query table](tkg-graph-explorer.md#api-contract-v2) lists all 11 GETs. The same paths map to `/api/v1/kbs/{bound_kb_id}` in TKG, except `/binding` is handled by SOC and `/kb` maps to the KB root. Query parameters carry pagination or time selection. Requests have no body. Read the typed [HTTP models](../../services/api/app/services/tkg/graph_gateway.py) and [router](../../services/api/app/api/v1/endpoints/tkg_graph.py) for the complete schema, or GET `/api/openapi.json` from an authorized nonproduction SOC API. The models validate the response envelope and preserve the TKG payload fields. Never reuse IDs across workspaces.
+The [V2 endpoint and query table](tkg-graph-explorer.md#api-contract-v2) lists all 11 GETs. The same paths map to `/api/v1/kbs/{bound_kb_id}` in TKG, except `/binding` is handled by SOC and `/kb` maps to the KB root. Query parameters carry pagination or time selection. Requests have no body. Read the typed [HTTP models](../../services/api/app/services/tkg/graph_gateway.py) and [router](../../services/api/app/api/v1/endpoints/tkg_graph.py) for the complete schema, or GET `/api/openapi.json` from an authorized nonproduction SOC API. The models validate the response envelope and nested graph fields. Only allowlisted fields are returned. See the [contract change summary](tkg-graph-contract-changes.md) for compatibility details. Never reuse IDs across workspaces.
 
 Example binding and an empty graph page for a synthetic knowledge base:
 
@@ -26,7 +26,8 @@ Example binding and an empty graph page for a synthetic knowledge base:
   "workspace_id": "00000000-0000-4000-8000-000000000001",
   "knowledge_base": {"id":"00000000-0000-4000-8000-000000000002","name":"Synthetic QA"},
   "access": "read",
-  "refresh_seconds": 20
+  "refresh_seconds": 20,
+  "binding_generation": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }
 ```
 
