@@ -42,6 +42,22 @@ jobs:
         working-directory: services/api
     env:
       DEBUG: 'false'
+      DATABASE_URL: postgresql+asyncpg://postgres:synthetic_ci@127.0.0.1:5432/postgres
+      TKG_TEST_POSTGRES_DSN: postgresql://postgres:synthetic_ci@127.0.0.1:5432/postgres
+      TKG_TEST_CHAIN_DSN: postgresql://postgres:synthetic_ci@127.0.0.1:5432/postgres
+      AISOC_MIGRATIONS_REQUIRED: '1'
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: synthetic_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd 'pg_isready -U postgres'
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -51,9 +67,11 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 shared-mime-info
       - run: poetry install --no-root
       - run: poetry run python -m pip check
+      - run: poetry run python -m app.scripts.run_migrations
       - run: >-
           poetry run pytest -q
           tests/api/v1/test_tkg_graph.py tests/api/v1/test_tkg_knowledge.py tests/api/v1/test_tkg_polishing.py tests/api/v1/test_tkg_derived.py
+          tests/api/v1/test_tkg_outbox.py tests/api/v1/test_tkg_sync.py
           tests/test_investigation_run_summary.py tests/test_cases_tenant_isolation.py
           tests/test_investigation_cost_scope.py tests/test_agents_investigation_proxy_contract.py
           tests/test_run_migrations_retry.py
@@ -143,13 +161,53 @@ jobs:
           npm pack @electric-sql/pglite@0.3.14 --ignore-scripts --pack-destination "$fixture"
           tar -xzf "$fixture/electric-sql-pglite-0.3.14.tgz" -C "$fixture"
           for role in aisoc_tkg_worker aisoc_tkg_sync; do
-            python3 tests/tkg_runtime_queries.py | node tests/test_tkg_derived_postgres.mjs "$fixture/package/dist/index.js" "$role"
+            for case_id_type in 'varchar(200)' uuid; do
+              python3 tests/tkg_runtime_queries.py | TKG_TEST_CASE_ID_TYPE="$case_id_type" node tests/test_tkg_derived_postgres.mjs "$fixture/package/dist/index.js" "$role"
+            done
           done
+
+  derived-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        case-id-type: ['varchar(200)', uuid]
+        role: [aisoc_tkg_worker, aisoc_tkg_sync]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: synthetic_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd 'pg_isready -U postgres'
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      TKG_DERIVED_POSTGRES_URL: postgresql://postgres:synthetic_ci@127.0.0.1:5432/postgres
+      TKG_TEST_CASE_ID_TYPE: ${{ matrix.case-id-type }}
+      TKG_SYNC_ROLE: ${{ matrix.role }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Qualify migration 098 to 099 on PostgreSQL 16
+        run: |
+          fixture=$(mktemp -d)
+          npm install --prefix "$fixture" --ignore-scripts --no-audit --no-fund --save-exact pg@8.16.3
+          python3 tests/tkg_runtime_queries.py | node tests/test_tkg_derived_postgres.mjs "$fixture/node_modules/pg/lib/index.js" "$TKG_SYNC_ROLE"
 
   release-gate:
     runs-on: ubuntu-latest
     if: always()
-    needs: [analyst-ui, api-contracts, python-services, ingest, realtime, deployment-config]
+    needs: [analyst-ui, api-contracts, python-services, ingest, realtime, deployment-config, derived-postgres]
     steps:
       - name: Require all component checks
         env:

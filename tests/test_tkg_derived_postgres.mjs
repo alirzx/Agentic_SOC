@@ -4,14 +4,18 @@ import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
-const { PGlite } = await import(pathToFileURL(process.argv[2]).href);
-const db = new PGlite();
+const database = process.env.TKG_DERIVED_POSTGRES_URL;
+const driver = await import(pathToFileURL(process.argv[2]).href);
+const db = database ? new driver.default.Client({ connectionString: database }) : new driver.PGlite();
+if (database) await db.connect();
 const repo = new URL('../', import.meta.url);
 const read = (file) => readFile(new URL(file, repo), 'utf8');
 const syncRole = process.argv[3] ?? 'aisoc_tkg_sync';
 assert.ok(['aisoc_tkg_sync', 'aisoc_tkg_worker'].includes(syncRole));
+const caseIdType = process.env.TKG_TEST_CASE_ID_TYPE ?? 'varchar(200)';
+assert.ok(['varchar(200)', 'uuid'].includes(caseIdType));
 const id = (value) => `'00000000-0000-0000-0000-${String(value).padStart(12, '0')}'`;
-const run = (sql) => db.exec(sql);
+const run = (sql) => database ? db.query(sql) : db.exec(sql);
 const query = async (sql, params) => (await db.query(sql, params)).rows;
 const scalar = async (sql) => Object.values((await query(sql))[0])[0];
 const tenant = id(1);
@@ -40,7 +44,7 @@ try {
         case_id uuid,title text,llm_payload jsonb,source_event_ids uuid[],raw_event jsonb,rule_id text,rule_name text,
         ocsf_class_uid integer,severity text,event_time timestamptz);
     CREATE TABLE case_alert_scopes(tenant_id uuid,case_id uuid,excluded_alert_ids jsonb);
-    CREATE TABLE investigation_runs(id uuid PRIMARY KEY,tenant_id uuid,case_id varchar(200));
+    CREATE TABLE investigation_runs(id uuid PRIMARY KEY,tenant_id uuid,case_id ${caseIdType});
     CREATE TABLE investigation_events(id uuid PRIMARY KEY,tenant_id uuid,run_id uuid,agent text,kind text,ts timestamptz DEFAULT now(),payload jsonb);
     GRANT SELECT,INSERT,UPDATE,DELETE ON aisoc_cases,alerts,case_alert_scopes,investigation_runs,investigation_events TO aisoc_app;
     INSERT INTO tenants VALUES (${tenant}),(${id(20)});
@@ -73,6 +77,11 @@ try {
     RESET ROLE;
   `);
   assert.equal(await scalar('SELECT count(*)::int FROM tkg_knowledge_deliveries'), 0);
+  const migration = await read('services/api/migrations/099_tkg_triage_case_id_compatibility.sql');
+  await run(migration);
+  await run(migration);
+  assert.equal(await scalar('SELECT count(*)::int FROM alerts'), 2);
+  assert.equal(await scalar(`SELECT case_id FROM alerts WHERE id=${alert}`), value(caseId));
   await run(`
     UPDATE workspace_tkg_bindings SET auto_ingest=true,derived_knowledge=true;
     SET ROLE aisoc_app;
@@ -84,12 +93,18 @@ try {
     INSERT INTO investigation_events(id,tenant_id,run_id,agent,kind,payload) VALUES
       (${decision},${tenant},${id(11)},'auto_triage:deterministic','triage_verdict',
        '{"verdict":"likely_benign","canonical_verdict":"benign","confidence":0,"rationale":"private fixture","model_version":"placeholder"}');
+    INSERT INTO investigation_runs VALUES (${id(12)},${tenant},NULL)
+      ${caseIdType === 'varchar(200)' ? `,(${id(13)},${tenant},'legacy-case-identifier')` : ''};
+    INSERT INTO investigation_events(id,tenant_id,run_id,agent,kind,payload)
+      SELECT id,tenant_id,id,'auto_triage:memory','triage_verdict','{"canonical_verdict":"needs_review","confidence":0.4}'
+      FROM investigation_runs WHERE id IN (${id(12)},${id(13)});
     COMMIT;
     RESET ROLE;
   `);
   assert.equal(await scalar("SELECT count(*)::int FROM tkg_knowledge_deliveries WHERE record_kind='case_record'"), 1);
   const snapshot = await scalar("SELECT snapshot FROM tkg_knowledge_deliveries WHERE record_kind='triage_decision'");
   const records = await query("SELECT record_kind,record_id,part,snapshot FROM tkg_knowledge_deliveries WHERE record_kind='triage_decision'");
+  assert.equal(records.length, 1);
   assert.equal(snapshot.verdict, 'benign');
   assert.equal(snapshot.confidence, 0);
   assert.equal(snapshot.decision_source, 'deterministic');
@@ -264,7 +279,8 @@ try {
   assert.equal(await scalar(largeCoverage), 'pending_revision');
   assert.equal((await query(reasons(`d.record_id=${largeCase} AND d.state='not_submitted'`))).length, 0);
   if (process.argv[4]) await writeFile(process.argv[4], JSON.stringify(records));
-  console.log('Derived PostgreSQL assertions passed for migrations, role boundaries, recovery, rollback and multipart coverage.');
+  console.log(`Derived PostgreSQL assertions passed for ${caseIdType} with ${syncRole} (${database ? 'PostgreSQL' : 'PGlite'}).`);
 } finally {
-  await db.close();
+  if (database) await db.end();
+  else await db.close();
 }
