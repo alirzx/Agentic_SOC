@@ -94,6 +94,67 @@ async def insert(conn, b, disposition):
     return UUID(row["id"])
 
 
+def reviewed_snapshot(binding):
+    row = payload(binding)
+    row['producer_projection_version'] = 2
+    row['raw_event']['device'] = {'name': 'wrapper-indexer.example'}
+    row['raw_event']['raw_data']['raw_event'].update({
+        'event_time': '2026-10-30T08:30:00Z', '_time': '2026-11-02T10:00:00Z',
+        'host': 'indexer.example', 'observed_host': 'sensor.example',
+        'src_ip': ['192.0.2.10', '2001:0db8::1', 'user:password@192.0.2.12'],
+        'dest_ip': '192.0.2.20', 'dest_nt_host': 'destination.example',
+        'src_endpoint': {'hostname': 'source.example', 'credential': 'unexpected fixture field'},
+        'network_scopes': {'src_ip': 'network-a', 'dest_ip': 'network-b', 'dest_nt_host': 'https://unsafe.example/'},
+    })
+    return row
+
+
+def test_reviewed_projection_preserves_original_roles_and_time():
+    b = Binding(uuid4(), DEMO, 'fixture', uuid4(), uuid4(), 'demo-fixture', 'splunk', 'fixture', uuid4())
+    row = reviewed_snapshot(b)
+    new = json.loads(freeze(row, b))['record']
+    assert new['src_ip'] == ['192.0.2.10', '2001:db8::1']
+    assert new['dst_ip'] == '192.0.2.20'
+    assert (new['host'], new['src_host'], new['dst_host']) == ('sensor.example', 'source.example', 'destination.example')
+    assert new['network_scopes'] == {'src_ip': 'network-a', 'dst_ip': 'network-b'}
+    assert new['event_time'] == '2026-10-30T08:30:00+00:00'
+    assert new['event_time_source'] == 'original_event'
+    assert new['alert_time'] == '2026-11-02T10:00:00+00:00'
+    assert 'credential' not in json.dumps(new) and 'indexer' not in json.dumps(new)
+    row.pop('producer_projection_version')
+    old = json.loads(freeze(row, b))['record']
+    assert 'dst_ip' not in old and old['event_time'] == '2026-11-01T10:00:00+00:00'
+    assert new['alert_row_id'] == old['alert_row_id'] and new['source_event_ids'] == old['source_event_ids']
+
+
+def test_reviewed_projection_uses_attributed_time_fallback_and_omits_unknown_observations():
+    b = Binding(uuid4(), DEMO, 'fixture', uuid4(), uuid4(), 'demo-fixture', 'splunk', 'fixture', uuid4())
+    row = payload(b) | {'producer_projection_version': 2}
+    row['raw_event']['raw_data']['raw_event'].update({'event_time': '2026-10-30', 'host': 'indexer.example'})
+    row['llm_payload']['alert_fields'] = {'src_ip': '192.0.2.16'}
+    result = json.loads(freeze(row, b))['record']
+    assert result['event_time_source'] == 'reported_event_fallback'
+    assert all(field not in result for field in ('src_ip', 'dst_ip', 'host', 'network_scope'))
+    row['llm_payload']['event_time'] = 'bad-time'
+    with pytest.raises(RecordError, match='missing_or_invalid_source_time'):
+        freeze(row, b)
+
+
+@pytest.mark.asyncio
+async def test_forward_projection_keeps_existing_and_backfilled_snapshots_on_original_profile(store):
+    conn, (demo, _) = store
+    old = await insert(conn, demo, 'closed')
+    migration = MIGRATION.with_name('100_tkg_source_observation_projection.sql')
+    await conn.execute(migration.read_text())
+    current = await insert(conn, demo, 'closed')
+    await conn.execute('UPDATE workspace_tkg_bindings SET auto_ingest=false WHERE id=$1', demo.id)
+    historical = await insert(conn, demo, 'closed')
+    await backfill(conn, Namespace(workspace=demo.tenant_id, connector=demo.connector_id, after=None,
+                                   batch=100, rate=100000, apply=True))
+    items = await conn.fetch("SELECT alert_row_id,snapshot->>'producer_projection_version' AS version FROM tkg_alert_deliveries")
+    assert {row['alert_row_id']: row['version'] for row in items} == {old: None, historical: None, current: '2'}
+
+
 @pytest.mark.asyncio
 async def test_durability_scope_replay_and_backfill(store):
     conn, (demo, cao) = store

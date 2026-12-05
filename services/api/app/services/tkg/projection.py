@@ -2,6 +2,7 @@
 
 import json
 from datetime import UTC, datetime
+from ipaddress import ip_address
 import re
 from uuid import UUID
 
@@ -49,6 +50,80 @@ def original_splunk_event(raw):
     return node
 
 
+def reviewed_values(candidates, normalize):
+    """Use the first populated source field, including its bounded multivalue observations."""
+    for candidate in candidates:
+        values = candidate[:16] if isinstance(candidate, list) else [candidate]
+        accepted = list(dict.fromkeys(result for value in values if (result := normalize(value)) is not None))
+        if accepted:
+            return accepted[0] if len(accepted) == 1 else accepted
+    return None
+
+
+def source_address(value):
+    if not isinstance(value, str) or len(value) > 64 or '%' in value:
+        return None
+    try:
+        return str(ip_address(value.strip()))
+    except ValueError:
+        return None
+
+
+def source_host(value):
+    if not isinstance(value, str) or len(value) > 254 or source_address(value):
+        return None
+    value = value.strip().rstrip('.')
+    labels = value.split('.')
+    if all(re.fullmatch(r'[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?', label) for label in labels):
+        if any(c.isalpha() for c in value):
+            return value
+    return None
+
+
+def source_scope(value):
+    return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,95}', value) else None
+
+
+def reviewed_observations(original):
+    # Read the original vendor record. The canonical wrapper's device.name
+    # can be populated from the normalized victim/indexer fallback.
+    def field_value(path):
+        parent, dot, leaf = path.partition('.')
+        value = original.get(parent)
+        return value.get(leaf) if dot and isinstance(value, dict) else value if not dot else None
+
+    fields = (
+        ('src_ip', ('src_ip', 'src_endpoint.ip', 'src'), source_address),
+        ('dst_ip', ('dst_ip', 'dest_ip', 'dst_endpoint.ip', 'dest'), source_address),
+        ('host', ('observed_host', 'dvc'), source_host),
+        ('src_host', ('src_host', 'src_endpoint.hostname', 'src'), source_host),
+        ('dst_host', ('dst_host', 'dest_nt_host', 'dst_endpoint.hostname', 'dest'), source_host),
+    )
+    observations = {'network_scope': source_scope(original.get('network_scope'))}
+    scopes = original.get('network_scopes')
+    per_field = {}
+    for field, aliases, parser in fields:
+        for path in aliases:
+            value = reviewed_values((field_value(path),), parser)
+            if value is not None:
+                observations[field] = value
+                if isinstance(scopes, dict) and (scope := source_scope(scopes.get(path))) is not None:
+                    per_field[field] = scope
+                break
+    observations['network_scopes'] = per_field or None
+    observations.setdefault('src_ip', None)
+    return observations
+
+
+def first_source_time(*values):
+    for value in values:
+        try:
+            return source_time(value)
+        except RecordError:
+            continue
+    return None
+
+
 def freeze(snapshot, binding):
     if snapshot.get("connector_type") != "splunk" or binding.source_system != "splunk":
         raise RecordError("unsupported_profile")
@@ -87,16 +162,31 @@ def freeze(snapshot, binding):
     ids = [v for v in event_ids if isinstance(v, str) and v.strip()]
     if not any(isinstance(v, str) and v.strip() for v in [notable, finding.get("uid"), *ids]):
         raise RecordError("missing_source_identity")
+    reviewed = snapshot.get('producer_projection_version') == 2
     occurrence = payload.get("event_time") or payload.get("alert_time") or original.get("_time") or original.get("event_time")
     version = original.get("source_updated_at") or original.get("updated_at") or payload.get("source_updated_at")
+    times = {}
+    if reviewed:
+        occurrence = first_source_time(original.get('event_time'), original.get('event_epoch'))
+        attribution = 'original_event'
+        if original.get('event_time_source') == 'alert_time_fallback':
+            attribution = 'original_alert_fallback'
+        if not occurrence:
+            occurrence = first_source_time(payload.get('event_time'))
+            attribution = 'reported_event_fallback'
+        alert_time = first_source_time(original.get('alert_time'), original.get('_time'), payload.get('alert_time'))
+        if not occurrence:
+            occurrence, attribution = alert_time, 'alert_time_fallback'
+        times = {'alert_time': alert_time, 'event_time_source': attribution}
     occurrence = source_time(occurrence)
     if version is not None:
         version = source_time(version)
-    if payload.get("event_time"):
+    if not reviewed and payload.get("event_time"):
         payload["event_time"] = occurrence
     if payload.get("alert_time"):
-        payload["alert_time"] = source_time(payload["alert_time"])
+        payload["alert_time"] = first_source_time(payload["alert_time"]) if reviewed else source_time(payload["alert_time"])
     rule = snapshot.get("rule_id") or original.get("detection_id")
+    observations = reviewed_observations(original) if reviewed else {"src_ip": original.get("src_ip")}
     if not any(
         (
             rule,
@@ -105,7 +195,7 @@ def freeze(snapshot, binding):
             payload.get("entity"),
             payload.get("alert_fields"),
             original.get("search_name"),
-            original.get("src_ip"),
+            any(observations.get(field) for field in ('src_ip', 'dst_ip', 'host', 'src_host', 'dst_host')),
         )
     ):
         raise RecordError("no_event_information")
@@ -126,8 +216,10 @@ def freeze(snapshot, binding):
         "rule_name": snapshot.get("rule_name"),
         "ocsf_class_uid": snapshot.get("ocsf_class_uid"),
         "llm_payload": payload,
-        "src_ip": original.get("src_ip"),
+        **observations,
     }
+    if reviewed:
+        record.update(times)
     record = {k: v for k, v in record.items() if v is not None}
     data = json.dumps(
         {"profile": PROFILE, "record": record}, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")
