@@ -1,0 +1,83 @@
+import cytoscape from 'cytoscape';
+import { describe, expect, it } from 'vitest';
+
+import type { KnowledgeEdge, KnowledgeGraph } from '@/lib/tkgGraph';
+import { graphElements, graphStyles, highlightGraph, updateGraph } from './KnowledgeCanvas';
+
+function sample(count: number, fanout = 2): KnowledgeGraph {
+  return {
+    nodes: Array.from({ length: count }, (_, index) => ({
+      id: `n${index}`,
+      name: index === 0 ? 'a'.repeat(64) : `Very long hostname for graph entity ${index}.synthetic.example`,
+      degree: 2, type_key: null, type_label: null,
+      shape: index % 2 ? 'square' : 'unsupported',
+      color: index % 2 ? '#f00' : 'unsupported-color',
+    })),
+    edges: Array.from({ length: count * fanout }, (_, index): KnowledgeEdge => {
+      const source = Math.floor(index / fanout);
+      return { id: `relation-${index}`, source: `n${source}`, target: `n${(source + 1) % count}`,
+        predicate: 'observed_on', label: null, derived: index % 4 === 0,
+        inferred: index % 4 === 1, contested: index % 4 === 2, blocked: index % 4 === 3 };
+    }),
+  };
+}
+
+describe('KnowledgeCanvas Cytoscape model', () => {
+  it('keeps canonical element IDs, parallel edges, full labels and safe fallbacks', () => {
+    const fixture = sample(10);
+    fixture.edges.push({ ...fixture.edges[0], id: 'outside', target: 'missing' });
+    const elements = graphElements(fixture);
+    expect(elements).toHaveLength(30);
+    expect(elements[0].data).toMatchObject({ id: 'n0', color: '#8ea5bd', shape: 'circle', label: 'a'.repeat(64) });
+    expect(elements[1].data).toMatchObject({ id: 'n1', color: '#f00', shape: 'square' });
+    expect(elements[10].data).toMatchObject({ id: 'edge:relation-0', source: 'n0', target: 'n1', kind: 'Derived' });
+    expect(elements[11].data).toMatchObject({ id: 'edge:relation-1', source: 'n0', target: 'n1', kind: 'Open predicate' });
+  });
+
+  it.each(['light', 'dark'] as const)('keeps warning semantics and positions during a real %s Cytoscape update', theme => {
+    const cy = cytoscape({ headless: true, styleEnabled: true, style: graphStyles(theme) });
+    try {
+      const fixture = sample(12);
+      updateGraph(cy, fixture);
+      highlightGraph(cy, 'n1', 'relation-3');
+      const blocked = cy.getElementById('edge:relation-3');
+      expect(blocked.hasClass('focused')).toBe(true);
+      expect(blocked.style('target-arrow-shape')).toBe('tee');
+      expect(blocked.style('line-style')).toBe('dotted');
+      expect(cy.getElementById('edge:relation-0').style('line-style')).toBe('dashed');
+      expect(cy.getElementById('edge:relation-1').style('line-style')).toBe('dotted');
+      expect(cy.getElementById('edge:relation-2').style('line-style')).toBe('dashed');
+      const position = cy.getElementById('n1').position();
+      cy.zoom(1.7);
+      cy.pan({ x: 30, y: 25 });
+      updateGraph(cy, { ...fixture, edges: fixture.edges.filter(edge => edge.id !== 'relation-3') });
+      highlightGraph(cy, null, null);
+      expect(cy.elements('.focused')).toHaveLength(0);
+      expect(cy.getElementById('edge:relation-3')).toHaveLength(0);
+      expect(cy.getElementById('n1').position()).toEqual(position);
+      expect(cy.zoom()).toBe(1.7);
+      expect(cy.pan()).toEqual({ x: 30, y: 25 });
+    } finally {
+      cy.destroy();
+    }
+  });
+
+  it.each([[50, 1], [150, 2], [300, 3]])('layouts and updates a bounded %i-node model with fanout %i', (count, fanout) => {
+    const cy = cytoscape({ headless: true });
+    try {
+      const fixture = sample(count, fanout);
+      const start = performance.now();
+      updateGraph(cy, fixture);
+      const layoutMs = performance.now() - start;
+      const amend = performance.now();
+      updateGraph(cy, { ...fixture, edges: fixture.edges.slice(1) });
+      const updateMs = performance.now() - amend;
+      expect(cy.nodes()).toHaveLength(count);
+      expect(cy.edges()).toHaveLength(count * fanout - 1);
+      expect(cy.nodes().toArray().every(node => Number.isFinite(node.position('x')))).toBe(true);
+      console.info(`Synthetic headless Cytoscape ${count} nodes/${count * fanout} edges, layout ${layoutMs.toFixed(1)} ms, update ${updateMs.toFixed(1)} ms`);
+    } finally {
+      cy.destroy();
+    }
+  });
+});

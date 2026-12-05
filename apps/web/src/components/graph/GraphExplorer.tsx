@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import useSWR, { SWRConfig } from 'swr';
 
 import { useTenant } from '@/components/layout/TenantProvider';
-import { ApiError } from '@/lib/api';
+import { ApiError, AUTH_SESSION_EVENT, AUTH_TOKEN_KEY } from '@/lib/api';
 import {
   displayGraphName, graphEdgeKind, graphRead, type EntityInspector, type EntityMatches, type GraphBinding,
   type GraphEvidence, type GraphHistory, type GraphOntology, type GraphParams, type GraphProofStep,
@@ -25,6 +25,7 @@ type ProofResponse = { evidence?: GraphEvidence[]; proof?: { steps: GraphProofSt
 const states: Record<string, string> = {
   binding_not_configured: 'No knowledge base is configured for this workspace.',
   binding_disabled: 'The graph binding is disabled for this workspace.',
+  binding_changed: 'The workspace graph binding changed. Loading its current graph.',
   graph_disabled: 'Graph Explorer is disabled for this deployment.',
   binding_ambiguous: 'An administrator needs to select a knowledge base for this workspace.',
   reader_unavailable: 'The graph reader credential is unavailable. Contact an administrator.',
@@ -48,8 +49,12 @@ function gatewayCode(error: ApiError): string | undefined {
 }
 
 function accessLost(error: unknown) {
-  return error instanceof ApiError && ([401, 403, 404].includes(error.status) ||
-    ['reader_unavailable', 'reader_rejected', 'upstream_scope_mismatch'].includes(gatewayCode(error) ?? ''));
+  if (!(error instanceof ApiError)) return false;
+  const code = gatewayCode(error);
+  return error.status === 401 || (error.status === 403 && code !== 'graph_proofs_disabled') ||
+    ['binding_changed', 'binding_not_configured', 'binding_ambiguous', 'binding_selection_invalid',
+      'binding_configuration_invalid', 'graph_configuration_invalid', 'reader_unavailable', 'reader_rejected',
+      'upstream_scope_mismatch'].includes(code ?? '');
 }
 
 function errorText(error: unknown) {
@@ -128,6 +133,8 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
     {selectedEdge && <section aria-label="Selected relationship" className="space-y-2 text-sm">
       <h3 className="font-semibold">{selectedEdge.label ?? selectedEdge.predicate ?? 'Relationship'}</h3>
       <p>{graphEdgeKind(selectedEdge)}{selectedEdge.derived && selectedEdge.contested && !selectedEdge.blocked && ' · Derived'}</p>
+      {selectedEdge.rule && <p className="text-fg-muted">Rule {selectedEdge.rule}</p>}
+      {selectedEdge.said_as && <p className="break-words text-fg-muted">Source wording “{selectedEdge.said_as}”</p>}
       <p><button type="button" className="underline" onClick={() => onNode(selectedEdge.source)}>{nodeName(selectedEdge.source)}</button>
         {' → '}<button type="button" className="underline" onClick={() => onNode(selectedEdge.target)}>{nodeName(selectedEdge.target)}</button></p>
       {(selectedEdge.holds_from || selectedEdge.holds_to) && <p className="text-fg-muted">
@@ -141,7 +148,7 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
     {data && <>
       <div>
         <h3 className="break-words text-lg font-semibold">{displayGraphName(data.entity.name)}</h3>
-        <p className="text-sm text-fg-muted">{data.entity.type_label ?? 'Unclassified'} · {data.entity.degree} facts</p>
+        <p className="text-sm text-fg-muted">{data.entity.type_label ?? 'Unclassified'} · Graph degree {data.entity.degree}</p>
         {data.entity.disambiguator && <p className="text-sm text-fg-muted">{data.entity.disambiguator}</p>}
         <details className="mt-2 text-xs text-fg-muted"><summary>Entity identifier</summary>{data.entity.id}</details>
       </div>
@@ -150,6 +157,13 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
           {data.names.filter(name => displayGraphName(name.name) !== data.entity.name && displayGraphName(name.name) !== 'Unnamed entity')
             .map(name => <li key={name.fact_id}>{name.name}</li>)}
         </ul></details>}
+      {!!data.same_name?.length && <details className="text-sm"><summary>Other entities with this name</summary>
+        <ul className="mt-1 space-y-1">{data.same_name.map(peer => <li key={peer.id}>
+          <button type="button" className="text-left underline" onClick={() => onNode(peer.id)}>
+            {displayGraphName(peer.name)} · {peer.disambiguator || peer.type_label || peer.id.slice(-8)}
+          </button>
+        </li>)}</ul>
+      </details>}
       <details open className="text-sm">
         <summary className="font-medium">Asserted and open facts</summary>
         <ul className="mt-2 max-h-80 space-y-2 overflow-auto">
@@ -222,7 +236,7 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
   workspace: string; workspaceName: string; binding: GraphBinding; read: RequestGraph;
 }) {
   const [entity, setEntity] = useState<string | null>(null);
-  const [selectedEdge, setSelectedEdge] = useState<KnowledgeEdge | null>(null);
+  const [selectedEdgeId, setSelectedEdge] = useState<string | null>(null);
   const [hops, setHops] = useState(1);
   const [limit, setLimit] = useState(150);
   const [kind, setKind] = useState('');
@@ -232,6 +246,7 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
   const [queryInput, setQueryInput] = useState('');
   const [query, setQuery] = useState('');
   const [searchPage, setSearchPage] = useState(0);
+  const [relationshipPage, setRelationshipPage] = useState(0);
   const activeSearch = useRef<AbortController | null>(null);
   const [draftAt, setDraftAt] = useState('');
   const [draftAsOf, setDraftAsOf] = useState('');
@@ -258,6 +273,10 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
     refreshWhenHidden: false,
     revalidateOnFocus: !historical,
     keepPreviousData: false,
+    onSuccess: ({ graph }) => {
+      setSelectedEdge(id => id && graph.edges.some(edge => edge.id === id) ? id : null);
+      if (entity && !graph.nodes.some(node => node.id === entity)) setEntity(null);
+    },
   });
   const ontology = useSWR(['tkg-ontology', workspace, kb], () => read<GraphOntology>('/ontology'));
   const search = useSWR(query ? ['tkg-search', workspace, kb, query, searchPage, asOf] : null, () => {
@@ -275,6 +294,9 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
       edges: fullGraph.edges.filter(edge => (showDerived || !edge.derived) && (!contestedOnly || edge.contested || edge.blocked) &&
         (!relation || edge.predicate === relation) && ids.has(edge.source) && ids.has(edge.target)) };
   }, [fullGraph, entity, kind, relation, showDerived, contestedOnly]);
+  const selectedEdge = displayed.edges.find(edge => edge.id === selectedEdgeId) ?? null;
+  const lastRelationshipPage = Math.max(0, Math.ceil(displayed.edges.length / 30) - 1);
+  const visibleRelationshipPage = Math.min(relationshipPage, lastRelationshipPage);
 
   const duplicateNames = new Set<string>();
   const seenNames = new Set<string>();
@@ -290,19 +312,7 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
       : name;
   };
 
-  if (accessLost(snapshot.error) || accessLost(search.error)) {
-    const error = accessLost(snapshot.error) ? snapshot.error : search.error;
-    return <section className="space-y-3">
-      <h1 className="text-2xl font-semibold">Graph Explorer</h1>
-      <p role="alert" className="text-sm">{errorText(error)}</p>
-      <button type="button" className={ACTION} onClick={() => {
-        void snapshot.mutate();
-        void search.mutate();
-      }}>Retry</button>
-    </section>;
-  }
-
-  return <div className="space-y-4">
+  return <div className="space-y-4 [&_button:focus-visible]:outline [&_button:focus-visible]:outline-2 [&_summary:focus-visible]:outline [&_summary:focus-visible]:outline-2">
     <div className="flex flex-wrap items-end justify-between gap-3">
       <div><h1 className="text-2xl font-semibold">Graph Explorer</h1>
         <p className="text-sm font-medium">{workspaceName}</p>
@@ -357,7 +367,7 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
             </div>}
           </div>}
         </div>
-        <div className="flex flex-wrap items-center gap-3 text-sm">
+        <div className="flex flex-wrap items-center gap-3 text-sm" role="group" aria-label="Visible graph filters">
           {entity ? <>
             <button type="button" className={ACTION} onClick={() => { setEntity(null); setSelectedEdge(null); }}>Back to overview</button>
             <label>Neighborhood <select aria-label="Neighborhood hops" className={CONTROL} value={hops} onChange={event => setHops(Number(event.target.value))}>
@@ -382,6 +392,8 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
           <label className="inline-flex items-center gap-2">
             <input type="checkbox" checked={contestedOnly} onChange={event => setContestedOnly(event.target.checked)} /> Contested and blocked only
           </label>
+          {(kind || relation || contestedOnly || !showDerived) && <button type="button" className={ACTION}
+            onClick={() => { setKind(''); setRelation(''); setContestedOnly(false); setShowDerived(true); setRelationshipPage(0); }}>Reset filters</button>}
         </div>
         <div role="status" className="text-sm text-fg-muted">
           {snapshot.isValidating ? 'Refreshing graph…' : snapshot.data && `Last refreshed ${new Date(snapshot.data.receivedAt).toLocaleTimeString()}`}
@@ -394,7 +406,8 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
         </p>}
         {snapshot.data && <>
           {displayed.nodes.length === 0 ? <p className="rounded-xl border border-border-subtle p-6 text-sm">No nodes match this view.</p> :
-            <KnowledgeCanvas graph={displayed} selected={entity} onNode={choose} onEdge={setSelectedEdge} />}
+            <KnowledgeCanvas graph={displayed} selected={entity} selectedEdge={selectedEdge?.id ?? null}
+              onNode={choose} onEdge={edge => setSelectedEdge(edge.id)} />}
           <p className="text-xs text-fg-muted">Visible graph filters affect this view. Search covers the full knowledge base.</p>
           <details className="rounded-lg border border-border-subtle p-3 text-sm">
             <summary>Graph legend</summary>
@@ -410,12 +423,18 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
           </details>
           <details className="rounded-lg border border-border-subtle p-3 text-sm">
             <summary>Visible relationships</summary>
-            <ul className="mt-2 max-h-44 overflow-auto">{displayed.edges.slice(0, 30).map(edge => <li key={edge.id}>
-              <button type="button" className="py-1 text-left underline" onClick={() => setSelectedEdge(edge)}>
+            <ul className="mt-2 max-h-44 overflow-auto">{displayed.edges.slice(visibleRelationshipPage * 30, (visibleRelationshipPage + 1) * 30).map(edge => <li key={edge.id}>
+              <button type="button" className="py-1 text-left underline" onClick={() => setSelectedEdge(edge.id)}>
                 {edge.label ?? edge.predicate ?? 'Relationship'} · {graphEdgeKind(edge)}
               </button>
             </li>)}</ul>
-            {displayed.edges.length > 30 && <p className="text-fg-muted">Showing 30 relationships. Filter the view or open a neighborhood to explore more.</p>}
+            {lastRelationshipPage > 0 && <div className="mt-2 flex items-center gap-2">
+              <button type="button" className={ACTION} disabled={!visibleRelationshipPage}
+                onClick={() => setRelationshipPage(visibleRelationshipPage - 1)}>Previous relationships</button>
+              <span>Page {visibleRelationshipPage + 1} of {lastRelationshipPage + 1}</span>
+              <button type="button" className={ACTION} disabled={visibleRelationshipPage === lastRelationshipPage}
+                onClick={() => setRelationshipPage(visibleRelationshipPage + 1)}>Next relationships</button>
+            </div>}
           </details>
         </>}
       </div>
@@ -425,34 +444,93 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
   </div>;
 }
 
-function BoundWorkspace({ workspace, workspaceName }: { workspace: string; workspaceName: string }) {
+function ScopedGraph({ workspace, workspaceName, binding, onAccessLost }: {
+  workspace: string; workspaceName: string; binding: GraphBinding; onAccessLost: (error: unknown) => void;
+}) {
   const controller = useRef<AbortController | null>(null);
   useEffect(() => () => controller.current?.abort(), []);
-  const read: RequestGraph = (route, params = {}, signal) => {
+  const read: RequestGraph = async <T,>(route: string, params: GraphParams = {}, signal?: AbortSignal) => {
     if (!controller.current || controller.current.signal.aborted) controller.current = new AbortController();
-    return graphRead(workspace, route, params, signal ? AbortSignal.any([signal, controller.current.signal]) : controller.current.signal);
+    const active = signal ? AbortSignal.any([signal, controller.current.signal]) : controller.current.signal;
+    try {
+      const result = await graphRead<T>(workspace, route, params, active, binding.binding_generation);
+      active.throwIfAborted();
+      return result;
+    } catch (error) {
+      if (!active.aborted && accessLost(error)) {
+        onAccessLost(error);
+        controller.current.abort();
+      }
+      throw error;
+    }
   };
-  const binding = useSWR(['tkg-binding', workspace], () => read<GraphBinding>('/binding'));
+  return <WorkspaceGraph workspace={workspace} workspaceName={workspaceName} binding={binding} read={read} />;
+}
+
+const graphCache = {
+  provider: () => new Map(),
+  errorRetryCount: 1,
+  shouldRetryOnError: (error: unknown) => !accessLost(error) && (!(error instanceof DOMException) || error.name !== 'AbortError'),
+};
+
+function BoundWorkspace({ workspace, workspaceName }: { workspace: string; workspaceName: string }) {
+  const controller = useRef<AbortController | null>(null);
+  const [blocked, setBlocked] = useState<unknown>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+  const binding = useSWR(['tkg-binding', workspace], async () => {
+    if (!controller.current || controller.current.signal.aborted) controller.current = new AbortController();
+    const signal = controller.current.signal;
+    const result = await graphRead<GraphBinding>(workspace, '/binding', {}, signal);
+    signal.throwIfAborted();
+    return result;
+  }, { refreshInterval: 20000, refreshWhenHidden: false });
   const content = binding.data;
-  if (!binding.error && content?.enabled && content.knowledge_base && content.workspace_id === workspace) {
-    return <WorkspaceGraph key={content.knowledge_base.id} workspace={workspace} workspaceName={workspaceName} binding={content} read={read} />;
+  const rebind = async () => {
+    try {
+      await binding.mutate();
+      setBlocked(null);
+    } catch {
+      // SWR owns the binding error shown below.
+    }
+  };
+  if (!blocked && !binding.error && content?.enabled && content.knowledge_base && content.workspace_id === workspace) {
+    const scope = `${workspace}:${content.knowledge_base.id}:${content.binding_generation ?? ''}`;
+    return <SWRConfig key={scope} value={graphCache}>
+      <ScopedGraph workspace={workspace} workspaceName={workspaceName} binding={content} onAccessLost={error => {
+        setBlocked(error);
+        if (error instanceof ApiError && gatewayCode(error) === 'binding_changed') void rebind();
+      }} />
+    </SWRConfig>;
   }
+  const error = binding.error || blocked;
   return <section className="space-y-3">
     <h1 className="text-2xl font-semibold">Graph Explorer</h1>
-    <p role={binding.error ? 'alert' : 'status'} className="text-sm">
-      {binding.isLoading ? 'Checking the workspace graph…' : binding.error ? errorText(binding.error) :
+    <p role={error ? 'alert' : 'status'} className="text-sm">
+      {binding.isLoading ? 'Checking the workspace graph…' : error ? errorText(error) :
         (content?.workspace_id === workspace && states[content.state]) || 'The workspace graph is unavailable.'}
     </p>
-    {!binding.isLoading && <button type="button" className={ACTION} onClick={() => void binding.mutate()}>Retry</button>}
+    {!binding.isLoading && <button type="button" className={ACTION} disabled={binding.isValidating} onClick={() => void rebind()}>Retry</button>}
   </section>;
 }
 
 export function GraphExplorer() {
   const { current, loading } = useTenant();
-  const config = useMemo(() => ({ provider: () => new Map(), errorRetryCount: 1 }), []);
+  const [sessionGeneration, setSessionGeneration] = useState(0);
+  useEffect(() => {
+    const invalidate = () => setSessionGeneration(value => value + 1);
+    const storage = (event: StorageEvent) => { if (!event.key || event.key === AUTH_TOKEN_KEY) invalidate(); };
+    window.addEventListener(AUTH_SESSION_EVENT, invalidate);
+    window.addEventListener('storage', storage);
+    return () => {
+      window.removeEventListener(AUTH_SESSION_EVENT, invalidate);
+      window.removeEventListener('storage', storage);
+    };
+  }, []);
   if (!current) return <section className="space-y-2">
     <h1 className="text-2xl font-semibold">Graph Explorer</h1>
     <p role="status">{loading ? 'Loading workspace…' : 'Select a workspace to open its graph.'}</p>
   </section>;
-  return <SWRConfig key={current.id} value={config}><BoundWorkspace workspace={current.id} workspaceName={current.name} /></SWRConfig>;
+  return <SWRConfig key={`${sessionGeneration}:${current.id}`} value={graphCache}>
+    <BoundWorkspace workspace={current.id} workspaceName={current.name} />
+  </SWRConfig>;
 }

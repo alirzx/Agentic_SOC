@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, AUTH_SESSION_EVENT } from '@/lib/api';
 
 import { GraphExplorer } from './GraphExplorer';
 
@@ -102,5 +103,52 @@ describe('Graph Explorer', () => {
       query.at?.startsWith('2026-11-30') && query.as_of?.startsWith('2026-12-01'))).toBe(true));
     const previous = graphRead.mock.calls.find(([workspace]) => workspace === 'cao');
     expect(previous?.[3].aborted).toBe(true);
+  });
+
+  it('discards prior graph requests and selected data when the same KB changes binding', async () => {
+    serveReads();
+    const reads = graphRead.getMockImplementation()!;
+    let active = 'initial';
+    graphRead.mockImplementation(async (workspace, route, params, _signal, generation) => {
+      if (route === '/binding') return { ...await reads(workspace, route, params), binding_generation: active };
+      if (active !== generation) throw new ApiError('changed', 409, '{"detail":{"code":"binding_changed"}}');
+      return reads(workspace, route, params);
+    });
+    render(<GraphExplorer />);
+    fireEvent.change(await screen.findByRole('searchbox'), { target: { value: 'server' } });
+    await screen.findByRole('button', { name: /Synthetic CAO result/ });
+    const previous = graphRead.mock.calls.find(([, route]) => route === '/graph/overview');
+    active = 'updated';
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh graph' }));
+    await waitFor(() => expect(graphRead.mock.calls.some(([, route, , , generation]) =>
+      route === '/graph/overview' && generation === 'updated')).toBe(true));
+    expect(await screen.findByRole('searchbox')).toHaveValue('');
+    expect(screen.queryByText(/Synthetic CAO result/)).not.toBeInTheDocument();
+    expect(previous?.[3].aborted).toBe(true);
+  });
+
+  it.each([401, 403, 404])('handles an inspector HTTP %i according to its scope', async status => {
+    serveReads();
+    const reads = graphRead.getMockImplementation()!;
+    graphRead.mockImplementation(async (workspace, route, params) => {
+      if (route.startsWith('/entities/')) throw new ApiError('resource', status, '{}');
+      return reads(workspace, route, params);
+    });
+    render(<GraphExplorer />);
+    fireEvent.change(await screen.findByRole('searchbox'), { target: { value: 'server' } });
+    fireEvent.click(await screen.findByRole('button', { name: /Synthetic CAO result/ }));
+    await screen.findByRole('alert');
+    if (status === 404) expect(screen.getByTestId('graph-canvas')).toBeVisible();
+    else expect(screen.queryByTestId('graph-canvas')).not.toBeInTheDocument();
+  });
+
+  it('clears loaded graph results on a new SOC session even in the same workspace', async () => {
+    serveReads();
+    render(<GraphExplorer />);
+    fireEvent.change(await screen.findByRole('searchbox'), { target: { value: 'before' } });
+    await screen.findByRole('button', { name: /Synthetic CAO result/ });
+    fireEvent(window, new Event(AUTH_SESSION_EVENT));
+    expect(await screen.findByRole('searchbox')).toHaveValue('');
+    expect(screen.queryByText(/Synthetic CAO result/)).not.toBeInTheDocument();
   });
 });

@@ -274,6 +274,7 @@ export async function request<T>(path: string, options: FetchOptions = {}): Prom
 // ─── Auth ────────────────────────────────────────────────────────────────────
 
 export const AUTH_TOKEN_KEY = 'aisoc.responder.accessToken';
+export const AUTH_SESSION_EVENT = 'aisoc:auth-session-changed';
 export const AUTH_REFRESH_KEY = 'aisoc.responder.refreshToken';
 export const AUTH_USER_KEY = 'aisoc.responder.user';
 export const SESSION_COOKIE = 'aisoc.session';
@@ -395,6 +396,7 @@ function persistAuth(tokens: TokenResponse, user: AuthUser): void {
   } catch {
     /* localStorage unavailable; ignore */
   }
+  window.dispatchEvent(new Event(AUTH_SESSION_EVENT));
 }
 
 export const authApi = {
@@ -463,6 +465,7 @@ export const authApi = {
     } catch {
       /* ignore */
     }
+    window.dispatchEvent(new Event(AUTH_SESSION_EVENT));
   },
 
   hasSelectedWorkspace(): boolean {
