@@ -14,7 +14,22 @@ from sqlalchemy import text
 from app.api.v1.deps import AuthUser
 from app.db.rls import TenantDBSession
 from app.services.tkg.binding import Binding
-from app.services.tkg.graph_gateway import KB, GraphError, GraphGateway, Operation, select_graph_binding
+from app.services.tkg.graph_gateway import (
+    KB,
+    EntityDetail,
+    EntitySearch,
+    Evidence,
+    GraphError,
+    GraphGateway,
+    History,
+    Neighborhood,
+    Ontology,
+    Operation,
+    Overview,
+    Proof,
+    ViolationProof,
+    select_graph_binding,
+)
 
 router = APIRouter(prefix="/tkg", tags=["tkg-graph"])
 NO_CACHE = {"Cache-Control": "private, no-store"}
@@ -178,51 +193,51 @@ async def binding_status(request: Request, access: Access) -> JSONResponse:
     return JSONResponse(result.model_dump(mode="json"), headers=NO_CACHE)
 
 
-@router.get("/kb")
+@router.get("/kb", response_model=KB)
 async def kb(request: Request, access: Access) -> JSONResponse:
     return await graph_read(request, access, Operation.KB)
 
 
-@router.get("/ontology")
+@router.get("/ontology", response_model=Ontology)
 async def ontology(request: Request, access: Access) -> JSONResponse:
     return await graph_read(request, access, Operation.ONTOLOGY)
 
 
-@router.get("/graph/overview")
+@router.get("/graph/overview", response_model=Overview)
 async def overview(request: Request, access: Access, query: Annotated[OverviewQuery, Query()]) -> JSONResponse:
     return await graph_read(request, access, Operation.OVERVIEW, query=query)
 
 
-@router.get("/graph/neighborhood")
+@router.get("/graph/neighborhood", response_model=Neighborhood)
 async def neighborhood(request: Request, access: Access, query: Annotated[NeighborhoodQuery, Query()]) -> JSONResponse:
     return await graph_read(request, access, Operation.NEIGHBORHOOD, query=query)
 
 
-@router.get("/entities")
+@router.get("/entities", response_model=EntitySearch)
 async def entities(request: Request, access: Access, query: Annotated[EntitySearchQuery, Query()]) -> JSONResponse:
     return await graph_read(request, access, Operation.SEARCH, query=query)
 
 
-@router.get("/entities/{entity_id}")
+@router.get("/entities/{entity_id}", response_model=EntityDetail)
 async def entity(request: Request, access: Access, entity_id: UUID, query: Annotated[KnowledgeTime, Query()]) -> JSONResponse:
     return await graph_read(request, access, Operation.ENTITY, entity_id, query)
 
 
-@router.get("/entities/{entity_id}/history")
+@router.get("/entities/{entity_id}/history", response_model=History)
 async def history(request: Request, access: Access, entity_id: UUID, query: Annotated[HistoryQuery, Query()]) -> JSONResponse:
     return await graph_read(request, access, Operation.HISTORY, entity_id, query)
 
 
-@router.get("/facts/{fact_id}/evidence")
+@router.get("/facts/{fact_id}/evidence", response_model=Evidence)
 async def evidence(request: Request, access: Access, fact_id: UUID) -> JSONResponse:
     return await graph_read(request, access, Operation.EVIDENCE, fact_id)
 
 
-@router.get("/derived/{derived_id}/proof")
+@router.get("/derived/{derived_id}/proof", response_model=Proof)
 async def derived(request: Request, access: Access, derived_id: UUID) -> JSONResponse:
     return await graph_read(request, access, Operation.DERIVED, derived_id)
 
 
-@router.get("/violations/{violation_id}/proof")
+@router.get("/violations/{violation_id}/proof", response_model=ViolationProof)
 async def violation(request: Request, access: Access, violation_id: UUID) -> JSONResponse:
     return await graph_read(request, access, Operation.VIOLATION, violation_id)

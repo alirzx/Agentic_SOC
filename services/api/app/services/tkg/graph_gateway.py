@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import structlog
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from .binding import Binding, BindingError, tls_context
 
@@ -45,12 +45,17 @@ def select_graph_binding(bindings: Sequence[tuple[Binding, bool]], selected: UUI
     return min(active, key=lambda binding: binding.id)
 
 
-class KB(BaseModel):
+class UpstreamShape(BaseModel):
+    # Extra fields belong to the versioned TKG response and pass through.
+    model_config = ConfigDict(extra="allow")
+
+
+class KB(UpstreamShape):
     id: UUID
     name: str
 
 
-class GraphNode(BaseModel):
+class GraphNode(UpstreamShape):
     id: UUID
     name: str
     degree: int
@@ -58,17 +63,24 @@ class GraphNode(BaseModel):
     shape: str
     type_key: str | None
     type_label: str | None
+    disambiguator: str | None = None
 
 
-class GraphEdge(BaseModel):
+class GraphEdge(UpstreamShape):
     id: UUID
     source: UUID
     target: UUID
     predicate: str | None
     label: str | None
+    blocked: bool = False
+    contested: bool = False
+    derived: bool = False
+    inferred: bool = False
+    holds_from: str | None = None
+    holds_to: str | None = None
 
 
-class Neighborhood(BaseModel):
+class Neighborhood(UpstreamShape):
     nodes: list[GraphNode]
     edges: list[GraphEdge]
 
@@ -78,38 +90,39 @@ class Overview(Neighborhood):
     total_edges: int
 
 
-class EntitySearch(BaseModel):
+class EntitySearch(UpstreamShape):
     entities: list[GraphNode]
     total: int
 
 
-class EntityDetail(BaseModel):
+class EntityDetail(UpstreamShape):
     entity: GraphNode
     facts: list[dict[str, Any]]
     names: list[dict[str, Any]]
     derived: list[dict[str, Any]]
     blocked: list[dict[str, Any]]
+    same_name: list[dict[str, Any]]
 
 
-class History(BaseModel):
+class History(UpstreamShape):
     events: list[dict[str, Any]]
     total: int
 
 
-class Ontology(BaseModel):
+class Ontology(UpstreamShape):
     entity_types: list[dict[str, Any]]
     relation_types: list[dict[str, Any]]
 
 
-class Evidence(BaseModel):
+class Evidence(UpstreamShape):
     evidence: list[dict[str, Any]]
 
 
-class Proof(BaseModel):
+class Proof(UpstreamShape):
     proof: dict[str, Any] | None
 
 
-class ViolationProof(BaseModel):
+class ViolationProof(UpstreamShape):
     steps: list[dict[str, Any]] | None
 
 
