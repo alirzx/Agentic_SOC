@@ -1,4 +1,4 @@
--- Run as the schema owner after 094, 095 and 098. Use existing role names.
+-- Run as the schema owner after 094, 095, 098 and (when deployed) 101. Use existing role names.
 -- Select renamed roles via aisoc.tkg_sync_role and aisoc.tkg_reconcile_role.
 BEGIN;
 
@@ -41,6 +41,18 @@ BEGIN
     EXECUTE format($sql$GRANT UPDATE (state,attempts,snapshot,payload,payload_hash,next_attempt,updated_at,error_code,
               receipt_id,receipt_status,receipt_delivery_state,receipt_accepted_at)
     ON tkg_alert_deliveries,tkg_knowledge_deliveries TO %1$I$sql$, sync_role, reconcile_role);
+    -- Migration 101 is additive. Older installations can still provision the
+    -- original roles before upgrading. Re-run this script after migration 101.
+    IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='workspace_tkg_bindings'::regclass
+               AND attname='normalizer_retry_after' AND NOT attisdropped) THEN
+        EXECUTE format($sql$GRANT UPDATE (normalizer_retry_after)
+            ON workspace_tkg_bindings TO %I$sql$, sync_role);
+        EXECUTE format($sql$GRANT UPDATE (normalizer_deferrals)
+            ON tkg_alert_deliveries,tkg_knowledge_deliveries TO %I$sql$, sync_role);
+        DROP POLICY IF EXISTS tkg_sync_normalizer_backoff ON workspace_tkg_bindings;
+        EXECUTE format($sql$CREATE POLICY tkg_sync_normalizer_backoff
+            ON workspace_tkg_bindings FOR UPDATE TO %I USING (enabled) WITH CHECK (enabled)$sql$, sync_role);
+    END IF;
     DROP POLICY IF EXISTS tkg_sync_deliveries ON tkg_alert_deliveries;
     EXECUTE format($sql$CREATE POLICY tkg_sync_deliveries ON tkg_alert_deliveries TO %1$I USING (true) WITH CHECK (true)$sql$, sync_role, reconcile_role);
     DROP POLICY IF EXISTS tkg_sync_derived ON tkg_knowledge_deliveries;

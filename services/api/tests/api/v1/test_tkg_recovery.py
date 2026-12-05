@@ -14,6 +14,7 @@ from app.services.tkg import recovery, worker
     ("absent", False, False, "eligible"), ("absent", False, True, "recovered"),
     ("accepted", True, True, "recovered"), ("absent", True, True, "conflicting"),
     ("conflict", False, True, "conflicting"), ("old_receiver", False, True, "conflicting"),
+    ("binding_changed", False, True, "conflicting"),
 ])
 async def test_selected_frozen_recovery(monkeypatch, remote, local, apply, expected):
     workspace, binding, delivery, record, receipt, kb, source = (uuid4() for _ in range(7))
@@ -23,7 +24,8 @@ async def test_selected_frozen_recovery(monkeypatch, remote, local, apply, expec
     scope = SimpleNamespace(kb_id=kb, source_id=source, source_system="splunk",
                             source_instance="fixture", tkg_tenant="qa", origin=lambda: "https://example.invalid",
                             credential=lambda role: "synthetic")
-    monkeypatch.setattr(recovery.Binding, "from_row", lambda *_: scope)
+    changed = SimpleNamespace(**{**vars(scope), "kb_id": uuid4()})
+    monkeypatch.setattr(recovery.Binding, "from_row", MagicMock(side_effect=[scope, changed if remote == "binding_changed" else scope]))
     conn = SimpleNamespace(fetchrow=AsyncMock(return_value=row), fetchval=AsyncMock(return_value=True),
                            execute=AsyncMock(return_value="UPDATE 1"), transaction=MagicMock(return_value=AsyncMock()))
     def respond(request):
@@ -33,13 +35,13 @@ async def test_selected_frozen_recovery(monkeypatch, remote, local, apply, expec
                   "canonical_event": {"tenant_id": "qa", "source_system": "splunk", "source_instance": "fixture",
                                       "source_record_id": str(record), "event_type": "security_alert"}}
         if remote != "old_receiver":
-            result["receipt_lookup"] = {"state": remote}
+            result["receipt_lookup"] = {"state": "absent" if remote == "binding_changed" else remote}
             if remote == "accepted":
                 result["receipt_lookup"]["receipt_id"] = str(receipt)
         return httpx.Response(200, json=result)
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         assert await recovery.recover(conn, http, workspace, binding, delivery, apply=apply, evidence="TEST-1") == expected
-    assert conn.fetchrow.await_args.args[1:] == (workspace, binding, delivery)
+    assert conn.fetchrow.await_args_list[0].args[1:] == (workspace, binding, delivery)
     if expected == "recovered":
         update, audit = conn.execute.await_args_list
         assert update.args[4] == ("pending_materialization" if remote == "accepted" else "retry_scheduled")
@@ -49,7 +51,7 @@ async def test_selected_frozen_recovery(monkeypatch, remote, local, apply, expec
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("code", "retry"), [("normalizer_import_failure", True), ("canonical_event_validation_failure", False),
+@pytest.mark.parametrize(("code", "retry"), [("normalizer_import_failure", True), ("canonical_event_validation_failure", True), ("normalizer_output_limit", False),
                                               ("untrusted value", True)])
 async def test_system_and_record_errors(code, retry):
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(503, json={"code": code}))) as client:

@@ -80,6 +80,22 @@ try {
   const migration = await read('services/api/migrations/099_tkg_triage_case_id_compatibility.sql');
   await run(migration);
   await run(migration);
+  await run(await read('services/api/migrations/100_tkg_source_observation_projection.sql'));
+  await run(await read('services/api/migrations/101_tkg_delivery_diagnostics.sql'));
+  await run(provisioning);
+  await run(provisioning);
+  // Exercise the new least-privilege grants as the actual sync role.
+  await run(`SET ROLE ${syncRole}`);
+  assert.equal(await scalar(`SELECT has_column_privilege(current_user,'workspace_tkg_bindings','normalizer_retry_after','UPDATE')`), true);
+  assert.equal(await scalar(`SELECT has_column_privilege(current_user,'workspace_tkg_bindings','enabled','UPDATE')`), false);
+  assert.equal(await scalar(`SELECT has_column_privilege(current_user,'tkg_alert_deliveries','normalizer_deferrals','UPDATE')`), true);
+  assert.equal(await scalar(`SELECT has_column_privilege(current_user,'tkg_knowledge_deliveries','normalizer_deferrals','UPDATE')`), true);
+  await run(`UPDATE workspace_tkg_bindings SET normalizer_retry_after=now()+interval '1 minute' WHERE id=${binding}`);
+  assert.equal(await scalar(`SELECT normalizer_retry_after IS NOT NULL FROM workspace_tkg_bindings WHERE id=${binding}`), true);
+  await run(`UPDATE workspace_tkg_bindings SET normalizer_retry_after=NULL WHERE id=${binding}`);
+  await run('RESET ROLE');
+  assert.equal(await scalar("SELECT has_column_privilege('aisoc_tkg_reconcile','workspace_tkg_bindings','normalizer_retry_after','UPDATE')"), false);
+  assert.equal(await scalar("SELECT has_column_privilege('aisoc_tkg_reconcile','tkg_alert_deliveries','normalizer_deferrals','UPDATE')"), false);
   assert.equal(await scalar('SELECT count(*)::int FROM alerts'), 2);
   assert.equal(await scalar(`SELECT case_id FROM alerts WHERE id=${alert}`), value(caseId));
   await run(`

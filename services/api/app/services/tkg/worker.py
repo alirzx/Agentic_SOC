@@ -27,8 +27,9 @@ NORMALIZER_RETRY_CODES = {"soc_normalizer_busy", "soc_normalizer_timeout"}
 NORMALIZER_SYSTEM_CODES = {
     "process_spawn_failure", "normalizer_import_failure", "normalizer_exit_failure",
     "normalizer_protocol_error", "normalizer_invalid_json",
+    "canonical_event_validation_failure",
 }
-NORMALIZER_DATA_CODES = {"normalizer_output_limit", "canonical_event_validation_failure"}
+NORMALIZER_DATA_CODES = {"normalizer_output_limit"}
 CLAIM = """
 SELECT d.id AS delivery, d.alert_row_id, d.snapshot, d.payload, d.attempts, d.normalizer_deferrals, b.*
 FROM tkg_alert_deliveries d JOIN workspace_tkg_bindings b
@@ -169,7 +170,7 @@ async def deliver(conn, http, settings=None, *, derived_lane=False):
         delivery = row["delivery"]
         binding = Binding.from_row(row, row["tenant_id"])
         try:
-            record_attempts = row["attempts"] - row.get("normalizer_deferrals", 0)
+            record_attempts = max(0, row["attempts"] - row.get("normalizer_deferrals", 0))
             if record_attempts >= settings.max_attempts:
                 raise RecordError("attempts_exhausted")
             payload = row["payload"]

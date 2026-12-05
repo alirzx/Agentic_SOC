@@ -31,7 +31,7 @@ def recovery_action(lookup, local_receipt):
 
 
 async def recover(conn, http, workspace, binding_id, delivery, *, apply, evidence):
-    # No lock spans HTTP. Recheck the frozen identity and enabled binding on apply.
+    # No lock spans HTTP. Recheck the frozen identity and full binding on apply.
     row = await conn.fetchrow("""
         SELECT b.*,d.id AS delivery,d.payload,d.payload_hash,d.alert_row_id,d.receipt_id,d.updated_at AS last_change
         FROM workspace_tkg_bindings b JOIN tkg_alert_deliveries d
@@ -44,7 +44,8 @@ async def recover(conn, http, workspace, binding_id, delivery, *, apply, evidenc
         return "conflicting"
     binding = Binding.from_row(row, workspace)
     url = f"{binding.origin()}/api/v1/sources/{binding.source_id}/soc/preview"
-    preview = await request_json(http, "POST", url, binding.credential("ingest"), row["payload"], receipt_lookup=True)
+    token = binding.credential("ingest")
+    preview = await request_json(http, "POST", url, token, row["payload"], receipt_lookup=True)
     validate_preview(preview, binding, row["alert_row_id"])
     action = recovery_action(preview.get("receipt_lookup"), row["receipt_id"])
     if action is None:
@@ -55,18 +56,22 @@ async def recover(conn, http, workspace, binding_id, delivery, *, apply, evidenc
         raise ValueError("verified incident reference required")
     state, receipt = action
     async with conn.transaction():
-        enabled = await conn.fetchval("""
-            SELECT enabled FROM workspace_tkg_bindings WHERE tenant_id=$1 AND id=$2 FOR SHARE
+        live = await conn.fetchrow("""
+            SELECT * FROM workspace_tkg_bindings WHERE tenant_id=$1 AND id=$2 FOR SHARE
         """, workspace, binding_id)
-        if not enabled:
+        if live is None:
+            return "conflicting"
+        current = Binding.from_row(live, workspace)
+        if current != binding or current.origin() != binding.origin() or current.credential("ingest") != token:
             return "conflicting"
         result = await conn.execute("""
             UPDATE tkg_alert_deliveries SET state=$4,receipt_id=$5,normalizer_deferrals=attempts,
                 error_code=NULL,next_attempt=now(),reconcile_after=now(),updated_at=now(),
                 receipt_accepted_at=CASE WHEN $5::uuid IS NULL THEN receipt_accepted_at ELSE COALESCE(receipt_accepted_at,now()) END
             WHERE tenant_id=$1 AND binding_id=$2 AND id=$3 AND state='quarantined' AND error_code='http_500'
-              AND payload_hash=$6 AND updated_at=$7 AND receipt_id IS NOT DISTINCT FROM $8::uuid""",
-            workspace, binding_id, delivery, state, receipt, row["payload_hash"], row["last_change"], row["receipt_id"])
+              AND payload_hash=$6 AND updated_at=$7 AND receipt_id IS NOT DISTINCT FROM $8::uuid
+              AND kb_id=$9 AND source_id=$10""",
+            workspace, binding_id, delivery, state, receipt, row["payload_hash"], row["last_change"], row["receipt_id"], binding.kb_id, binding.source_id)
         if result != "UPDATE 1":
             return "conflicting"
         await conn.execute("""
