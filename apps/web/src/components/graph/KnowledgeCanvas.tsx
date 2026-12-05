@@ -69,7 +69,8 @@ export function graphElements(graph: KnowledgeGraph): ElementDefinition[] {
 }
 
 export function layoutGraph(cy: Core) {
-  cy.layout({ name: 'cose', animate: false, fit: true, padding: 38, randomize: true, numIter: 400 }).run();
+  cy.layout({ name: 'cose', animate: false, fit: true, padding: 38, randomize: true,
+    numIter: 400, nodeDimensionsIncludeLabels: true }).run();
 }
 
 export function updateGraph(cy: Core, graph: KnowledgeGraph) {
@@ -127,8 +128,11 @@ export function KnowledgeCanvas({ graph, selected, selectedEdge, onNode, onEdge 
 
   const button = 'rounded px-3 py-1 hover:bg-surface-raised focus-visible:outline focus-visible:outline-2';
   return (
-    <div className={`relative flex-1 overflow-hidden rounded-xl border border-border-subtle bg-surface-raised ${expanded ? 'min-h-[70vh]' : 'min-h-[30rem]'}`}>
-      <div ref={host} className="absolute inset-0" aria-label="Interactive directed graph" />
+    <div className="relative flex-1 overflow-hidden rounded-xl border border-border-subtle bg-surface-raised"
+      style={{ minHeight: expanded ? 'max(30rem, 70vh)' : '30rem' }}>
+      <div className="absolute inset-0">
+        <div ref={host} className="h-full w-full" aria-label="Interactive directed graph" />
+      </div>
       <div className="absolute bottom-3 right-3 flex flex-wrap gap-1 rounded-lg border border-border-subtle bg-surface p-1 text-fg-primary shadow-sm">
         <button type="button" className={button} aria-label="Zoom out" onClick={() => {
           const cy = core.current; if (cy) cy.zoom({ level: cy.zoom() / 1.2, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } });

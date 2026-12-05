@@ -1,8 +1,17 @@
 import cytoscape from 'cytoscape';
-import { describe, expect, it } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 
+import { ThemeProvider } from '@/components/theme/ThemeProvider';
 import type { KnowledgeEdge, KnowledgeGraph } from '@/lib/tkgGraph';
-import { graphElements, graphStyles, highlightGraph, updateGraph } from './KnowledgeCanvas';
+import { graphElements, graphStyles, highlightGraph, updateGraph, KnowledgeCanvas } from './KnowledgeCanvas';
+
+vi.mock('cytoscape', async importOriginal => {
+  const { default: create } = await importOriginal<{ default: typeof cytoscape }>();
+  return { default: (options: cytoscape.CytoscapeOptions) => create(options.container
+    ? { ...options, container: undefined, headless: true, styleEnabled: true }
+    : options) };
+});
 
 function sample(count: number, fanout = 2): KnowledgeGraph {
   return {
@@ -23,6 +32,26 @@ function sample(count: number, fanout = 2): KnowledgeGraph {
 }
 
 describe('KnowledgeCanvas Cytoscape model', () => {
+  it('keeps canvas positioning outside the renderer host and supports the viewport controls', () => {
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+    const view = render(<ThemeProvider><KnowledgeCanvas graph={sample(8)} selected={null} selectedEdge={null}
+      onNode={vi.fn()} onEdge={vi.fn()} /></ThemeProvider>);
+    try {
+      const host = screen.getByLabelText('Interactive directed graph');
+      expect(host).toHaveClass('h-full', 'w-full');
+      expect(host.parentElement).toHaveClass('absolute', 'inset-0');
+      for (const name of ['Zoom in', 'Zoom out', 'Fit graph', 'Reset layout', 'Expand canvas']) {
+        fireEvent.click(screen.getByRole('button', { name }));
+      }
+      expect(screen.getByRole('button', { name: 'Reduce canvas' })).toHaveAttribute('aria-pressed', 'true');
+      fireEvent.click(screen.getByRole('button', { name: 'Reduce canvas' }));
+      expect(screen.getByRole('button', { name: 'Expand canvas' })).toHaveAttribute('aria-pressed', 'false');
+    } finally {
+      view.unmount();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps canonical element IDs, parallel edges, full labels and safe fallbacks', () => {
     const fixture = sample(10);
     fixture.edges.push({ ...fixture.edges[0], id: 'outside', target: 'missing' });

@@ -222,7 +222,7 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
       </div>}
     </section>}
     {selectedProof && !historical && <section aria-label="Evidence and proof" className="space-y-2 border-t border-border-subtle pt-3">
-      <h3 className="text-sm font-semibold">{selectedProof.label}</h3>
+      <h3 className="text-sm font-semibold">{selectedEdge ? (selectedProof.kind === 'facts' ? 'Evidence' : 'Proof') : selectedProof.label}</h3>
       {evidence.isLoading && <p role="status" className="text-sm">Loading evidence…</p>}
       {evidence.error && <p role="alert" className="text-sm">{errorText(evidence.error)}</p>}
       {evidenceRows && <EvidenceList evidence={evidenceRows} />}
