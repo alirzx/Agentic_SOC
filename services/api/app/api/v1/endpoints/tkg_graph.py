@@ -187,7 +187,7 @@ async def binding_status(request: Request, access: Access) -> JSONResponse:
         else:
             result.enabled = True
             result.state = "available"
-            result.knowledge_base = KB.model_validate(kb)
+            result.knowledge_base = KB(id=kb["id"], name=kb["name"])
             result.access = "read"
             result.refresh_seconds = access.settings.refresh_seconds
     return JSONResponse(result.model_dump(mode="json"), headers=NO_CACHE)
