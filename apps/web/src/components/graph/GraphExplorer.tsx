@@ -109,7 +109,7 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
   const history = useSWR(entity && historyOpen ? ['tkg-history', entity, page] : null,
     () => read<GraphHistory>(`/entities/${entity}/history`, { page, per: PAGE }));
   const selectedProof = proof ?? (selectedEdge ? {
-    kind: selectedEdge.derived ? 'derived' as const : 'facts' as const,
+    kind: selectedEdge.blocked ? 'violations' as const : selectedEdge.derived ? 'derived' as const : 'facts' as const,
     id: selectedEdge.id,
     label: selectedEdge.label ?? selectedEdge.predicate ?? 'Relationship',
   } : null);

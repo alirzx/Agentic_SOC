@@ -106,17 +106,17 @@ read -r SOC_BASE
 read -r SOC_EMAIL
 read -rs SOC_PASSWORD
 printf '\n'
-SOC_LOGIN=$(jq -n --arg email "$SOC_EMAIL" --arg password "$SOC_PASSWORD" '{email:$email,password:$password}' |
+SOC_LOGIN=$(printf '%s' "$SOC_PASSWORD" | jq -Rs --arg email "$SOC_EMAIL" '{email:$email,password:.}' |
   curl -fsS "$SOC_BASE/api/v1/auth/login" -H 'Content-Type: application/json' --data-binary @- | jq -r .access_token)
 unset SOC_PASSWORD
 
 select_workspace() {
   SOC_ACCESS=$(jq -n --arg workspace "$WORKSPACE" '{tenant_id:$workspace}' |
-    curl -fsS "$SOC_BASE/api/v1/auth/select-workspace" -H "Authorization: Bearer $SOC_LOGIN" \
+    curl -fsS "$SOC_BASE/api/v1/auth/select-workspace" --header @<(printf "Authorization: Bearer %s\n" "$SOC_LOGIN") \
       -H 'Content-Type: application/json' --data-binary @- | jq -r .access_token)
 }
 graph() {
-  curl -fsS "$SOC_BASE/api/v1/tkg$1" -H "Authorization: Bearer $SOC_ACCESS" -H "X-Tenant-Id: $WORKSPACE"
+  curl -fsS "$SOC_BASE/api/v1/tkg$1" --header @<(printf "Authorization: Bearer %s\n" "$SOC_ACCESS") -H "X-Tenant-Id: $WORKSPACE"
 }
 read -r WORKSPACE
 select_workspace

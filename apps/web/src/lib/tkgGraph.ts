@@ -27,6 +27,7 @@ export interface KnowledgeEdge {
   label: string | null;
   derived: boolean;
   contested?: boolean;
+  blocked?: boolean;
 }
 
 export interface KnowledgeGraph {
