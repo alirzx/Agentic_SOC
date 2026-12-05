@@ -447,14 +447,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # dependencies have been touched at this point (DB, Redis,
     # Neo4j, schedulers); the load balancer can route traffic
     # to this pod safely now.
+    from app.services.tkg.graph_gateway import GraphGateway
+
+    app.state.tkg_graph_gateway = GraphGateway()
     app.state.mark_ready()
 
-    yield
-
-    # Phase 2.6 — flip /readyz to 503 the instant we begin
-    # shutdown, so the orchestrator drains in-flight requests
-    # without sending us new ones.
-    app.state.mark_not_ready()
+    try:
+        yield
+    finally:
+        app.state.mark_not_ready()
+        await app.state.tkg_graph_gateway.close()
 
     logger.info("AiSOC API shutting down")
     if oauth_refresh_task is not None and not oauth_refresh_task.done():
