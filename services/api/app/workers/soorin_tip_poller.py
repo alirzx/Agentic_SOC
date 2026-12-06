@@ -84,7 +84,7 @@ async def poll_once(
         logger.info("soorin_tip.skip reason=no_api_key")
         return {"skipped": True, "reason": "no_api_key"}
 
-    redis = aioredis.from_url(settings.REDIS_URL, decode_responses=False)
+    redis = aioredis.from_url(str(settings.REDIS_URL), decode_responses=False)
     client = SoorinTipClient(
         base_url=settings.SOORIN_TIP_URL,
         api_key=settings.SOORIN_TIP_API_KEY,
