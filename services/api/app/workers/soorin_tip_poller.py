@@ -15,7 +15,7 @@ from typing import Any
 from uuid import UUID
 
 import redis.asyncio as aioredis
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import select
 
 from app.api.v1.dev_auth import DEMO_TENANT_ID
 from app.core.config import settings
@@ -99,7 +99,7 @@ async def poll_once(
             resume=True,
         )
     finally:
-        await redis.close()
+        await redis.aclose()
 
     if not iocs:
         logger.info("soorin_tip.empty", **{k: v for k, v in fetch_stats.items() if k != "cursor"})
@@ -123,43 +123,49 @@ async def poll_once(
                     "description": raw.get("description"),
                     "x_opencti_score": raw.get("x_opencti_score"),
                     "indicator_types": raw.get("indicator_types") or [],
+                    "revoked": bool(raw.get("revoked")),
                 }
-                stmt = (
-                    pg_insert(ThreatIntelIOC)
-                    .values(
-                        tenant_id=tenant_id,
-                        ioc_type=pg_type,
-                        value=value,
-                        confidence=max(0, min(100, confidence)),
-                        severity=_severity(confidence),
-                        tlp=tlp,
-                        tags=tags or None,
-                        source="soorin-tip",
-                        source_ref=str(raw.get("source_ref") or "")[:500] or None,
-                        first_seen=first_seen,
-                        last_seen=last_seen,
-                        is_active=True,
-                        false_positive=False,
-                        context=ctx,
+                existing = (
+                    await db.execute(
+                        select(ThreatIntelIOC).where(
+                            ThreatIntelIOC.tenant_id == tenant_id,
+                            ThreatIntelIOC.ioc_type == pg_type,
+                            ThreatIntelIOC.value == value,
+                        )
                     )
-                    .on_conflict_do_update(
-                        index_elements=["tenant_id", "ioc_type", "value"],
-                        set_={
-                            "confidence": max(0, min(100, confidence)),
-                            "severity": _severity(confidence),
-                            "tlp": tlp,
-                            "tags": tags or None,
-                            "source": "soorin-tip",
-                            "source_ref": str(raw.get("source_ref") or "")[:500] or None,
-                            "last_seen": last_seen,
-                            "is_active": True,
-                            "context": ctx,
-                            "updated_at": datetime.now(UTC),
-                        },
+                ).scalar_one_or_none()
+                if existing is None:
+                    db.add(
+                        ThreatIntelIOC(
+                            tenant_id=tenant_id,
+                            ioc_type=pg_type,
+                            value=value,
+                            confidence=max(0, min(100, confidence)),
+                            severity=_severity(confidence),
+                            tlp=tlp,
+                            tags=tags or None,
+                            source="soorin-tip",
+                            source_ref=str(raw.get("source_ref") or "")[:500] or None,
+                            first_seen=first_seen,
+                            last_seen=last_seen,
+                            is_active=True,
+                            false_positive=False,
+                            context=ctx,
+                        )
                     )
-                )
-                await db.execute(stmt)
+                else:
+                    existing.confidence = max(0, min(100, confidence))
+                    existing.severity = _severity(confidence)
+                    existing.tlp = tlp
+                    existing.tags = tags or None
+                    existing.source = "soorin-tip"
+                    existing.source_ref = str(raw.get("source_ref") or "")[:500] or None
+                    existing.last_seen = last_seen
+                    existing.is_active = True
+                    existing.context = ctx
                 upserted += 1
+                if upserted % 200 == 0:
+                    await db.commit()
         await db.commit()
 
     stats = {"fetched": len(iocs), "upserted": upserted, "tenants": len(tenants), **fetch_stats}
