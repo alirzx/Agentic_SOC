@@ -644,7 +644,7 @@ def _as_str_values(raw: Any) -> tuple[str, ...]:
                 value = str(candidate).strip()
         elif item is not None:
             value = str(item).strip()
-        if not value or value.lower() in {"none", "null", "-", "0.0.0.0"}:
+        if not value or value.lower() in {"none", "null", "-", "unknown", "n/a", "0.0.0.0"}:
             continue
         key = value.lower()
         if key in seen:
