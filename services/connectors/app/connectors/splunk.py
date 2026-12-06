@@ -174,8 +174,19 @@ _MISSION_CONTROL_PIPELINE = r"""
 | fields - _phase
 | eval macro_definitions=coalesce(macro_definitions, "[]")
 | eval event_epoch=strptime(json_extract(rule_specific_json, "firstTime"), "%Y-%m-%dT%H:%M:%S")
-| eval event_time_source=if(isnotnull(event_epoch), "first_event", "alert_time_fallback")
+| eval _has_net_entity=if(
+    isnotnull(json_extract(rule_specific_json, "src"))
+    OR isnotnull(json_extract(rule_specific_json, "src_ip"))
+    OR isnotnull(json_extract(rule_specific_json, "dest"))
+    OR isnotnull(json_extract(rule_specific_json, "dest_ip"))
+    OR isnotnull(json_extract(rule_specific_json, "client_ip")),
+    "1", "0")
+| eval event_time_source=case(
+    isnotnull(event_epoch), "first_event",
+    _has_net_entity="1" AND isnotnull(_time), "first_event",
+    true(), "alert_time_fallback")
 | eval event_epoch=coalesce(event_epoch, _time)
+| fields - _has_net_entity
 | eval _wday=strftime(event_epoch, "%A"), _hour=tonumber(strftime(event_epoch, "%H"))
 | eval is_business_hours=case(
     event_time_source!="first_event", "unknown",
@@ -1540,7 +1551,14 @@ class SplunkConnector(BaseConnector):
 
     @staticmethod
     def _event_datetime(row: dict[str, Any]) -> tuple[float | None, str]:
-        """Event time + where it came from (first event vs alert-time fallback)."""
+        """Event time + where it came from (first event vs alert-time fallback).
+
+        Prefer ``firstTime`` from the contributing event. When that is missing
+        but the notable still carries network/entity fields (``src`` /
+        ``src_ip`` / ``dest`` / …), treat ``_time`` / ``info_min_time`` as a
+        real first-event stamp — WAF and web-attack notables routinely omit
+        ``firstTime`` while embedding attacker IPs in rule-specific fields.
+        """
         first_time = _first_scalar(row.get("firstTime"))
         if isinstance(first_time, str) and first_time.strip():
             for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S"):
@@ -1551,6 +1569,34 @@ class SplunkConnector(BaseConnector):
                     return parsed.timestamp(), "first_event"
                 except ValueError:
                     continue
+
+        event_epoch = _epoch(row.get("event_epoch"))
+        if event_epoch is not None:
+            return event_epoch, "first_event"
+
+        info_min = _epoch(row.get("info_min_time"))
+        entity_keys = (
+            "src",
+            "src_ip",
+            "srcip",
+            "dest",
+            "dest_ip",
+            "dst",
+            "dst_ip",
+            "client_ip",
+            "saddr",
+            "daddr",
+            "source_ip",
+            "destination_ip",
+        )
+        has_entity = any(
+            _first_scalar(row.get(key)) not in (None, "") for key in entity_keys
+        )
+        if has_entity:
+            for candidate in (info_min, _epoch(row.get("_time"))):
+                if candidate is not None:
+                    return candidate, "first_event"
+
         return _epoch(row.get("_time")), "alert_time_fallback"
 
     def _build_llm_payload(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -1592,6 +1638,31 @@ class SplunkConnector(BaseConnector):
         if event_host is None:
             caveats.append("event_host_unavailable")
 
+        # Promote network entities out of alert_fields so Tier-2 pivot,
+        # correlation extract, and the investigation rail see top-level IPs
+        # without re-walking nested Splunk rule-specific JSON.
+        src_ip = _scalar_text(
+            alert_fields.get("src_ip")
+            or alert_fields.get("src")
+            or alert_fields.get("srcip")
+            or alert_fields.get("client_ip")
+            or alert_fields.get("saddr")
+            or alert_fields.get("source_ip")
+            or row.get("src_ip")
+            or row.get("src")
+        )
+        dest_ip = _scalar_text(
+            alert_fields.get("dest_ip")
+            or alert_fields.get("dest")
+            or alert_fields.get("dst_ip")
+            or alert_fields.get("dst")
+            or alert_fields.get("daddr")
+            or alert_fields.get("destination_ip")
+            or row.get("dest_ip")
+            or row.get("dest")
+        )
+        entity = _scalar_text(row.get("entity")) or event_host or dest_ip or src_ip
+
         return {
             "alert_id": _first_scalar(
                 row.get("source_guid") or row.get("source_event_id") or row.get("notable_id")
@@ -1608,8 +1679,11 @@ class SplunkConnector(BaseConnector):
             "risk_object_type": row.get("risk_object_type"),
             # host is index/search-head metadata on ES notable rows. Prefer the
             # actual event host without falling back to it for that field.
-            "entity": _scalar_text(row.get("entity")) or event_host,
-            "entity_type": row.get("entity_type"),
+            "entity": entity,
+            "entity_type": row.get("entity_type")
+            or ("ip" if entity and entity in {src_ip, dest_ip} else None),
+            "src_ip": src_ip,
+            "dest_ip": dest_ip,
             "detection_type": row.get("detection_type"),
             "security_domain": row.get("orig_security_domain") or row.get("security_domain"),
             "investigation_type": row.get("investigation_type"),

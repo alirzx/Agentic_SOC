@@ -248,6 +248,28 @@ def test_payload_builder_marks_what_it_could_not_recover():
     assert "simple_query_projection" in caveats
 
 
+def test_event_datetime_promotes_network_notable_without_first_time():
+    """WAF/web notables often omit firstTime but carry attacker src IPs."""
+    conn = _conn(query_mode="simple")
+    epoch, source = conn._event_datetime(
+        {"_time": "1764725375.0", "src": "78.38.153.140", "dest": "172.16.10.20"}
+    )
+    assert epoch is not None
+    assert source == "first_event"
+
+
+def test_payload_builder_surfaces_src_dest_at_top_level():
+    conn = _conn(query_mode="simple")
+    row = dict(_SIMPLE_ROW)
+    row.pop("firstTime", None)
+    row["src"] = "78.38.153.140"
+    row["dest"] = "10.0.0.5"
+    payload = conn._build_llm_payload(row)
+    assert payload["src_ip"] == "78.38.153.140"
+    assert payload["dest_ip"] == "10.0.0.5"
+    assert payload["event_time_source"] == "first_event"
+
+
 def test_payload_builder_recovers_rule_spl_and_macros_when_available():
     conn = _conn(query_mode="simple")
     row = dict(_SIMPLE_ROW)

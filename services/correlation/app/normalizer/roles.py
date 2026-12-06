@@ -39,6 +39,9 @@ _BUILTIN_RULES: tuple[tuple[str, str], ...] = (
     (r"msi rollback", "privilege_escalation:msi"),
     (r"powershell 4104|script block", "execution:powershell"),
     (r"risk threshold|risk - ", "aggregation:risk"),
+    (r"webshell|sql.?injection|path.?traversal|cross[\-_ ]?site|xss|"
+     r"command.?injection|spring4shell|web[_ \-]?attack|owasp|waf",
+     "initial_access:web"),
 )
 
 #: Techniques are a fallback when the rule name is unfamiliar (custom rules,

@@ -58,6 +58,35 @@ def test_alert_time_fallback_cannot_seed_a_case():
     )
 
 
+def test_web_network_alert_time_fallback_may_seed_when_enabled():
+    web = Observation(
+        key="k",
+        alert_ids=["a"],
+        time_quality="alert_time_fallback",
+        rule_names=["Soorin-Web-SQL Injection Attempts"],
+    )
+    assert (
+        case_skip_reason(
+            canonical=["a", "b"],
+            claimed=["a", "b"],
+            members=[web],
+            min_alerts=2,
+            allow_web_network_alert_time=True,
+        )
+        is None
+    )
+    assert (
+        case_skip_reason(
+            canonical=["a", "b"],
+            claimed=["a", "b"],
+            members=[web],
+            min_alerts=2,
+            allow_web_network_alert_time=False,
+        )
+        == "alert_time_fallback"
+    )
+
+
 def test_knob_can_be_lowered_for_one_alert_campaigns():
     # Explicit opt-in for corpora where a campaign genuinely is one alert.
     assert reason(canonical=["a"], claimed=["a"], min_alerts=1) is None

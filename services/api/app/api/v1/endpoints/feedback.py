@@ -146,6 +146,17 @@ async def submit_alert_override(
             updated_at=now,
         )
     )
+    # Soft-dedup occurrences cannot be claimed by correlation — push TP /
+    # escalate onto the canonical winner and clear its no_case lock.
+    from app.services.canonical_disposition import propagate_tp_to_canonical
+
+    await propagate_tp_to_canonical(
+        db,
+        tenant_id=user.tenant_id,
+        alert_id=alert_uuid,
+        disposition=corrected,
+        funnel_stage=next_stage,
+    )
     await db.commit()
 
     # Persist into institutional memory.

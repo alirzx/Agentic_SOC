@@ -249,13 +249,41 @@ def build_llm_payload(alert: Alert, rule_details: dict[str, Any] | None = None) 
     # Timestamps
     alert_epoch: float | None = alert.created_at.timestamp() if alert.created_at else None
     event_epoch: float | None = alert.event_time.timestamp() if alert.event_time else None
-    event_source = "first_event" if alert.event_time else "alert_time_fallback"
 
     # Alert fields (non-metadata)
     alert_fields = {
         k: v for k, v in raw.items()
         if v not in (None, "") and not _ALERT_FIELD_SKIP_RE.match(str(k))
     }
+
+    src_ip = _first(
+        alert_fields.get("src_ip")
+        or alert_fields.get("src")
+        or alert_fields.get("srcip")
+        or alert_fields.get("client_ip")
+        or alert_fields.get("saddr")
+        or raw.get("src_ip")
+        or raw.get("src")
+    )
+    dest_ip = _first(
+        alert_fields.get("dest_ip")
+        or alert_fields.get("dest")
+        or alert_fields.get("dst_ip")
+        or alert_fields.get("dst")
+        or alert_fields.get("daddr")
+        or raw.get("dest_ip")
+        or raw.get("dest")
+    )
+    # Web/WAF notables often lack a dedicated event_time column but still
+    # carry attacker IPs — treat created/_time as first_event in that case so
+    # correlation can seed a case.
+    if event_epoch is not None:
+        event_source = "first_event"
+    elif src_ip or dest_ip:
+        event_epoch = alert_epoch
+        event_source = "first_event"
+    else:
+        event_source = "alert_time_fallback"
 
     annotations = _annotations_from_raw(alert)
 
@@ -304,8 +332,17 @@ def build_llm_payload(alert: Alert, rule_details: dict[str, Any] | None = None) 
         "risk_score": risk_score,
         "risk_object": _first(raw.get("risk_object") or raw.get("entity")),
         "risk_object_type": _first(raw.get("risk_object_type") or raw.get("entity_type")),
-        "entity": _first(raw.get("entity") or raw.get("dvc") or raw.get("dest") or (alert.affected_hosts or [None])[0]),
-        "entity_type": _first(raw.get("entity_type")),
+        "entity": _first(
+            raw.get("entity")
+            or raw.get("dvc")
+            or dest_ip
+            or src_ip
+            or (alert.affected_hosts or [None])[0]
+        ),
+        "entity_type": _first(raw.get("entity_type"))
+        or ("ip" if (src_ip or dest_ip) else None),
+        "src_ip": src_ip,
+        "dest_ip": dest_ip,
         "detection_type": _first(raw.get("detection_type")),
         "security_domain": _first(raw.get("orig_security_domain") or raw.get("security_domain")),
         "investigation_type": _first(raw.get("investigation_type")),

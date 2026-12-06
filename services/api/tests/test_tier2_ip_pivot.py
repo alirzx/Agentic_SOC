@@ -70,3 +70,19 @@ def test_extract_affected_ips_as_fallback_src():
     )
     ips = extract_alert_ips(alert)
     assert ips.src_ips == ["10.1.2.3"]
+
+
+def test_extract_walks_nested_alert_fields():
+    """Splunk web notables nest attacker IPs under llm_payload.alert_fields."""
+    alert = SimpleNamespace(
+        affected_ips=[],
+        llm_payload={
+            "alert_fields": {"src": "78.38.153.140", "dest": "172.16.10.20"},
+        },
+        raw_event={},
+        enrichment_data={},
+        iocs=[],
+    )
+    ips = extract_alert_ips(alert)
+    assert ips.src_ips == ["78.38.153.140"]
+    assert ips.dest_ips == ["172.16.10.20"]

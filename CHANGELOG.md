@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Web/network alerts can seed cases without `firstTime`.** Splunk notables
+  for WAF / web-attack rules often omit `firstTime` while still carrying
+  attacker `src`/`dest` IPs. Correlation now allows those families to seed a
+  case on `alert_time_fallback` (`AISOC_CORRELATION_ALLOW_ALERT_TIME_SEED_WEB`,
+  default on). The connector and API enrichment promote nested
+  `alert_fields` IPs to top-level `src_ip`/`dest_ip`, stamp
+  `event_time_source=first_event` when network entities are present, and
+  Tier-2 walks `alert_fields`. Analyst TP/escalate on a soft-dedup occurrence
+  propagates to the canonical winner and clears its `no_case` lock.
+
 ### Added
 
 - **Rule identity registry for correlation.** Migrations `090`/`091` add

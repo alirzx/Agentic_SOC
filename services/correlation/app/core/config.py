@@ -49,6 +49,16 @@ class Settings(BaseSettings):
     #: holding exactly one alert. Lower it to 1 only for corpora where a
     #: campaign genuinely is one alert repeated.
     min_case_alerts: int = Field(default=2, alias="AISOC_CORRELATION_MIN_CASE_ALERTS")
+    #: When true, web/network-style detections may seed a case even if every
+    #: member only has ``alert_time_fallback`` time quality. Splunk notables
+    #: for WAF / web-attack rules often lack ``firstTime`` while still carrying
+    #: real attacker IPs; refusing them produced silent "no case" for SOC-
+    #: confirmed waves. L2/L3 scoring still forfeits context points on
+    #: fallback — only the case-seed gate is relaxed.
+    allow_alert_time_seed_for_web_network: bool = Field(
+        default=True,
+        alias="AISOC_CORRELATION_ALLOW_ALERT_TIME_SEED_WEB",
+    )
     normalizer_version: str = Field(default="2.0.0", alias="AISOC_CORRELATION_NORMALIZER_VERSION")
 
     # Graph (optional — the engine degrades to Postgres + in-memory)

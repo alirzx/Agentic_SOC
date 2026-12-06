@@ -270,6 +270,17 @@ async def apply_redisposition(
     result = await db.execute(
         update(Alert).where(Alert.tenant_id == tenant_id, Alert.id.in_(alert_ids)).values(disposition=new_disposition, updated_at=now)
     )
+    # Propagate TP-class redispositions onto soft-dedup canonical winners so
+    # correlation can claim them on the next cycle.
+    from app.services.canonical_disposition import propagate_tp_to_canonical
+
+    for aid in alert_ids:
+        await propagate_tp_to_canonical(
+            db,
+            tenant_id=tenant_id,
+            alert_id=aid,
+            disposition=new_disposition,
+        )
     await db.commit()
     rowcount = result.rowcount or 0
     logger.info(

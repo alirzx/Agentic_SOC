@@ -191,9 +191,13 @@ def extract_alert_ips(alert: Any) -> ExtractedIps:
     for blob in (_get("llm_payload"), _get("raw_event"), _get("enrichment_data")):
         if isinstance(blob, dict):
             _walk_dict_ips(blob, src, dest, seen_s, seen_d)
-            nested = blob.get("raw_event") or blob.get("raw_data") or blob.get("event")
-            if isinstance(nested, dict):
-                _walk_dict_ips(nested, src, dest, seen_s, seen_d)
+            # Splunk notables nest attacker/victim IPs under alert_fields /
+            # rule-specific JSON — walk those too so Tier-2 is not blind when
+            # top-level src_ip/dest_ip were never promoted.
+            for nested_key in ("alert_fields", "raw_event", "raw_data", "event", "rule_specific"):
+                nested = blob.get(nested_key)
+                if isinstance(nested, dict):
+                    _walk_dict_ips(nested, src, dest, seen_s, seen_d)
 
     for ioc in _get("iocs") or []:
         if not isinstance(ioc, dict):

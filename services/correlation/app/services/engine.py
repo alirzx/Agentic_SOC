@@ -19,11 +19,16 @@ Cycle outline
 An alert with ``time_quality='alert_time_fallback'`` cannot seed a case and
 contributes no L2/L3 (doc §3.3) — it may still be *linked* as evidence to a
 case seeded by an alert with a real event time.
+
+Exception (configurable): web/network-style rule names may seed a case on
+alert-time alone when ``AISOC_CORRELATION_ALLOW_ALERT_TIME_SEED_WEB`` is on
+(default). Context L2/L3 points are still forfeited for fallback members.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
@@ -75,12 +80,46 @@ def _short_window(first: datetime | None, last: datetime | None) -> str:
         return f"{first.strftime('%Y-%m-%d %H:%M')} → {last.strftime('%H:%M')}"
     return f"{first.strftime('%Y-%m-%d %H:%M')} → {last.strftime('%Y-%m-%d %H:%M')}"
 
+#: Rule-name patterns that are event-backed even when Splunk only stamps
+#: notable ``_time`` (no ``firstTime``). Used solely for the case-seed gate.
+_WEB_NETWORK_SEED_RE = re.compile(
+    r"(?:"
+    r"web[_ \-]?attack|webshell|sql.?injection|path.?traversal|"
+    r"cross[\-_ ]?site|xss|command.?injection|spring4shell|"
+    r"owasp|waf|http.?scan|network.?scan|web.?app|"
+    r"remote.?code.?execution|rce|directory.?traversal|"
+    r"file.?upload|lfi|rfi|ssrf|xxe"
+    r")",
+    re.IGNORECASE,
+)
+
+_WEB_NETWORK_ROLE_PREFIXES = (
+    "command_and_control",
+    "exfiltration",
+    "supply_chain",
+    "initial_access",
+)
+
+
+def members_allow_alert_time_seed(members: Sequence[Observation]) -> bool:
+    """True when the component is a web/network-style detection cluster."""
+    for obs in members:
+        for name in obs.rule_names:
+            if name and _WEB_NETWORK_SEED_RE.search(name):
+                return True
+        role = (obs.role or "").strip().lower()
+        if any(role.startswith(prefix) for prefix in _WEB_NETWORK_ROLE_PREFIXES):
+            return True
+    return False
+
+
 def case_skip_reason(
     *,
     canonical: Sequence[str],
     claimed: Sequence[str],
     members: Sequence[Observation],
     min_alerts: int,
+    allow_web_network_alert_time: bool | None = None,
 ) -> str | None:
     """Why this component must not open a case (``None`` when it may).
 
@@ -99,8 +138,16 @@ def case_skip_reason(
     if len(canonical) < min_alerts:
         return "below_min_case_alerts"
     # A case must be seeded by at least one observation with a real event time
-    # (doc §3.3).
+    # (doc §3.3), unless the cluster is a web/network wave and the operator
+    # opted into alert-time seeding for those families.
     if not any(o.time_quality_ok for o in members):
+        allow = (
+            settings.allow_alert_time_seed_for_web_network
+            if allow_web_network_alert_time is None
+            else allow_web_network_alert_time
+        )
+        if allow and members_allow_alert_time_seed(members):
+            return None
         return "alert_time_fallback"
     return None
 
