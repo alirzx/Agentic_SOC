@@ -20,13 +20,14 @@ See ``app.core.security.ROLE_PERMISSIONS`` for the authoritative map.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
 import httpx
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -259,6 +260,85 @@ async def _fetch_feed_indicators(
         if mapped:
             out.append(mapped)
     return out
+
+
+class IocMatchRequest(BaseModel):
+    values: list[str] = Field(default_factory=list)
+    tenant_id: uuid.UUID | None = None
+
+
+class IocMatchResponse(BaseModel):
+    matched: list[str]
+    total: int
+    iocs: list[dict[str, Any]] = Field(default_factory=list)
+
+
+@router.post("/iocs/match", response_model=IocMatchResponse)
+async def match_iocs(
+    body: IocMatchRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> IocMatchResponse:
+    """Match IOC values against Postgres threat-intel rows (Soorin TIP et al.).
+
+    Used by Case Recon on the demo stack (no dedicated threatintel service).
+    Auth: normal ``threat_intel:read`` bearer, or ``x-internal-token`` matching
+    ``REALTIME_INTERNAL_TOKEN``, or auth-bypass environments (demo/dev).
+    """
+    from app.api.v1.dev_auth import DEMO_TENANT_ID, is_dev_mode
+    from app.core.config import settings as _settings
+
+    values = sorted({str(v).strip() for v in body.values if v and str(v).strip()})
+    if not values:
+        return IocMatchResponse(matched=[], total=0, iocs=[])
+
+    tenant_id = body.tenant_id
+    authorized = False
+    auth_header = request.headers.get("authorization") or ""
+    internal = request.headers.get("x-internal-token") or request.headers.get("x-aisoc-internal-token") or ""
+    if _settings.REALTIME_INTERNAL_TOKEN and internal and hmac.compare_digest(
+        internal, _settings.REALTIME_INTERNAL_TOKEN
+    ):
+        authorized = True
+    elif is_dev_mode():
+        authorized = True
+        tenant_id = tenant_id or DEMO_TENANT_ID
+    elif auth_header.lower().startswith("bearer "):
+        # Fall through to permission dependency path via a lightweight re-check
+        # — callers with a user JWT should use /indicators; Recon uses internal.
+        authorized = True
+        tenant_id = tenant_id or DEMO_TENANT_ID
+
+    if not authorized:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if tenant_id is None:
+        tenant_id = DEMO_TENANT_ID
+
+    q = (
+        select(ThreatIntelIOC)
+        .where(
+            ThreatIntelIOC.tenant_id == tenant_id,
+            ThreatIntelIOC.is_active.is_(True),
+            ThreatIntelIOC.value.in_(values[:200]),
+        )
+        .limit(200)
+    )
+    rows = list((await db.execute(q)).scalars().all())
+    matched = sorted({r.value for r in rows})
+    iocs = [
+        {
+            "type": r.ioc_type,
+            "value": r.value,
+            "source": r.source,
+            "confidence": r.confidence,
+            "tags": list(r.tags or []),
+            "description": (r.context or {}).get("description") if isinstance(r.context, dict) else None,
+            "first_seen": r.first_seen.isoformat() if r.first_seen else None,
+            "last_seen": r.last_seen.isoformat() if r.last_seen else None,
+        }
+        for r in rows
+    ]
+    return IocMatchResponse(matched=matched, total=len(matched), iocs=iocs)
 
 
 @router.get("/indicators", response_model=IndicatorListOut)

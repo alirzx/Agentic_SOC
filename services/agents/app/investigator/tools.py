@@ -69,11 +69,44 @@ async def enrich_ioc(ioc_value: str, ioc_type: str) -> dict[str, Any]:
     return result
 
 
-async def match_threatintel_iocs(values: list[str]) -> dict[str, Any]:
-    """Bulk-match IOC values against the threatintel OpenSearch store."""
+async def match_threatintel_iocs(
+    values: list[str],
+    *,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Bulk-match IOC values against ingested Threat Intel.
+
+    Prefers the API Postgres match path (demo stack), then falls back to the
+    dedicated threatintel OpenSearch service when present.
+    """
     cleaned = [str(v).strip() for v in values if v and str(v).strip()]
     if not cleaned:
         return {"matched": [], "total": 0, "iocs": []}
+
+    payload: dict[str, Any] = {"values": cleaned}
+    if tenant_id:
+        payload["tenant_id"] = tenant_id
+    headers: dict[str, str] = {}
+    internal = os.getenv("REALTIME_INTERNAL_TOKEN") or os.getenv("INTERNAL_TOKEN") or ""
+    if internal:
+        headers["x-internal-token"] = internal
+
+    # 1) API (works on docker-compose.demo.yml)
+    try:
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            resp = await client.post(
+                f"{_API_URL}/api/v1/threat-intel/iocs/match",
+                json=payload,
+                headers=headers,
+            )
+            if resp.status_code < 400:
+                body = resp.json()
+                if isinstance(body, dict):
+                    return body
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("api_ti_match_unavailable", error=str(exc))
+
+    # 2) Dedicated threatintel service (full stack)
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
             resp = await client.post(

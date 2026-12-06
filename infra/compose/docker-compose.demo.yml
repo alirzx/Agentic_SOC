@@ -210,6 +210,14 @@ services:
       # Shared Fernet key with the connectors service (vault encrypt/decrypt).
       AISOC_CREDENTIAL_KEY: ${AISOC_CREDENTIAL_KEY:-tchVA6r43RGw2KPHtiwB3iKVd_pxWyp10XZTFgyOWOI=}
       AISOC_CREDENTIAL_KEY_ROTATION_FROM: ${AISOC_CREDENTIAL_KEY_ROTATION_FROM:-}
+      # Soorin TIP → Postgres (Threat Intel UI + Recon IOC match). Key from .env only.
+      SOORIN_TIP_URL: ${SOORIN_TIP_URL:-http://192.168.0.62:8888/api/license/feed/indicator/}
+      SOORIN_TIP_API_KEY: ${SOORIN_TIP_API_KEY:-}
+      SOORIN_TIP_POLL_INTERVAL: ${SOORIN_TIP_POLL_INTERVAL:-86400}
+      SOORIN_TIP_BACKFILL_DAYS: ${SOORIN_TIP_BACKFILL_DAYS:-90}
+      SOORIN_TIP_MAX_PAGES_PER_RUN: ${SOORIN_TIP_MAX_PAGES_PER_RUN:-10000}
+      SOORIN_TIP_WORKER_ENABLED: ${SOORIN_TIP_WORKER_ENABLED:-true}
+      AISOC_THREATINTEL_URL: ${AISOC_THREATINTEL_URL:-http://threatintel:8005}
     networks:
       - aisoc-demo
     restart: unless-stopped
@@ -247,8 +255,11 @@ services:
       DATABASE_URL: postgresql+asyncpg://aisoc:aisoc_dev_secret@postgres:5432/aisoc
       REDIS_URL: redis://:redis_dev_secret@redis:6379/4
       CORE_API_URL: http://api:8000
+      API_SERVICE_URL: http://api:8000
+      AISOC_THREATINTEL_URL: ${AISOC_THREATINTEL_URL:-http://threatintel:8005}
       REALTIME_URL: ${REALTIME_URL:-http://realtime:4000}
       INTERNAL_TOKEN: ${REALTIME_INTERNAL_TOKEN:-}
+      REALTIME_INTERNAL_TOKEN: ${REALTIME_INTERNAL_TOKEN:-}
       AISOC_INVESTIGATION_DEADLINE_SECONDS: ${AISOC_INVESTIGATION_DEADLINE_SECONDS:-}
       AISOC_INVESTIGATION_RECON_SECONDS: ${AISOC_INVESTIGATION_RECON_SECONDS:-}
       AISOC_INVESTIGATION_FORENSIC_SECONDS: ${AISOC_INVESTIGATION_FORENSIC_SECONDS:-}
