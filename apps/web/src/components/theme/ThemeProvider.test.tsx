@@ -66,15 +66,17 @@ describe('ThemeProvider', () => {
     });
     expect(result.current.preference).toBe('light');
     expect(result.current.resolved).toBe('light');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
   });
 
-  it('hydrates from localStorage when set', () => {
-    window.localStorage.setItem(THEME_STORAGE_KEY, 'light');
+  it.each(['light', 'dark'])('hydrates the saved %s preference', theme => {
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
     const { result } = renderHook(() => useTheme(), {
       wrapper: ({ children }) => <ThemeProvider>{children}</ThemeProvider>,
     });
-    expect(result.current.preference).toBe('light');
-    expect(result.current.resolved).toBe('light');
+    expect(result.current.preference).toBe(theme);
+    expect(result.current.resolved).toBe(theme);
+    expect(document.documentElement.getAttribute('data-theme')).toBe(theme);
   });
 
   it('resolves "system" against prefers-color-scheme', () => {

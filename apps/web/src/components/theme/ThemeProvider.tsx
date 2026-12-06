@@ -69,6 +69,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     const next = resolvePreference(stored);
     setPreferenceState(stored);
     setResolved(next);
+    applyTheme(stored, next);
 
     // Reconcile with the server-stored preference (cached from last /me call)
     // so users get their theme preference on new devices/browsers after login.

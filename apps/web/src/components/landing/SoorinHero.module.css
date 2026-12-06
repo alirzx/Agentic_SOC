@@ -1,0 +1,124 @@
+.hero {
+  height: 100dvh;
+  background: #fff;
+  color: #121724;
+}
+
+.darkBackground,
+.darkLogo,
+.darkCta {
+  display: none;
+}
+
+.foreground {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 125dvh;
+  width: 125%;
+  transform: scale(0.8);
+}
+
+:global([data-theme='dark']) .hero {
+  background: #121724;
+  color: #fff;
+}
+
+:global([data-theme='dark']) .lightBackground,
+:global([data-theme='dark']) .lightLogo,
+:global([data-theme='dark']) .lightCta {
+  display: none;
+}
+
+:global([data-theme='dark']) .darkBackground,
+:global([data-theme='dark']) .darkLogo,
+:global([data-theme='dark']) .darkCta {
+  display: block;
+}
+
+:global([data-theme='dark']) .brand {
+  height: 64px;
+  width: 171px;
+  padding: 0;
+  background: transparent !important;
+}
+
+:global([data-theme='dark']) .login {
+  height: 48px;
+  gap: 8px;
+  padding: 0 30px;
+  color: #121724;
+  font-size: 16px;
+}
+
+:global([data-theme='dark']) .login svg {
+  height: 20px;
+  width: 20px;
+}
+
+:global([data-theme='dark']) .headline,
+:global([data-theme='dark']) .subcopy {
+  color: #fff;
+}
+
+:global([data-theme='dark']) .emphasis {
+  color: #6af8e7;
+}
+
+:global([data-theme='dark']) .cta {
+  outline-color: #6af8e7;
+}
+
+@media (min-width: 1024px) {
+  .content {
+    transform: translateY(-48px);
+  }
+
+  .headline {
+    font-size: 76px;
+  }
+
+  .subcopy {
+    margin-top: 28px;
+    font-size: 21px;
+  }
+}
+
+@media (max-width: 639px) {
+  :global([data-theme='dark']) .brand {
+    width: 145px;
+    height: auto;
+  }
+
+  :global([data-theme='dark']) .login {
+    padding: 0 20px;
+  }
+}
+
+@media (max-height: 600px) {
+  .header {
+    height: 80px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+
+  .content {
+    padding-bottom: 20px;
+    transform: none;
+  }
+
+  .hero .headline {
+    font-size: clamp(32px, 6dvh, 52px);
+  }
+
+  .hero .subcopy {
+    margin-top: 12px;
+    font-size: 16px;
+    line-height: 1.45;
+  }
+
+  .hero .cta {
+    height: 50px;
+    margin-top: 20px;
+  }
+}
