@@ -514,8 +514,14 @@ async def compute_attack_chain(
 
 class PostgresAttackChainLoader:
     """Production loader. Selects directly off ``alerts`` using its
-    JSONB entity columns. Tenant scoping is enforced by RLS on the
-    session — we still pass ``tenant_id`` for index hits.
+    JSONB entity columns **and** Splunk ``llm_payload`` surfaces.
+
+    Many connector rows land with empty ``affected_*`` while the attacker
+    IP / host still sits under ``llm_payload.src_ip`` /
+    ``llm_payload.alert_fields.src``. Without reading those, the seed's
+    entity frontier is empty and every Attack Chain tab renders
+    "No attack chain yet". Tenant scoping is enforced by RLS — we still
+    pass ``tenant_id`` for index hits.
     """
 
     def __init__(self, db: Any) -> None:
@@ -557,15 +563,40 @@ class PostgresAttackChainLoader:
 
         # JSONB overlap probes. Use the ``?|`` operator so an alert
         # matches if *any* element in the JSONB array intersects the
-        # candidate list — single index lookup, no UNNEST.
+        # candidate list — single index lookup, no UNNEST. Also probe
+        # llm_payload top-level + alert_fields so Splunk web notables
+        # with empty affected_* still join the chain.
         clauses = []
         if users:
-            clauses.append(text("alerts.affected_users ?| :u").bindparams(u=users))
+            clauses.append(
+                or_(
+                    text("alerts.affected_users ?| :u").bindparams(u=users),
+                    text("COALESCE(alerts.llm_payload->>'entity','') = ANY(:u2)").bindparams(u2=users),
+                    text(
+                        "COALESCE(alerts.llm_payload->'alert_fields'->>'user','') = ANY(:u3)"
+                    ).bindparams(u3=users),
+                )
+            )
         if hosts:
             clauses.append(
                 or_(
                     text("alerts.affected_hosts ?| :h").bindparams(h=hosts),
                     text("alerts.affected_ips ?| :h2").bindparams(h2=hosts),
+                    text("COALESCE(alerts.llm_payload->>'src_ip','') = ANY(:h3)").bindparams(h3=hosts),
+                    text("COALESCE(alerts.llm_payload->>'dest_ip','') = ANY(:h4)").bindparams(h4=hosts),
+                    text("COALESCE(alerts.llm_payload->>'entity','') = ANY(:h5)").bindparams(h5=hosts),
+                    text(
+                        "COALESCE(alerts.llm_payload->'alert_fields'->>'src','') = ANY(:h6)"
+                    ).bindparams(h6=hosts),
+                    text(
+                        "COALESCE(alerts.llm_payload->'alert_fields'->>'dest','') = ANY(:h7)"
+                    ).bindparams(h7=hosts),
+                    text(
+                        "COALESCE(alerts.llm_payload->'alert_fields'->>'src_ip','') = ANY(:h8)"
+                    ).bindparams(h8=hosts),
+                    text(
+                        "COALESCE(alerts.llm_payload->'alert_fields'->>'dest_ip','') = ANY(:h9)"
+                    ).bindparams(h9=hosts),
                 )
             )
         if assets:
@@ -594,18 +625,115 @@ class PostgresAttackChainLoader:
         return [_row_to_candidate(row) for row in rows]
 
 
+def _as_str_values(raw: Any) -> tuple[str, ...]:
+    """Normalise JSONB entity lists that may be strings or ``{value:…}`` maps."""
+    if not raw:
+        return ()
+    if isinstance(raw, (str, bytes)):
+        text = str(raw).strip()
+        return (text,) if text else ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        value: str | None = None
+        if isinstance(item, str):
+            value = item.strip()
+        elif isinstance(item, dict):
+            candidate = item.get("value") or item.get("ip") or item.get("host") or item.get("user")
+            if candidate is not None:
+                value = str(candidate).strip()
+        elif item is not None:
+            value = str(item).strip()
+        if not value or value.lower() in {"none", "null", "-", "0.0.0.0"}:
+            continue
+        key = value.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(value)
+    return tuple(out)
+
+
+def _looks_like_ip(value: str) -> bool:
+    """Cheap IPv4/IPv6-ish gate — good enough to keep hostnames out of ips."""
+    return any(ch.isdigit() for ch in value) and ("." in value or ":" in value)
+
+
+def _llm_payload_entities(payload: Any) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Pull (ips, hosts, users) from ``llm_payload`` / nested ``alert_fields``.
+
+    Splunk web/WAF notables routinely omit ``affected_*`` while still
+    carrying attacker ``src`` / ``dest`` under alert_fields. Harvesting
+    here is what lets Attack Chain seed a frontier for those rows.
+    """
+    if not isinstance(payload, dict):
+        return (), (), ()
+    fields = payload.get("alert_fields") if isinstance(payload.get("alert_fields"), dict) else {}
+
+    def _pick(*keys: str) -> list[str]:
+        values: list[str] = []
+        for key in keys:
+            for blob in (payload, fields):
+                raw = blob.get(key) if isinstance(blob, dict) else None
+                if raw in (None, "", []):
+                    continue
+                values.extend(_as_str_values([raw] if not isinstance(raw, (list, tuple)) else raw))
+        return values
+
+    ips = _pick("src_ip", "dest_ip", "srcip", "dst_ip", "client_ip", "source_ip", "destination_ip")
+    hosts = _pick("host", "dest_host", "src_host", "hostname", "dvc")
+    # Bare ``src`` / ``dest`` / ``entity`` are IPs on web notables, hostnames elsewhere.
+    for value in _pick("src", "dest", "dst", "saddr", "daddr", "entity"):
+        if _looks_like_ip(value):
+            ips.append(value)
+        else:
+            hosts.append(value)
+    users = _pick("user", "username", "src_user", "dest_user", "account")
+
+    def _uniq(seq: list[str]) -> tuple[str, ...]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in seq:
+            key = item.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(item)
+        return tuple(out)
+
+    return _uniq(ips), _uniq(hosts), _uniq(users)
+
+
 def _row_to_candidate(row: Any) -> CandidateAlert:
+    users = _as_str_values(getattr(row, "affected_users", None))
+    hosts = _as_str_values(getattr(row, "affected_hosts", None))
+    ips = _as_str_values(getattr(row, "affected_ips", None))
+    assets = _as_str_values(getattr(row, "affected_assets", None))
+
+    payload = getattr(row, "llm_payload", None)
+    llm_ips, llm_hosts, llm_users = _llm_payload_entities(payload)
+    if llm_ips:
+        ips = tuple(dict.fromkeys([*ips, *llm_ips]))
+    if llm_hosts:
+        hosts = tuple(dict.fromkeys([*hosts, *llm_hosts]))
+    if llm_users:
+        users = tuple(dict.fromkeys([*users, *llm_users]))
+
+    event_time = getattr(row, "event_time", None) or getattr(row, "created_at", None)
+    if event_time is None:
+        event_time = datetime.now(UTC)
+
     return CandidateAlert(
         id=row.id,
         tenant_id=row.tenant_id,
         title=row.title,
         severity=row.severity or "info",
-        event_time=row.event_time,
+        event_time=event_time,
         mitre_techniques=tuple(row.mitre_techniques or ()),
-        affected_users=tuple(row.affected_users or ()),
-        affected_hosts=tuple(row.affected_hosts or ()),
-        affected_ips=tuple(row.affected_ips or ()),
-        affected_assets=tuple(row.affected_assets or ()),
+        affected_users=users,
+        affected_hosts=hosts,
+        affected_ips=ips,
+        affected_assets=assets,
         connector_type=row.connector_type,
         source_event_ids=tuple(row.source_event_ids or ()),
     )

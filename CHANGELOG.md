@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Attack Chain empty for Splunk web notables.** The timeline BFS only read
+  `affected_*` JSONB columns, which stay `[]` when attacker IPs live under
+  `llm_payload.src_ip` / `alert_fields.src`. The loader now harvests those
+  surfaces for the seed frontier and candidate SQL, so case Attack Chain
+  tabs populate for shared-IP campaigns.
 - **Web/network alerts can seed cases without `firstTime`.** Splunk notables
   for WAF / web-attack rules often omit `firstTime` while still carrying
   attacker `src`/`dest` IPs. Correlation now allows those families to seed a

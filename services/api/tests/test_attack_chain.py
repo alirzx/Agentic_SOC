@@ -37,7 +37,9 @@ from app.services.attack_chain import (
     CandidateAlert,
     _chain_signature,
     _distance_score,
+    _llm_payload_entities,
     _risk_overlap,
+    _row_to_candidate,
     _temporal_score,
     compute_attack_chain,
     score_candidate,
@@ -448,3 +450,39 @@ def test_chain_signature_helper_pure_seed_only_chain() -> None:
     when the chain is empty (seed-only)."""
     sig = _chain_signature(SEED_ID, [])
     assert re.fullmatch(r"[0-9a-f]{32}", sig), sig
+
+
+def test_llm_payload_entities_harvest_splunk_web_src() -> None:
+    """WAF notables keep attacker IP under alert_fields.src, not affected_ips."""
+    ips, hosts, users = _llm_payload_entities(
+        {
+            "src_ip": "78.38.153.140",
+            "alert_fields": {"src": "78.38.153.140", "dest": "172.16.10.20", "user": "admin"},
+        }
+    )
+    assert "78.38.153.140" in ips
+    assert "172.16.10.20" in ips
+    assert "admin" in users
+    assert hosts == ()
+
+
+def test_row_to_candidate_fills_empty_affected_from_llm_payload() -> None:
+    class _Row:
+        id = uuid.uuid4()
+        tenant_id = TENANT
+        title = "Soorin-Web-SQL Injection Attempts"
+        severity = "high"
+        event_time = T0
+        mitre_techniques = []
+        affected_users = []
+        affected_hosts = []
+        affected_ips = []
+        affected_assets = []
+        connector_type = "splunk"
+        source_event_ids = []
+        llm_payload = {"alert_fields": {"src": "78.38.153.140", "dest": "10.0.0.5"}}
+
+    cand = _row_to_candidate(_Row())
+    assert "78.38.153.140" in cand.affected_ips
+    assert "10.0.0.5" in cand.affected_ips
+    assert ("Endpoint", "78.38.153.140") in cand.entities()
