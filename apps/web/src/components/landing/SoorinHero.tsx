@@ -49,21 +49,11 @@ export function SoorinHero() {
             style={{ backgroundColor: "#121724" }}
             className={`${styles.brand} inline-flex h-[68px] items-center rounded-full pl-3 pr-1 transition hover:opacity-90 sm:pr-1`}
           >
-            <Image
-              src="/landing-hero-logo-dark.svg"
-              alt=""
-              aria-hidden="true"
-              width={171}
-              height={64}
-              className={`${styles.darkLogo} h-auto w-full`}
-            />
-            <span className={styles.lightLogo}>
-              <span className="sm:hidden">
-                <BrandWordmark height={24} textClassName="text-[#ffffff]" />
-              </span>
-              <span className="hidden sm:inline">
-                <BrandWordmark height={34} textClassName="text-[#ffffff]" />
-              </span>
+            <span className="sm:hidden">
+              <BrandWordmark height={24} textClassName="text-[#ffffff]" />
+            </span>
+            <span className="hidden sm:inline">
+              <BrandWordmark height={34} textClassName="text-[#ffffff]" />
             </span>
           </Link>
 
