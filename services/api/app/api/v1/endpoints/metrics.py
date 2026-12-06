@@ -251,12 +251,15 @@ async def get_dashboard_metrics(
         )
     )
 
-    # MTTR for the dashboard tile: average resolved-alert duration over last 7d
+    # MTTR for the dashboard tile: average resolved-alert duration over last 7d.
+    # Only rows with resolved_at >= created_at — inverted timestamps (seed /
+    # re-ingest quirks) would otherwise drag the mean below zero.
     mttr_dashboard_q = await db.scalar(
         select(func.avg(func.extract("epoch", Alert.resolved_at - Alert.created_at) / 3600)).where(
             and_(
                 Alert.tenant_id == tenant_id,
                 Alert.resolved_at.isnot(None),
+                Alert.resolved_at >= Alert.created_at,
                 Alert.created_at >= week_start,
             )
         )
@@ -270,7 +273,8 @@ async def get_dashboard_metrics(
         medium=medium_q or 0,
         low=low_q or 0,
         resolvedToday=resolved_today_q or 0,
-        mttr=round(float(mttr_dashboard_q or 0.0), 2),
+        # Value is hours (UI formats to h/m). Never report a negative mean.
+        mttr=round(max(0.0, float(mttr_dashboard_q or 0.0)), 2),
     )
 
     # ── Case counts ───────────────────────────────────────────────────────────
@@ -478,11 +482,12 @@ async def get_soc_metrics(
             and_(
                 Alert.tenant_id == tenant_id,
                 Alert.resolved_at.isnot(None),
+                Alert.resolved_at >= Alert.created_at,
                 Alert.created_at >= week_start,
             )
         )
     )
-    mttr_hours = float(mttr_q or 0.0)
+    mttr_hours = max(0.0, float(mttr_q or 0.0))
 
     # ── MTTC (Mean Time to Contain) ───────────────────────────────────────────
     # For confirmed true-positive alerts only — proxy for "incident contained".
@@ -492,6 +497,7 @@ async def get_soc_metrics(
             and_(
                 Alert.tenant_id == tenant_id,
                 Alert.resolved_at.isnot(None),
+                Alert.resolved_at >= Alert.created_at,
                 Alert.disposition == "true_positive",
                 Alert.created_at >= week_start,
             )

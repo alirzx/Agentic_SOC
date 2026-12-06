@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import uuid
 from datetime import UTC, datetime
@@ -1057,6 +1058,104 @@ async def reset_connector_failure_counters(
     await db.commit()
     await db.refresh(connector)
     return _build_connector_response(connector)
+
+
+def _agents_service_url(path: str) -> str:
+    base = (
+        os.getenv("AGENTS_SERVICE_URL")
+        or os.getenv("AGENTS_API_URL")
+        or getattr(settings, "AGENTS_SERVICE_URL", None)
+        or "http://agents:8084"
+    )
+    return f"{str(base).rstrip('/')}{path}"
+
+
+@router.get("/{connector_id}/siem-inventory")
+async def get_siem_inventory(
+    connector_id: uuid.UUID,
+    current_user: Annotated[AuthUser, Depends(require_permission("connectors:read"))],
+    db: DBSession,
+) -> dict[str, Any]:
+    """Return the latest summarised Splunk SIEM catalogue for this connector."""
+    result = await db.execute(
+        select(Connector).where(
+            Connector.id == connector_id,
+            Connector.tenant_id == current_user.tenant_id,
+        )
+    )
+    connector = result.scalar_one_or_none()
+    if connector is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Connector not found")
+    if str(connector.connector_type).lower() != "splunk":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Not a Splunk connector")
+
+    from sqlalchemy import text as sa_text
+
+    row = (
+        await db.execute(
+            sa_text(
+                """
+                SELECT inventory, status, error, refreshed_at
+                  FROM splunk_siem_inventory
+                 WHERE tenant_id = :tenant_id AND connector_id = :connector_id
+                """
+            ).bindparams(tenant_id=current_user.tenant_id, connector_id=connector_id)
+        )
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No SIEM inventory yet")
+    return {
+        "connector_id": str(connector_id),
+        "tenant_id": str(current_user.tenant_id),
+        "status": row.status,
+        "error": row.error,
+        "refreshed_at": row.refreshed_at.isoformat() if row.refreshed_at else None,
+        "inventory": row.inventory,
+    }
+
+
+@router.post("/{connector_id}/siem-inventory/refresh", status_code=status.HTTP_200_OK)
+async def refresh_siem_inventory(
+    connector_id: uuid.UUID,
+    current_user: Annotated[AuthUser, Depends(require_permission("connectors:write"))],
+    db: DBSession,
+) -> dict[str, Any]:
+    """Trigger a Splunk structure discovery cycle for this connector (via agents)."""
+    result = await db.execute(
+        select(Connector).where(
+            Connector.id == connector_id,
+            Connector.tenant_id == current_user.tenant_id,
+        )
+    )
+    connector = result.scalar_one_or_none()
+    if connector is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Connector not found")
+    if str(connector.connector_type).lower() != "splunk":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Not a Splunk connector")
+    if not connector.is_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="connector is disabled; enable it before refreshing SIEM inventory",
+        )
+
+    url = _agents_service_url("/api/v1/siem-inventory/refresh")
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
+            resp = await client.post(url, json={"connector_id": str(connector_id)})
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="agents service is unavailable; cannot refresh SIEM inventory",
+        ) from exc
+    if resp.status_code >= 400:
+        detail: Any
+        try:
+            detail = resp.json().get("detail", resp.text)
+        except ValueError:
+            detail = resp.text
+        raise HTTPException(status_code=resp.status_code, detail=detail)
+    body = resp.json() if resp.content else {"ok": True}
+    return {"ok": True, "connector_id": str(connector_id), "refresh": body}
 
 
 @router.post("/{connector_id}/poll", status_code=status.HTTP_200_OK)

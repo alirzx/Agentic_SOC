@@ -110,9 +110,28 @@ async def run_llm_investigation(
         playbook_section = ""
         if soc_playbook_guidance:
             playbook_section = f"SOC analyst playbook guidance:\n{soc_playbook_guidance}\n"
+        catalogue_section = ""
+        catalogue_text = context.metadata.get("siem_catalogue")
+        if isinstance(catalogue_text, str) and catalogue_text.strip():
+            catalogue_section = f"{catalogue_text.strip()}\n"
+        elif "siem_catalogue" not in context.metadata:
+            # Lazy-load once per investigation from the weekly Splunk inventory.
+            try:
+                from app.integrations.splunk.inventory import (
+                    load_inventory,
+                    summarize_inventory_for_prompt,
+                )
+
+                inv = await load_inventory(tenant_id=context.tenant_id)
+                catalogue_text = summarize_inventory_for_prompt(inv)
+                context.metadata["siem_catalogue"] = catalogue_text
+                catalogue_section = f"{catalogue_text}\n"
+            except Exception:  # noqa: BLE001 — catalogue is advisory
+                context.metadata["siem_catalogue"] = ""
         user_content = (
             f"Objective: {sanitize_text(context.objective or '')}\n"
             f"Allow-listed tools: {', '.join(tool_names)}\n"
+            f"{catalogue_section}"
             f"{playbook_section}"
             f"{_state_summary(state, collected_evidence)}\n"
             "Respond with JSON only."

@@ -187,6 +187,14 @@ const EMPTY_METRICS: DashboardMetrics = {
 
 // ─── Metric Card ──────────────────────────────────────────────────────────────
 
+/** API returns MTTR in hours; never show a negative duration. */
+function formatMttrHours(hours: number): string {
+  const h = Number.isFinite(hours) ? Math.max(0, hours) : 0;
+  if (h < 1) return `${Math.round(h * 60)}m`;
+  if (h < 48) return `${h.toFixed(1)}h`;
+  return `${(h / 24).toFixed(1)}d`;
+}
+
 interface MetricCardProps {
   label: string;
   value: string | number;
@@ -476,7 +484,7 @@ export function DashboardView() {
           />
           <MetricCard
             label="MTTR"
-            value={`${metrics.alerts.mttr}m`}
+            value={formatMttrHours(metrics.alerts.mttr)}
             sub="Mean time to resolve"
             accent="violet"
             trend={{ value: -8, label: 'vs last week' }}

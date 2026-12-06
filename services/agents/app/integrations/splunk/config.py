@@ -67,7 +67,8 @@ def load_splunk_config() -> SplunkConfig:
         verify_ssl=_bool_env("SPLUNK_VERIFY_SSL", True),
         timeout_seconds=_float_env("SPLUNK_TIMEOUT_SECONDS", 30.0),
         max_events_per_query=_int_env("SPLUNK_MAX_EVENTS_PER_QUERY", 100),
-        max_query_window_minutes=_int_env("SPLUNK_MAX_QUERY_WINDOW_MINUTES", 60),
+        # Case Investigate needs multi-hour pivots; 24h default (was 60m).
+        max_query_window_minutes=_int_env("SPLUNK_MAX_QUERY_WINDOW_MINUTES", 1440),
         max_query_length=_int_env("SPLUNK_MAX_QUERY_LENGTH", 2000),
         poll_interval_seconds=_float_env("SPLUNK_POLL_INTERVAL_SECONDS", 0.5),
         max_poll_seconds=_float_env("SPLUNK_MAX_POLL_SECONDS", 30.0),

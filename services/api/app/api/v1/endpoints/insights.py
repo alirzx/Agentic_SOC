@@ -183,10 +183,13 @@ async def _mean_hours(
         Alert.created_at < end,
         start_col.isnot(None),
         end_col.isnot(None),
+        # Drop inverted clocks (resolved/first_seen before created) so means
+        # cannot go negative and poison the dashboard tile.
+        end_col >= start_col,
     ]
     filters.extend(extra_filters)
     result = await db.scalar(select(func.avg(func.extract("epoch", end_col - start_col) / 3600)).where(and_(*filters)))
-    return round(float(result or 0.0), 2)
+    return round(max(0.0, float(result or 0.0)), 2)
 
 
 async def _count(db, model, tenant_id: uuid.UUID, start: datetime, end: datetime, *extra) -> int:

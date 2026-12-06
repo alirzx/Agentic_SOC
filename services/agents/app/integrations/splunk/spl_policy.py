@@ -6,6 +6,9 @@ import re
 
 from .errors import SplunkQueryValidationError
 
+# Write / admin / lateral-execution commands stay blocked for live investigate.
+# ``inputlookup`` and ``| rest`` are inventory-only (see inventory_policy.py);
+# Case Investigate reads the weekly catalogue instead of re-running them.
 _DANGEROUS_COMMANDS = (
     "| delete",
     "| collect",

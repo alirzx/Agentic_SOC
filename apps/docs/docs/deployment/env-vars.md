@@ -192,6 +192,12 @@ Source: [`services/agents/app/`](https://github.com/SoorinSecurity/Agentic_SOC/t
 | `AGENTIC_SOC_AUTO_RESPONSE` | `false` | Ignored while shadow mode is on (tool layer still dry-runs). Do not enable in production. |
 | `AGENTIC_SOC_MAX_CONCURRENT_RUNS` | `10` | Semaphore + queue for in-flight shadow investigations. Excess work waits; it is never silently dropped. |
 | `AGENTIC_SOC_TIMEOUT_SECONDS` | `120` | Wall-clock timeout around `SocOrchestrator.run`. Expiry stores status `timeout`. |
+| `AISOC_SPLUNK_INVENTORY_CRON` | `15 3 * * 0` | Weekly cron (UTC) for Splunk SIEM structure discovery (`tstats` / `fieldsummary` / `sai_asset_lookup`). |
+| `AISOC_SPLUNK_INVENTORY_DISABLE` | off | Set `1` to skip the inventory scheduler. |
+| `AISOC_SIEM_MAX_SPL_PER_RUN` | `3` | Max LLM-proposed Splunk searches per Case Investigate. |
+| `AISOC_INVESTIGATION_SIEM_SECONDS` | `300` | Stage timeout for the `siem_investigate` graph node. |
+| `SPLUNK_MAX_QUERY_WINDOW_MINUTES` | `1440` | Max relative `earliest` window for live `splunk_search` (24h). |
+| `SPLUNK_ENABLED` | `false` | Enable env-credential Splunk client used by runtime `splunk_search` (Case path prefers connector vault creds via inventory / evidence tooling). |
 
 ---
 

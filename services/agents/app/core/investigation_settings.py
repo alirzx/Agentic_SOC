@@ -11,6 +11,7 @@ class InvestigationSettings(BaseSettings):
 
     deadline_seconds: float = Field(900, ge=30, le=1800)
     recon_seconds: float = Field(420, ge=5, le=900)
+    siem_seconds: float = Field(300, ge=5, le=600)
     forensic_seconds: float = Field(240, ge=5, le=600)
     responder_seconds: float = Field(240, ge=5, le=600)
     report_writer_seconds: float = Field(240, ge=5, le=600)

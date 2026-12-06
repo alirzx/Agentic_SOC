@@ -1173,7 +1173,7 @@ function InvestigationPanel({
       <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-700/60 bg-slate-900/30 py-16 text-center">
         <p className="text-sm font-medium text-slate-300">Agent investigation</p>
         <p className="mt-1 max-w-md text-xs text-slate-500">
-          Use &ldquo;Investigate with agent&rdquo; in the header to run the recon, forensic, and responder agents on this case.
+          Use &ldquo;Investigate with agent&rdquo; in the header to run recon, SIEM SPL investigate, forensic, and responder agents on this case.
         </p>
       </div>
     );

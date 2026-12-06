@@ -80,8 +80,25 @@ const KIND_TONE: Record<string, string> = {
 };
 
 /** Friendly label for the kind chip. */
-function kindLabel(kind: string): string {
+function kindLabel(kind: string, payload?: Record<string, unknown> | null): string {
+  if (kind.toLowerCase() === 'tool_call') {
+    const tool = payload?.tool;
+    if (typeof tool === 'string' && tool.trim()) {
+      return tool.trim();
+    }
+  }
   return kind.replace(/_/g, ' ');
+}
+
+function isSplunkToolPayload(payload: Record<string, unknown> | null | undefined): boolean {
+  if (!payload) return false;
+  const tool = payload.tool;
+  if (typeof tool === 'string' && tool.toLowerCase().includes('splunk')) return true;
+  const args = payload.args;
+  if (args && typeof args === 'object' && args !== null && 'query' in args) {
+    return tool === 'splunk_search' || typeof (args as { query?: unknown }).query === 'string';
+  }
+  return false;
 }
 
 function chipClass(kind: string): string {
@@ -676,7 +693,7 @@ function TimelineRow({
                 chipClass(event.kind),
               )}
             >
-              {kindLabel(event.kind)}
+              {kindLabel(event.kind, event.payload)}
             </span>
             {event.agent && (
               <span className="text-[11px] font-semibold text-slate-300">
@@ -695,6 +712,11 @@ function TimelineRow({
           <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-slate-400">
             {event.summary || <span className="text-slate-600 italic">(no summary)</span>}
           </p>
+          {isSplunkToolPayload(event.payload) && (
+            <p className="mt-1 truncate font-mono text-[10px] text-cyan-400/80">
+              {String((event.payload?.args as { query?: string } | undefined)?.query || '').slice(0, 120)}
+            </p>
+          )}
         </div>
       </button>
     </li>
@@ -754,7 +776,7 @@ function ExplainPanel({ runId, step }: { runId: string; step: number }) {
                 chipClass(focus.kind),
               )}
             >
-              {kindLabel(focus.kind)}
+              {kindLabel(focus.kind, focus.payload)}
             </span>
             {focus.agent && (
               <span className="text-xs font-semibold text-slate-200">{focus.agent}</span>
@@ -768,6 +790,10 @@ function ExplainPanel({ runId, step }: { runId: string; step: number }) {
             <p className="mt-1.5 text-sm text-slate-200">{focus.summary}</p>
           )}
         </div>
+
+        {isSplunkToolPayload(focus.payload) && (
+          <SplunkToolCallBlock payload={focus.payload as Record<string, unknown>} />
+        )}
 
         {/* Readable investigation report (resolved from hash / artifact) */}
         <ReportReadableBlock runId={runId} focus={focus} artifacts={artifacts} />
@@ -975,6 +1001,59 @@ function ReportReadableBlock({
       <pre className="max-h-[520px] overflow-auto whitespace-pre-wrap p-3 font-mono text-[11px] leading-relaxed text-slate-200">
         {resolved.markdown}
       </pre>
+    </div>
+  );
+}
+
+function SplunkToolCallBlock({ payload }: { payload: Record<string, unknown> }) {
+  const args = (payload.args && typeof payload.args === 'object' ? payload.args : {}) as Record<
+    string,
+    unknown
+  >;
+  const result = (payload.result && typeof payload.result === 'object' ? payload.result : {}) as Record<
+    string,
+    unknown
+  >;
+  const query = typeof args.query === 'string' ? args.query : '';
+  const reason = typeof args.reason === 'string' ? args.reason : '';
+  const earliest = typeof args.earliest === 'string' ? args.earliest : '';
+  const status = typeof result.status === 'string' ? result.status : '';
+  const eventCount = typeof result.event_count === 'number' ? result.event_count : null;
+  const digest = typeof result.digest === 'string' ? result.digest : '';
+  const success = payload.success !== false;
+
+  return (
+    <div className="overflow-hidden rounded-lg border border-cyan-500/30 bg-slate-950/50">
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/60 px-3 py-2">
+        <p className="text-[10px] font-semibold uppercase tracking-wide text-cyan-300/90">
+          Splunk search
+        </p>
+        {status && (
+          <span
+            className={clsx(
+              'rounded px-1.5 py-0.5 text-[10px] font-medium ring-1',
+              success
+                ? 'bg-cyan-500/10 text-cyan-200 ring-cyan-500/30'
+                : 'bg-red-500/10 text-red-300 ring-red-500/30',
+            )}
+          >
+            {status}
+          </span>
+        )}
+        {eventCount !== null && (
+          <span className="text-[10px] text-slate-400">{eventCount} event(s)</span>
+        )}
+        {earliest && <span className="text-[10px] text-slate-500">earliest {earliest}</span>}
+        {digest && (
+          <code className="ml-auto font-mono text-[10px] text-slate-500">digest:{digest}</code>
+        )}
+      </div>
+      {reason && <p className="border-b border-slate-800/40 px-3 py-2 text-xs text-slate-300">{reason}</p>}
+      {query && (
+        <pre className="max-h-48 overflow-auto whitespace-pre-wrap p-3 font-mono text-[11px] leading-relaxed text-cyan-100/90">
+          {query}
+        </pre>
+      )}
     </div>
   );
 }

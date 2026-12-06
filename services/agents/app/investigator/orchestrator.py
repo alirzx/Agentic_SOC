@@ -2,7 +2,7 @@
 InvestigatorOrchestrator — LangGraph state-machine wiring all Pillar-1 agents.
 
 Graph topology:
-  START → recon → forensic → responder → report_writer → END
+  START → recon → siem_investigate → forensic → responder → report_writer → END
 
 The state dict is threaded through every node unchanged apart from the
 node's own additions. An error in any node marks the state as "failed"
@@ -33,6 +33,7 @@ from .forensic_agent import run_forensic
 from .recon_agent import run_recon
 from .report_writer_agent import run_report_writer
 from .responder_agent import run_responder
+from .siem_agent import run_siem_investigate
 from .state import InvestigatorState, StepKind
 
 logger = structlog.get_logger()
@@ -163,13 +164,19 @@ def _build_graph():
     builder = StateGraph(dict)
 
     builder.add_node("recon", _safe_node(run_recon, "recon", "recon_seconds"))
+    builder.add_node("siem_investigate", _safe_node(run_siem_investigate, "siem_investigate", "siem_seconds"))
     builder.add_node("forensic", _safe_node(run_forensic, "forensic", "forensic_seconds"))
     builder.add_node("responder", _safe_node(run_responder, "responder", "responder_seconds"))
     builder.add_node("report_writer", _safe_node(run_report_writer, "report", "report_writer_seconds"))
 
     builder.add_edge(START, "recon")
 
-    for src, dst in [("recon", "forensic"), ("forensic", "responder"), ("responder", "report_writer")]:
+    for src, dst in [
+        ("recon", "siem_investigate"),
+        ("siem_investigate", "forensic"),
+        ("forensic", "responder"),
+        ("responder", "report_writer"),
+    ]:
         builder.add_conditional_edges(
             src,
             _guard,

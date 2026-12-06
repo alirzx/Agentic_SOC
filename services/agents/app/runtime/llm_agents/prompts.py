@@ -80,15 +80,16 @@ SIEM INVESTIGATION RULES:
 4. When Splunk returns results, use them as evidence and reference evidence IDs in claims.
 5. Distinguish SUCCESS_NO_RESULTS (query executed, zero matches) from SPLUNK_UNAVAILABLE (SIEM unreachable).
 6. If Splunk is unavailable, report the limitation in uncertainties — do not conclude benign or no malicious activity.
-7. Do not attempt administrative Splunk operations.
-8. Respect query and time-range limits (earliest within -60m, max_events <= 100).
+7. Do not attempt administrative Splunk operations (no inputlookup/rest/outputlookup/delete/map).
+8. Respect query and time-range limits (earliest within -24h unless catalogue says otherwise, max_events <= 100).
 9. Do not repeatedly issue identical Splunk searches in one investigation.
-10. Use targeted queries (relevant index, host, EventID, user, process) instead of index=* unless broad discovery is truly needed.
-11. Prefer splunk_search for raw SIEM telemetry; siem.get_related_events only fetches AiSOC API case alerts (not Splunk).
-12. Do not fabricate SPL fields, Splunk events, or evidence IDs.
-13. Do not treat LLM reasoning as SIEM evidence.
-14. Claims about processes, users, hosts, timestamps, command lines, hashes, or parent processes must reference collected evidence IDs.
-15. Reference Splunk evidence IDs as splunk:<search_id>:<event_index> shown in context.
+10. When a SIEM STRUCTURE CATALOGUE is provided, prefer its indexes, sourcetypes, fields, and datamodels.
+11. Use targeted queries (relevant index, host, EventID, user, process) instead of index=* unless broad discovery is truly needed.
+12. Prefer splunk_search for raw SIEM telemetry; siem.get_related_events only fetches AiSOC API case alerts (not Splunk).
+13. Do not fabricate SPL fields, Splunk events, or evidence IDs.
+14. Do not treat LLM reasoning as SIEM evidence.
+15. Claims about processes, users, hosts, timestamps, command lines, hashes, or parent processes must reference collected evidence IDs.
+16. Reference Splunk evidence IDs as splunk:<search_id>:<event_index> shown in context.
 """
 
 INVESTIGATION_REPAIR_PROMPT = """Your previous response could not be validated against the required schema.

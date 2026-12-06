@@ -50,3 +50,31 @@ Ongoing: scheduler re-polls every 30 minutes; only *new* notables become new ale
 Splunk (:8089) → connectors poll (30m) → ingest-worker
   → Kafka raw_events → fusion (promote + dedupe) → Postgres → /alerts
 ```
+
+## Weekly SIEM catalogue (Case Investigate)
+
+Enabled Splunk connectors are inventoried weekly so **Investigate with agent**
+can propose grounded SPL. Discovery runs fixed read-only searches:
+
+| Purpose | SPL |
+| --- | --- |
+| Asset map | `\| inputlookup sai_asset_lookup \| head 500` |
+| Log surface | `\| tstats count where index=* by index, source, sourcetype` |
+| Field shape | `index=<top> \| fieldsummary maxvals=20` |
+| Datamodels | `\| rest /services/datamodel ...` |
+
+Results are summarised into `splunk_siem_inventory` (indexes, sourcetypes,
+sample assets, datamodel names, fields). Live Case Investigate **does not**
+re-run `inputlookup`; the LLM reads the catalogue, proposes SPL, and
+`splunk_search` executes them. Every call is a Ledger `tool_call` on the case
+**Ledger / AUDIT** tab (query, status, event count).
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `AISOC_SPLUNK_INVENTORY_CRON` | `15 3 * * 0` | Weekly cron (UTC) |
+| `AISOC_SPLUNK_INVENTORY_DISABLE` | off | Disable scheduler |
+| `AISOC_SIEM_MAX_SPL_PER_RUN` | `3` | Max SPL per case investigate |
+| `SPLUNK_MAX_QUERY_WINDOW_MINUTES` | `1440` | Investigate earliest window (24h) |
+
+Manual refresh: `POST /api/v1/connectors/{id}/siem-inventory/refresh`.
+Read catalogue: `GET /api/v1/connectors/{id}/siem-inventory`.

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **SIEM-aware SPL in Case Investigate + Ledger AUDIT.** Weekly Splunk
+  inventory (`tstats` / `fieldsummary` / `sai_asset_lookup` / datamodel rest)
+  lands in `splunk_siem_inventory`. Case Investigate graph is now
+  `recon → siem_investigate → forensic → …`: the LLM proposes grounded SPL,
+  `splunk_search` executes it, and each call is a Ledger `tool_call` (query,
+  status, event count) on the case **Ledger** tab. Manual refresh:
+  `POST /api/v1/connectors/{id}/siem-inventory/refresh`.
 - **Attack-path step numbers on the correlation graph.** Observation nodes are
   ordered by time → kill-chain and labelled `① ② ③…` with amber rings and
   directed `1→2` walk edges. Toggle: **Attack path** in the graph toolbar.
@@ -16,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Dashboard MTTR showed negative minutes.** The tile averaged
+  `resolved_at - created_at` including inverted clocks (seed/re-ingest), and
+  labelled **hours** as `m`. Queries now require `resolved_at >= created_at`,
+  clamp the mean at 0, and the UI formats hours as `m` / `h` / `d`.
 - **Attack Chain empty for Splunk web notables.** The timeline BFS only read
   `affected_*` JSONB columns, which stay `[]` when attacker IPs live under
   `llm_payload.src_ip` / `alert_fields.src`. The loader now harvests those
