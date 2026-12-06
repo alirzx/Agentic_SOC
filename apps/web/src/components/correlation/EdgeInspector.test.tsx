@@ -90,9 +90,82 @@ describe('EdgeInspector', () => {
     expect(screen.getByText('pair link')).toBeTruthy();
     expect(screen.getByText('score 7')).toBeTruthy();
     expect(screen.getByText('L1 4 · L2 2 · L3 1')).toBeTruthy();
+    expect(screen.getByText(/Why these are linked/i)).toBeTruthy();
+    expect(screen.getByText(/L1 \(\+4\): they share user administrator/i)).toBeTruthy();
     expect(screen.getByText(/L3 — path through a third observation/)).toBeTruthy();
     // Once as the L1 contribution, once as the key the L3 path left through.
     expect(screen.getAllByText('user:administrator')).toHaveLength(2);
+  });
+
+  it('renders general:intrusion as an unclassified role with technique context', () => {
+    const obsNodes = new Map<string, CandidateGraphNode>([
+      [
+        'obs:a',
+        {
+          id: 'obs:a',
+          kind: 'observation',
+          label: 'general:intrusion',
+          alert_count: 1,
+          observation_key: 'a',
+          techniques: ['T1190'],
+          kill_chain: ['Delivery'],
+          path_step: 1,
+        },
+      ],
+      [
+        'obs:b',
+        {
+          id: 'obs:b',
+          kind: 'observation',
+          label: 'general:intrusion',
+          alert_count: 115,
+          observation_key: 'b',
+          techniques: ['T1133'],
+          kill_chain: ['Install'],
+          path_step: 2,
+        },
+      ],
+    ]);
+    render(
+      <EdgeInspector
+        edge={{
+          id: 'obs:a~obs:b',
+          source: 'obs:a',
+          target: 'obs:b',
+          kind: 'CORRELATION',
+          weight: 15,
+          threshold_met: true,
+        }}
+        pair={{
+          source: 'a',
+          target: 'b',
+          l1: 15,
+          l2: 0,
+          l3: 0,
+          score: 15,
+          matched: [{ kind: 'ip', value: '172.16.239.65', weight: 3 }],
+          threshold_met: true,
+        }}
+        nodes={obsNodes}
+        timeline={[
+          {
+            alert_id: '1',
+            observation_key: 'a',
+            title: 'Public exploit attempt',
+            payload_title: 'Exploit Public-Facing Application',
+          },
+        ]}
+        onDismiss={vi.fn()}
+        onFocus={vi.fn()}
+        onHide={vi.fn()}
+      />
+    );
+
+    expect(screen.getAllByText('Unclassified intrusion').length).toBeGreaterThan(0);
+    expect(screen.getByText('T1190')).toBeTruthy();
+    expect(screen.getByText('T1133')).toBeTruthy();
+    expect(screen.getByText(/Attack path:/i)).toBeTruthy();
+    expect(screen.getByText(/Exploit Public-Facing Application/)).toBeTruthy();
   });
 
   it('flags a below-threshold link instead of hiding the number', () => {
@@ -128,14 +201,13 @@ describe('EdgeInspector', () => {
       null
     );
 
-    // The observation is a relation now: its role names the edge, and the
-    // evidence behind it stays one click away.
-    expect(screen.getByText('general:intrusion')).toBeTruthy();
+    // The observation is a relation now: its role names the edge (humanised).
+    expect(screen.getByText('Unclassified intrusion')).toBeTruthy();
     expect(screen.getByText('7 alerts')).toBeTruthy();
     expect(screen.getByText('2 actions collapsed')).toBeTruthy();
     expect(screen.getByText('entity|T1003.006|abc')).toBeTruthy();
     expect(
-      screen.getByText(/roles: credential_access:lsass, general:intrusion/)
+      screen.getByText(/roles: Credential access · LSASS, Unclassified intrusion/)
     ).toBeTruthy();
     // An action edge has no L1 "weight" to show; the alert count is the number.
     expect(screen.queryByText(/^weight /)).toBeNull();

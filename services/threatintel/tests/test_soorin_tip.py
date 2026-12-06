@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.clients.soorin_tip import SoorinTipClient
 
 
@@ -80,3 +82,74 @@ def test_feed_url_normalization():
         api_key="x",
     )
     assert c2._feed_url == "http://tip.local:8888/api/license/feed/indicator/"
+
+
+@pytest.mark.asyncio
+async def test_iter_indicators_pages_full_24h_window(monkeypatch):
+    """Daily window mode must walk every TIP page (~100/page), not stop at one."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    pages = [
+        {
+            "results": [
+                _sample_indicator(
+                    id=f"p0-{i}",
+                    created=(now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    name=f"https://evil.example/p0-{i}",
+                    x_opencti_observable_values=[
+                        {"type": "Url", "value": f"https://evil.example/p0-{i}"}
+                    ],
+                )
+                for i in range(100)
+            ],
+            "cursor": {"last_ioc_id": "c0", "last_ioc_created_at": "t0"},
+        },
+        {
+            "results": [
+                _sample_indicator(
+                    id=f"p1-{i}",
+                    created=(now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    name=f"https://evil.example/p1-{i}",
+                    x_opencti_observable_values=[
+                        {"type": "Url", "value": f"https://evil.example/p1-{i}"}
+                    ],
+                )
+                for i in range(100)
+            ],
+            "cursor": {"last_ioc_id": "c1", "last_ioc_created_at": "t1"},
+        },
+        {"results": [], "cursor": {"last_ioc_id": "c1", "last_ioc_created_at": "t1"}},
+        {"results": [], "cursor": {"last_ioc_id": "c1", "last_ioc_created_at": "t1"}},
+    ]
+
+    client = SoorinTipClient(base_url="http://tip.local/api/license/feed/indicator/", api_key="x")
+
+    async def _fake_load():
+        return {
+            "last_ioc_id": "start",
+            "last_ioc_created_at": "t-start",
+            "backfill_complete": "True",
+        }
+
+    saved: list[dict] = []
+
+    async def _fake_save(**kwargs):
+        saved.append(kwargs)
+
+    idx = {"n": 0}
+
+    async def _fake_fetch(_http, cursor=None):
+        i = idx["n"]
+        idx["n"] += 1
+        return pages[min(i, len(pages) - 1)]
+
+    monkeypatch.setattr(client, "load_cursor", _fake_load)
+    monkeypatch.setattr(client, "save_cursor", _fake_save)
+    monkeypatch.setattr(client, "fetch_page", _fake_fetch)
+
+    iocs, stats = await client.iter_indicators(window_hours=24, backfill_days=None, resume=True)
+    assert stats["pages"] >= 3
+    assert stats["window_hours"] == 24
+    assert len(iocs) == 200
+

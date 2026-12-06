@@ -7,22 +7,20 @@
  * observation↔observation pair. Both link classes now explain themselves here:
  *
  * * **CORRELATION** — the pair score, its L1/L2/L3 split, the keys that earned
- *   L1 and (when it fired) the third observation that earned L3.
+ *   L1 and (when it fired) the third observation that earned L3, plus a plain
+ *   “why linked” narrative and each side’s attack-path step / MITRE / titles.
  * * **key links** (host / user / ip / domain / hash / process / other key) — the
  *   shared value, the weight it added to L1, and every other observation that
- *   touches the same value. That list is the answer to "why are these two
- *   actions in one campaign".
- *
- * The two endpoints are rendered as cards with the same kind chip the canvas
- * draws, and each can be focused or hidden, so a question raised by a link can
- * be followed without hunting for the node on the canvas.
+ *   touches the same value.
  */
 
 import { clsx } from 'clsx';
 import type {
   CandidateGraphEdge,
   CandidateGraphNode,
+  CandidateObservation,
   CandidatePairScore,
+  CandidateTimelineEvent,
 } from '@/hooks/useCaseCandidates';
 import {
   KIND_LABEL,
@@ -30,6 +28,11 @@ import {
   metaForKind,
   observationColor,
 } from '@/components/candidates/CandidateGraphView';
+import {
+  correlationRoleHint,
+  formatCorrelationRole,
+  pathStepGlyph,
+} from '@/lib/correlationRole';
 
 /** Plain-English name for an edge class, so the chip is read, not decoded. */
 const EDGE_LABEL: Record<string, string> = {
@@ -44,22 +47,99 @@ const EDGE_LABEL: Record<string, string> = {
   CONTRIBUTES_KEY: 'shared key',
 };
 
+const KIND_WORD: Record<string, string> = {
+  host: 'host',
+  user: 'user',
+  ip: 'IP',
+  domain: 'domain',
+  hash: 'file hash',
+  process_guid: 'process',
+  key: 'key',
+};
+
+function titlesForObservation(
+  observationKey: string | null | undefined,
+  timeline: CandidateTimelineEvent[]
+): string[] {
+  if (!observationKey) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const event of timeline) {
+    if (event.observation_key !== observationKey) continue;
+    const title = (event.payload_title || event.title || '').trim();
+    if (!title) continue;
+    const key = title.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(title);
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
+function whyLinkedNarrative(pair: CandidatePairScore): string {
+  const parts: string[] = [];
+  const matched = (pair.matched ?? []).filter((value) => !value.ambient);
+  if (pair.l1 > 0 && matched.length > 0) {
+    const keys = matched
+      .slice(0, 4)
+      .map((value) => `${KIND_WORD[value.kind] ?? value.kind} ${value.value}`)
+      .join(', ');
+    parts.push(
+      `L1 (+${pair.l1}): they share ${keys}${matched.length > 4 ? '…' : ''}`
+    );
+  } else if (pair.l1 > 0) {
+    parts.push(`L1 (+${pair.l1}): overlapping correlation keys`);
+  }
+  if (pair.l2 > 0) {
+    parts.push(
+      `L2 (+${pair.l2}): same analytic story or adjacent kill-chain stage`
+    );
+  }
+  if (pair.l3 > 0 && pair.l3_via) {
+    parts.push(
+      `L3 (+${pair.l3}): both reach a third observation via different keys`
+    );
+  } else if (pair.l3 > 0) {
+    parts.push(`L3 (+${pair.l3}): 3-hop path through another observation`);
+  }
+  if (parts.length === 0) {
+    return 'These two observations scored below a clear L1/L2/L3 explanation.';
+  }
+  return parts.join('. ') + '.';
+}
+
 function EndpointCard({
   node,
   fallbackId,
   role,
+  observation,
+  titles,
   onFocus,
   onHide,
 }: {
   node: CandidateGraphNode | undefined;
   fallbackId: string;
   role: 'source' | 'target';
+  observation?: CandidateObservation | null;
+  titles: string[];
   onFocus: (id: string) => void;
   onHide: (id: string) => void;
 }) {
-  // `metaForKind` rather than a bare table lookup: an unknown kind still gets
-  // the generic key glyph here, the same one the canvas and the legend show.
   const meta = node ? metaForKind(node.kind) : undefined;
+  const isObservation = node?.kind === 'observation';
+  const rawRole = isObservation ? node?.label : null;
+  const displayLabel = isObservation
+    ? formatCorrelationRole(rawRole)
+    : (node?.label ?? fallbackId);
+  const step = pathStepGlyph(node?.path_step);
+  const techniques = node?.techniques?.length
+    ? node.techniques
+    : observation?.techniques ?? [];
+  const killChain = node?.kill_chain?.length
+    ? node.kill_chain
+    : observation?.kill_chain ?? [];
+
   return (
     <div className="min-w-0 flex-1 rounded border border-[#374151]/70 bg-dark-60 px-2 py-1.5">
       <p className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-gray-600">
@@ -67,17 +147,69 @@ function EndpointCard({
         <span className="normal-case tracking-normal text-gray-500">
           {node ? (KIND_LABEL[node.kind] ?? node.kind) : 'node'}
         </span>
+        {step && (
+          <span
+            className="rounded bg-amber-500/15 px-1 py-0.5 font-mono normal-case tracking-normal text-amber-200"
+            title={`Attack-path step ${node?.path_step} (time → kill-chain order)`}
+          >
+            {step} step {node?.path_step}
+          </span>
+        )}
       </p>
       <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-gray-100">
         {meta ? <KindIcon meta={meta} /> : null}
-        <span className="truncate" title={node?.label ?? fallbackId}>
-          {node?.label ?? fallbackId}
+        <span
+          className="truncate"
+          title={
+            isObservation
+              ? `${correlationRoleHint(rawRole)} (${rawRole ?? 'unknown'})`
+              : (node?.label ?? fallbackId)
+          }
+        >
+          {displayLabel}
         </span>
         {typeof node?.alert_count === 'number' && node.alert_count > 0 && (
-          <span className="shrink-0 text-[10px] text-gray-500">{node.alert_count} alerts</span>
+          <span className="shrink-0 text-[10px] text-gray-500">
+            {node.alert_count} alerts
+          </span>
         )}
       </p>
-      {node?.token && (
+      {isObservation && rawRole === 'general:intrusion' && (
+        <p className="mt-0.5 text-[10px] leading-snug text-gray-500">
+          Engine catch-all — not a specific ATT&CK tactic. See techniques / titles.
+        </p>
+      )}
+      {techniques.length > 0 && (
+        <div className="mt-1 flex flex-wrap gap-1">
+          {techniques.slice(0, 4).map((technique) => (
+            <span
+              key={technique}
+              className="rounded border border-red-500/25 bg-red-500/10 px-1 py-0.5 font-mono text-[10px] text-red-300"
+            >
+              {technique}
+            </span>
+          ))}
+        </div>
+      )}
+      {killChain.length > 0 && (
+        <p className="mt-1 text-[10px] text-teal-300/90">
+          Kill chain: {killChain.join(' → ')}
+        </p>
+      )}
+      {titles.length > 0 && (
+        <ul className="mt-1 space-y-0.5">
+          {titles.map((title) => (
+            <li
+              key={title}
+              className="truncate text-[10px] leading-snug text-gray-400"
+              title={title}
+            >
+              · {title}
+            </li>
+          ))}
+        </ul>
+      )}
+      {node?.token && !isObservation && (
         <p className="mt-0.5 truncate font-mono text-[10px] text-gray-500" title={node.token}>
           {node.token}
         </p>
@@ -94,7 +226,7 @@ function EndpointCard({
         <button
           type="button"
           onClick={() => onHide(node?.id ?? fallbackId)}
-          title="Remove this node (and its links) from the view. The graph toolbar's “show all” brings it back."
+          title="Remove this node (and its links) from the view. The graph toolbar’s “show all” brings it back."
           className="rounded border border-[#374151] px-1.5 py-0.5 text-[10px] text-gray-400 transition-colors hover:border-rose-500/60 hover:text-rose-200"
         >
           Hide
@@ -109,6 +241,8 @@ export function EdgeInspector({
   pair,
   nodes,
   siblings = [],
+  observations = [],
+  timeline = [],
   onDismiss,
   onFocus,
   onHide,
@@ -118,21 +252,30 @@ export function EdgeInspector({
   nodes: Map<string, CandidateGraphNode>;
   /** Other observations that touch the same key (key links only). */
   siblings?: CandidateGraphNode[];
+  observations?: CandidateObservation[];
+  timeline?: CandidateTimelineEvent[];
   onDismiss: () => void;
   onFocus: (nodeId: string) => void;
   onHide: (nodeId: string) => void;
 }) {
   const isPair = edge.kind === 'CORRELATION';
-  // An observation drawn as a relation between its own entities.
   const isAction = edge.kind === 'OBSERVATION';
   const actionColor = isAction ? observationColor(edge.role) : undefined;
   const source = nodes.get(edge.source);
   const target = nodes.get(edge.target);
   const belowTheta = edge.threshold_met === false;
-  // A shared host can be touched by dozens of observations of the same action,
-  // which repeated one identical chip per observation. Group them by what the
-  // chip actually says (label + technique) and keep the count; clicking focuses
-  // the first observation of the group.
+  const observationsByKey = new Map(
+    observations.map((observation) => [observation.observation_key, observation])
+  );
+  const sourceObs = source?.observation_key
+    ? observationsByKey.get(source.observation_key)
+    : undefined;
+  const targetObs = target?.observation_key
+    ? observationsByKey.get(target.observation_key)
+    : undefined;
+  const sourceTitles = titlesForObservation(source?.observation_key, timeline);
+  const targetTitles = titlesForObservation(target?.observation_key, timeline);
+
   const siblingGroups = (() => {
     if (isPair || !siblings?.length) return [];
     const groups = new Map<string, { label: string; technique: string | null; ids: string[] }>();
@@ -148,8 +291,26 @@ export function EdgeInspector({
     );
   })();
 
+  const sourceStep = source?.path_step;
+  const targetStep = target?.path_step;
+  const orderedSteps =
+    typeof sourceStep === 'number' &&
+    typeof targetStep === 'number' &&
+    sourceStep > 0 &&
+    targetStep > 0
+      ? sourceStep <= targetStep
+        ? [
+            { step: sourceStep, label: formatCorrelationRole(source?.label) },
+            { step: targetStep, label: formatCorrelationRole(target?.label) },
+          ]
+        : [
+            { step: targetStep, label: formatCorrelationRole(target?.label) },
+            { step: sourceStep, label: formatCorrelationRole(source?.label) },
+          ]
+      : null;
+
   return (
-    <div className="max-h-[280px] overflow-y-auto border-t border-[#374151]/60 bg-dark-70 px-5 py-3">
+    <div className="max-h-[360px] overflow-y-auto border-t border-[#374151]/60 bg-dark-70 px-5 py-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
         <span
           className={clsx(
@@ -165,18 +326,25 @@ export function EdgeInspector({
               ? { backgroundColor: `${actionColor}22`, color: actionColor }
               : undefined
           }
+          title={isAction ? correlationRoleHint(edge.role) : undefined}
         >
           {isAction && edge.role
-            ? edge.role
+            ? formatCorrelationRole(edge.role)
             : (EDGE_LABEL[edge.kind] ?? edge.kind.toLowerCase().replace(/_/g, ' '))}
         </span>
         {isAction ? (
           <>
-            <span className="tabular-nums text-gray-200" title="Alerts behind the observations this edge stands for">
+            <span
+              className="tabular-nums text-gray-200"
+              title="Alerts behind the observations this edge stands for"
+            >
               {edge.alert_count ?? 0} alerts
             </span>
             {(edge.count ?? 1) > 1 && (
-              <span className="text-gray-500" title="Several observations related the same two entities">
+              <span
+                className="text-gray-500"
+                title="Several observations related the same two entities"
+              >
                 {edge.count} actions collapsed
               </span>
             )}
@@ -219,11 +387,34 @@ export function EdgeInspector({
         </button>
       </div>
 
+      {isPair && pair && (
+        <div className="mt-2 rounded border border-teal-500/20 bg-teal-500/5 px-2.5 py-2">
+          <p className="text-[10px] uppercase tracking-wide text-teal-400/80">
+            Why these are linked
+          </p>
+          <p className="mt-0.5 text-[11px] leading-relaxed text-teal-100/90">
+            {whyLinkedNarrative(pair)}
+          </p>
+          {orderedSteps && (
+            <p className="mt-1.5 text-[11px] text-amber-200/90">
+              Attack path:{' '}
+              <span className="font-mono">{pathStepGlyph(orderedSteps[0].step)}</span>{' '}
+              {orderedSteps[0].label}
+              <span className="mx-1 text-gray-500">→</span>
+              <span className="font-mono">{pathStepGlyph(orderedSteps[1].step)}</span>{' '}
+              {orderedSteps[1].label}
+            </p>
+          )}
+        </div>
+      )}
+
       <div className="mt-2 flex flex-col gap-1.5 sm:flex-row sm:items-stretch">
         <EndpointCard
           node={source}
           fallbackId={edge.source}
           role="source"
+          observation={sourceObs}
+          titles={sourceTitles}
           onFocus={onFocus}
           onHide={onHide}
         />
@@ -234,6 +425,8 @@ export function EdgeInspector({
           node={target}
           fallbackId={edge.target}
           role="target"
+          observation={targetObs}
+          titles={targetTitles}
           onFocus={onFocus}
           onHide={onHide}
         />
@@ -258,7 +451,9 @@ export function EdgeInspector({
 
       {isPair && (pair?.matched ?? edge.matched ?? []).length > 0 && (
         <div className="mt-2 flex flex-wrap items-center gap-1">
-          <span className="text-[10px] uppercase tracking-wide text-gray-600">L1</span>
+          <span className="text-[10px] uppercase tracking-wide text-gray-600">
+            Shared evidence (L1)
+          </span>
           {(pair?.matched ?? edge.matched ?? []).map((value) => (
             <span
               key={`${value.kind}:${value.value}`}
@@ -285,7 +480,9 @@ export function EdgeInspector({
 
       {isAction && (edge.observations ?? []).length > 0 && (
         <div className="mt-2 flex flex-wrap items-center gap-1">
-          <span className="text-[10px] uppercase tracking-wide text-gray-600">observations</span>
+          <span className="text-[10px] uppercase tracking-wide text-gray-600">
+            observations
+          </span>
           {(edge.observations ?? []).map((key) => (
             <span
               key={key}
@@ -296,7 +493,10 @@ export function EdgeInspector({
             </span>
           ))}
           {(edge.roles ?? []).length > 1 && (
-            <span className="text-[10px] text-gray-500">roles: {(edge.roles ?? []).join(', ')}</span>
+            <span className="text-[10px] text-gray-500">
+              roles:{' '}
+              {(edge.roles ?? []).map((role) => formatCorrelationRole(role)).join(', ')}
+            </span>
           )}
         </div>
       )}
@@ -311,15 +511,17 @@ export function EdgeInspector({
               key={`${group.label}|${group.technique ?? ''}`}
               type="button"
               onClick={() => onFocus(group.ids[0])}
-              title={`${group.label}${
+              title={`${formatCorrelationRole(group.label)}${
                 group.technique ? ` ${group.technique}` : ''
               } — ${group.ids.length} observation${
                 group.ids.length === 1 ? '' : 's'
               } on this key; click to focus the first`}
               className="rounded bg-dark-40 px-1 py-0.5 text-[10px] text-gray-300 hover:bg-dark-40/60 hover:text-teal-200"
             >
-              <span>{group.label}</span>
-              {group.technique && <span className="ml-1 text-gray-500">{group.technique}</span>}
+              <span>{formatCorrelationRole(group.label)}</span>
+              {group.technique && (
+                <span className="ml-1 text-gray-500">{group.technique}</span>
+              )}
               {group.ids.length > 1 && (
                 <span className="ml-1 text-gray-600">· {group.ids.length}</span>
               )}

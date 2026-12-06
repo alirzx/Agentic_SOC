@@ -56,6 +56,15 @@ _TECHNIQUE_ROLES: tuple[tuple[str, str], ...] = (
     ("T1068", "privilege_escalation:msi"),
     ("T1059.001", "execution:powershell"),
     ("T1195.002", "supply_chain:software"),
+    # Web / edge intrusion — previously fell through to general:intrusion.
+    ("T1505.003", "persistence:webshell"),
+    ("T1505", "persistence:server_software"),
+    ("T1190", "initial_access:exploit_public"),
+    ("T1133", "initial_access:remote_services"),
+    ("T1078", "initial_access:valid_accounts"),
+    ("T1059", "execution:script"),
+    ("T1021", "lateral_movement:remote_services"),
+    ("T1071", "command_and_control:app_layer"),
 )
 
 _C2_TOOL_RE = re.compile(r"cobalt|sliver|meterpreter|beacon|empire|mythic|havoc|brute ?ratel|poshc2", re.IGNORECASE)

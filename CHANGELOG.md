@@ -29,6 +29,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Correlation pair-link inspector hid the “why”.** Selecting a CORRELATION
+  edge only showed `general:intrusion` + L1/L2/L3 numbers. The inspector now
+  explains the catch-all role, prints a Why-linked narrative, attack-path
+  step order, MITRE / kill-chain on each side, and sample alert titles.
+  Web/edge MITRE ids (T1133 / T1190 / T1505.003 …) map to real roles instead
+  of always falling through to `general:intrusion`.
+- **Threat Intel empty under non-demo workspaces.** Soorin TIP poller only
+  upserted into the demo tenant, so CAO (and any switched workspace) saw
+  `0` IOCs while demo had 1200+. Poller now fans out to every active tenant;
+  `/threat-intel/indicators` returns an accurate Postgres `total`, and the
+  console requests `limit=500` with a computed “Added Today” count.
+- **Soorin TIP daily poll stopped at one page (~100 IOCs).** After the initial
+  backfill, each 24h tick now walks **every** TIP page inside
+  `SOORIN_TIP_WINDOW_HOURS` (default 24) until the feed is drained — TIP
+  commonly returns ~100 indicators per page.
 - **Dashboard MTTR showed negative minutes.** The tile averaged
   `resolved_at - created_at` including inverted clocks (seed/re-ingest), and
   labelled **hours** as `m`. Queries now require `resolved_at >= created_at`,

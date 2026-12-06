@@ -20,6 +20,7 @@ from sqlalchemy import select
 from app.api.v1.dev_auth import DEMO_TENANT_ID
 from app.core.config import settings
 from app.db.database import AsyncSessionLocal
+from app.models.tenant import Tenant
 from app.models.threat_intel import ThreatIntelIOC
 from app.services.soorin_tip_client import SoorinTipClient
 
@@ -76,10 +77,16 @@ def _parse_dt(value: Any) -> datetime | None:
 async def poll_once(
     *,
     backfill_days: int | None = None,
+    window_hours: int | None = None,
     max_pages: int | None = None,
     tenant_ids: list[UUID] | None = None,
 ) -> dict[str, Any]:
-    """Fetch Soorin TIP indicators and upsert into Postgres."""
+    """Fetch Soorin TIP indicators and upsert into Postgres.
+
+    First run walks ``backfill_days`` (~90). Later 24h ticks pass
+    ``window_hours=24`` and page through every TIP page in that window
+    (upstream often returns ~100 IOCs/page — never stop after one page).
+    """
     if not settings.SOORIN_TIP_API_KEY:
         logger.info("soorin_tip.skip reason=no_api_key")
         return {"skipped": True, "reason": "no_api_key"}
@@ -91,11 +98,22 @@ async def poll_once(
         redis=redis,
     )
     try:
+        cursor = await client.load_cursor()
+        backfill_done = bool(cursor and cursor.get("backfill_complete") == "True")
+        if window_hours is None and backfill_days is None:
+            if backfill_done or cursor is not None:
+                window_hours = int(settings.SOORIN_TIP_WINDOW_HOURS or 24)
+                backfill_days_arg: int | None = None
+            else:
+                window_hours = None
+                backfill_days_arg = int(settings.SOORIN_TIP_BACKFILL_DAYS or 90)
+        else:
+            backfill_days_arg = backfill_days
+
         iocs, fetch_stats = await client.iter_indicators(
             max_pages=max_pages or settings.SOORIN_TIP_MAX_PAGES_PER_RUN,
-            backfill_days=backfill_days
-            if backfill_days is not None
-            else settings.SOORIN_TIP_BACKFILL_DAYS,
+            backfill_days=backfill_days_arg,
+            window_hours=window_hours,
             resume=True,
         )
     finally:
@@ -105,9 +123,17 @@ async def poll_once(
         logger.info("soorin_tip.empty", **{k: v for k, v in fetch_stats.items() if k != "cursor"})
         return {"fetched": 0, "upserted": 0, **fetch_stats}
 
-    tenants = tenant_ids or [DEMO_TENANT_ID]
     upserted = 0
     async with AsyncSessionLocal() as db:
+        if tenant_ids is None:
+            # Org-wide TIP feed — fan out to every active workspace so switching
+            # from Demo → CAO (etc.) still shows the same ingested indicators.
+            rows = (
+                await db.execute(select(Tenant.id).where(Tenant.is_active.is_(True)))
+            ).scalars().all()
+            tenants = list(rows) or [DEMO_TENANT_ID]
+        else:
+            tenants = tenant_ids
         for tenant_id in tenants:
             for raw in iocs:
                 pg_type = _TYPE_TO_PG.get(str(raw.get("type") or ""))

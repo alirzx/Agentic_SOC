@@ -29,7 +29,7 @@ import httpx
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import AuthUser, require_permission
@@ -348,7 +348,7 @@ async def list_indicators(
     tag: str | None = Query(None),
     q: str | None = Query(None),
     source: str | None = Query(None),
-    limit: int = Query(100, ge=1, le=500),
+    limit: int = Query(500, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ) -> IndicatorListOut:
     """Aggregate live feed IOCs (Soorin TIP et al.) with tenant-local IOCs.
@@ -358,18 +358,29 @@ async def list_indicators(
     """
     feed = await _fetch_feed_indicators(ioc_type=type, source=source, q=q, limit=limit)
 
-    q_pg = select(ThreatIntelIOC).where(
+    filters = [
         ThreatIntelIOC.tenant_id == current_user.tenant_id,
         ThreatIntelIOC.is_active.is_(True),
-    )
+    ]
     if type:
         # Broad match — Postgres stores free-form ioc_type strings.
-        q_pg = q_pg.where(ThreatIntelIOC.ioc_type.ilike(f"%{type}%"))
+        filters.append(ThreatIntelIOC.ioc_type.ilike(f"%{type}%"))
     if q:
-        q_pg = q_pg.where(ThreatIntelIOC.value.ilike(f"%{q}%"))
+        filters.append(ThreatIntelIOC.value.ilike(f"%{q}%"))
     if source:
-        q_pg = q_pg.where(ThreatIntelIOC.source == source)
-    q_pg = q_pg.order_by(ThreatIntelIOC.last_seen.desc()).limit(limit)
+        filters.append(ThreatIntelIOC.source == source)
+
+    total_local = int(
+        (await db.execute(select(func.count()).select_from(ThreatIntelIOC).where(*filters))).scalar_one()
+        or 0
+    )
+
+    q_pg = (
+        select(ThreatIntelIOC)
+        .where(*filters)
+        .order_by(ThreatIntelIOC.last_seen.desc())
+        .limit(limit)
+    )
     rows = list((await db.execute(q_pg)).scalars().all())
     local = [ind for ioc in rows if (ind := _pg_ioc_to_indicator(ioc)) is not None]
 
@@ -390,8 +401,13 @@ async def list_indicators(
                 existing.description = ind.description
             merged[key] = existing
 
-    indicators = sorted(merged.values(), key=lambda i: i.confidence, reverse=True)[:limit]
-    return IndicatorListOut(indicators=indicators, total=len(indicators))
+    ranked = sorted(merged.values(), key=lambda i: i.confidence, reverse=True)
+    # Prefer the Postgres inventory count when the page is truncated; feed-only
+    # hits still surface via max(len(ranked), …).
+    return IndicatorListOut(
+        indicators=ranked[:limit],
+        total=max(total_local, len(ranked)),
+    )
 
 
 # ---------------------------------------------------------------------------

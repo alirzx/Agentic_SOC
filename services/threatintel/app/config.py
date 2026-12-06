@@ -82,7 +82,9 @@ class Settings(BaseSettings):
     SOORIN_TIP_API_KEY: str = ""
     SOORIN_TIP_POLL_INTERVAL: int = 86400  # 24 h
     SOORIN_TIP_BACKFILL_DAYS: int = 90
-    # Upstream returns ~10 IOCs/page; 10_000 pages ≈ 100k IOCs per cycle.
+    # Daily catch-up window after backfill (TIP pages are often ~100 IOCs).
+    SOORIN_TIP_WINDOW_HOURS: int = 24
+    # Upstream returns ~100 IOCs/page; 10_000 pages ≈ 1M IOCs per cycle.
     SOORIN_TIP_MAX_PAGES_PER_RUN: int = 10_000
 
     # Poll intervals (seconds)
