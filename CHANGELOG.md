@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Attack-path step numbers on the correlation graph.** Observation nodes are
+  ordered by time → kill-chain and labelled `① ② ③…` with amber rings and
+  directed `1→2` walk edges. Toggle: **Attack path** in the graph toolbar.
+  The API stamps `path_step` on graph observation nodes for the same order.
+
 ### Fixed
 
 - **Web/network alerts can seed cases without `firstTime`.** Splunk notables

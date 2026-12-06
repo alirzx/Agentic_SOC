@@ -32,6 +32,10 @@ import cola from 'cytoscape-cola';
 import fcose from 'cytoscape-fcose';
 
 import type { CandidateObservation, CandidateTimelineEvent } from '@/hooks/useCaseCandidates';
+import {
+  assignAttackPathSteps,
+  formatPathStep,
+} from '@/lib/attackPath';
 import { edgeLengthFor, repulsionFor } from '@/lib/forceParams';
 import { graphPalette, useGraphTheme, type GraphTheme } from '@/lib/graphTheme';
 import { expandRadii, MAX_EXPAND_LAYERS, selectBudgetedEdges } from '@/lib/graphBudget';
@@ -730,6 +734,8 @@ export function CandidateGraphView({
   // asked for anything.
   const [neighbourBudget, setNeighbourBudget] = useState<NeighbourBudget>('all');
   const [showPairs, setShowPairs] = useState(true);
+  /** Numbered attack-path walk on observation nodes + directed path edges. */
+  const [showAttackPath, setShowAttackPath] = useState(true);
   // Display filter on the pair score. It only decides which links are drawn —
   // the component, its scores and the case are untouched (that is what the
   // alert scope is for, and the footer says so).
@@ -1118,6 +1124,24 @@ export function CandidateGraphView({
       .slice(0, MAX_PAIR_EDGES);
   }, [graph, minLinkScore]);
 
+  const attackPathSteps = useMemo(() => {
+    // Prefer the detail payload's observations (have first_seen). Fall back to
+    // graph observation nodes so a graph-only response still gets numbered.
+    const fromDetail = observations ?? [];
+    if (fromDetail.length > 0) {
+      return assignAttackPathSteps(fromDetail, timeline);
+    }
+    const fromGraph = (graph?.nodes ?? [])
+      .filter((node) => node.kind === 'observation' && node.observation_key)
+      .map((node) => ({
+        observation_key: node.observation_key as string,
+        kill_chain: node.kill_chain,
+        role: node.label,
+        first_seen: null,
+      }));
+    return assignAttackPathSteps(fromGraph, timeline);
+  }, [observations, timeline, graph]);
+
   const { elements, trimmedNodes } = useMemo(() => {
     if (!graph) return { elements: [] as ElementDefinition[], trimmedNodes: 0 };
 
@@ -1161,14 +1185,40 @@ export function CandidateGraphView({
     );
     const drawn = new Set(drawnNodes.map((node) => node.id));
 
+    // Observation id → path step, for labels and the directed attack walk.
+    // Prefer the API-stamped `path_step` when present; otherwise the client
+    // ranking from observations / timeline.
+    const pathByNodeId = new Map<string, number>();
+    if (showAttackPath) {
+      for (const node of drawnNodes) {
+        if (node.kind !== 'observation') continue;
+        const fromApi =
+          typeof node.path_step === 'number' && node.path_step > 0 ? node.path_step : null;
+        const fromClient = node.observation_key
+          ? attackPathSteps.get(node.observation_key)
+          : undefined;
+        const step = fromApi ?? fromClient;
+        if (step !== undefined && step !== null) pathByNodeId.set(node.id, step);
+      }
+    }
+
     const elementList: ElementDefinition[] = drawnNodes.map((node) => {
       const collapsed = Math.max(0, (incidentTotal.get(node.id) ?? 0) - (degree.get(node.id) ?? 0));
+      const pathStep = pathByNodeId.get(node.id);
+      const roleLabel =
+        node.kind === 'observation' ? shortLabel(node.label, 22) : shortLabel(node.label, 24);
       return {
-        classes: collapsed > 0 ? 'collapsed' : undefined,
+        classes: [
+          collapsed > 0 ? 'collapsed' : '',
+          pathStep !== undefined ? 'attack-path-node' : '',
+        ]
+          .filter(Boolean)
+          .join(' ') || undefined,
         data: {
           id: node.id,
           label: [
-            node.kind === 'observation' ? shortLabel(node.label, 22) : shortLabel(node.label, 24),
+            pathStep !== undefined ? formatPathStep(pathStep) : '',
+            roleLabel,
             // Entities carry how many actions touch them — a host used by six
             // observations is not the same lead as a domain seen once.
             node.kind !== 'observation' && (node.alert_count ?? 0) > 1
@@ -1179,12 +1229,16 @@ export function CandidateGraphView({
           ]
             .filter(Boolean)
             .join(' '),
-          fullLabel: node.label,
+          fullLabel:
+            pathStep !== undefined
+              ? `Attack path #${pathStep} · ${node.label}`
+              : node.label,
           kind: node.kind,
           collapsed,
           alertCount: node.alert_count ?? 0,
           techniques: node.techniques ?? [],
           observationKey: node.observation_key ?? null,
+          pathStep: pathStep ?? null,
           // Full key for entity/key nodes — the label on the canvas is truncated.
           token: node.token ?? null,
           // Colour comes from the same KIND_META the legend chip renders, so
@@ -1236,6 +1290,36 @@ export function CandidateGraphView({
       });
     }
 
+    // Directed attack-path walk: consecutive observation steps get an orange
+    // arrow so the numbered campaign reads left-to-right on the canvas.
+    if (showAttackPath && pathByNodeId.size >= 2) {
+      const ordered = [...pathByNodeId.entries()]
+        .sort((a, b) => a[1] - b[1])
+        .map(([id, step]) => ({ id, step }));
+      for (let index = 1; index < ordered.length; index += 1) {
+        const from = ordered[index - 1];
+        const to = ordered[index];
+        if (!drawn.has(from.id) || !drawn.has(to.id)) continue;
+        elementList.push({
+          classes: 'attack-path-edge',
+          data: {
+            id: `attack-path:${from.step}->${to.step}`,
+            source: from.id,
+            target: to.id,
+            kind: 'ATTACK_PATH',
+            score: 0,
+            weight: 1,
+            thresholdMet: true,
+            threshold: 'met',
+            label: `${from.step}→${to.step}`,
+            color: '#f59e0b',
+            alertCount: 0,
+            actionCount: 1,
+          },
+        });
+      }
+    }
+
     return { elements: elementList, trimmedNodes: candidateNodes.length - drawnNodes.length };
   }, [
     graph,
@@ -1246,6 +1330,8 @@ export function CandidateGraphView({
     neighbourBudget,
     showPairs,
     strongestPairs,
+    showAttackPath,
+    attackPathSteps,
   ]);
 
   /**
@@ -1512,6 +1598,40 @@ export function CandidateGraphView({
               color: palette.actionInk,
               'text-outline-width': 2,
               'text-outline-color': palette.surface,
+            } as never,
+          },
+          // Numbered attack-path walk between consecutive observation steps.
+          {
+            selector: 'edge[kind = "ATTACK_PATH"]',
+            style: {
+              'curve-style': 'bezier',
+              'line-color': '#f59e0b',
+              'target-arrow-color': '#f59e0b',
+              'target-arrow-shape': 'triangle',
+              'arrow-scale': 1.1,
+              width: 2.5,
+              opacity: 0.95,
+              'line-style': 'solid',
+              label: 'data(label)',
+              'font-size': 9,
+              'font-weight': 'bold',
+              color: '#fbbf24',
+              'text-outline-width': 2,
+              'text-outline-color': palette.surface,
+              'z-index': 20,
+            } as never,
+          },
+          {
+            selector: 'node.attack-path-node',
+            style: {
+              'border-width': 3,
+              'border-color': '#f59e0b',
+              'font-weight': 'bold',
+              'font-size': 11,
+              'text-margin-y': 8,
+              'underlay-color': '#f59e0b',
+              'underlay-opacity': 0.18,
+              'underlay-padding': 5,
             } as never,
           },
           {
@@ -3118,6 +3238,20 @@ export function CandidateGraphView({
               )}
             >
               Pair links
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowAttackPath((value) => !value)}
+              aria-pressed={showAttackPath}
+              title="Number observation nodes in attack-path order (time → kill-chain) and draw directed 1→2→… walk edges."
+              className={clsx(
+                'w-full rounded border px-2 py-1 text-[11px] transition-colors',
+                showAttackPath
+                  ? 'border-amber-500/50 bg-amber-500/10 text-amber-200'
+                  : 'border-[#374151] text-gray-400 hover:border-gray-500'
+              )}
+            >
+              Attack path
             </button>
             {onToggleDetails && (
               <button

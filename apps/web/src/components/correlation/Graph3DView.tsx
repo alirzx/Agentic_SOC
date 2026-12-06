@@ -1044,7 +1044,10 @@ export function Graph3DView({
       positions,
       nodes: nodes.map((node) => ({
         id: node.id,
-        text: shortLabel(node.label, 26),
+        text:
+          typeof node.path_step === 'number' && node.path_step > 0
+            ? `${node.path_step <= 20 ? String.fromCodePoint(0x2460 + node.path_step - 1) : `#${node.path_step}`} ${shortLabel(node.label, 22)}`
+            : shortLabel(node.label, 26),
         color: colorFor(node.kind) || '#94a3b8',
         degree: nodeDegree.get(node.id) ?? 0,
       })),

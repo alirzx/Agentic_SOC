@@ -167,6 +167,11 @@ export interface CandidateGraphNode {
   /** Kill-chain phases for an observation node. */
   kill_chain?: string[];
   observation_key?: string | null;
+  /**
+   * 1-based attack-path step for observation nodes (time → kill-chain order).
+   * Absent on entity nodes and on older API builds.
+   */
+  path_step?: number | null;
 }
 
 export interface CandidateGraphEdge {

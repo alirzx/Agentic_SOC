@@ -1028,6 +1028,8 @@ class CandidateGraphNode(BaseModel):
     #: Kill-chain phases for an observation node (empty for entity nodes).
     kill_chain: list[str] = Field(default_factory=list)
     observation_key: str | None = None
+    #: 1-based attack-path step (time → kill-chain order) for observation nodes.
+    path_step: int | None = None
 
 
 class CandidateGraphEdge(BaseModel):

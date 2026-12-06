@@ -1338,6 +1338,21 @@ class CandidateDiscovery:
         #: Unordered entity pair → the accumulated role edge between them.
         role_edges: dict[tuple[str, str], dict[str, Any]] = {}
 
+        # Attack-path order: earliest first_seen, then kill-chain phase, then
+        # role. Painted as 1..N on observation nodes so the canvas can show a
+        # numbered campaign walk without a second round-trip.
+        def _path_sort_key(obs_key: str) -> tuple[Any, int, str, str]:
+            obs = observations[obs_key]
+            seen = obs.first_seen
+            # Unparsed / missing times sort last.
+            rank = phase_rank(obs)
+            return (seen is None, seen or "", rank if rank is not None else 999, str(obs.role or ""), obs_key)
+
+        path_steps = {
+            key: index + 1
+            for index, key in enumerate(sorted(members, key=_path_sort_key))
+        }
+
         def ensure_entity_node(token: dict[str, Any], entity_id: str, entity_kind: str) -> None:
             entity_node = nodes.get(entity_id)
             if entity_node is None:
@@ -1371,6 +1386,7 @@ class CandidateDiscovery:
                     "techniques": [str(t) for t in (obs.techniques or [])],
                     "kill_chain": [str(phase) for phase in (obs.kill_chain or [])],
                     "observation_key": key,
+                    "path_step": path_steps.get(key),
                 }
 
             linked: set[str] = set()
