@@ -39,10 +39,12 @@ def test_extract_url_ioc():
     assert "malware" in iocs[0]["tags"]
 
 
-def test_extract_skips_revoked():
+def test_extract_keeps_revoked_license_feed_rows():
+    # TIP stamps revoked=True on published rows; we still need them for match.
     client = SoorinTipClient(base_url="http://tip.local", api_key="x")
     iocs = client.extract_iocs([_sample_indicator(revoked=True)])
-    assert iocs == []
+    assert len(iocs) == 1
+    assert iocs[0]["revoked"] is True
 
 
 def test_extract_ipv4_and_domain():

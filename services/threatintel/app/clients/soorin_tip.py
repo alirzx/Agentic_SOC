@@ -261,8 +261,9 @@ class SoorinTipClient:
         for ind in indicators:
             if not isinstance(ind, dict):
                 continue
-            if ind.get("revoked") is True:
-                continue
+            # Soorin TIP license feed commonly stamps revoked=True on published
+            # indicators; skipping them leaves the store empty. Keep the flag
+            # on the IOC for analysts, but still ingest for match/UI.
 
             source_ref = f"{_SOURCE}:{ind.get('id') or ind.get('standard_id') or ''}"
             confidence = _as_int(ind.get("confidence"), default=50)
@@ -311,6 +312,7 @@ class SoorinTipClient:
                         "created": created,
                         "x_opencti_score": score,
                         "indicator_types": ind.get("indicator_types") or [],
+                        "revoked": bool(ind.get("revoked")),
                     }
                 )
         return iocs
