@@ -53,7 +53,8 @@ async def enrich_ioc(ioc_value: str, ioc_type: str) -> dict[str, Any]:
     ti = await match_threatintel_iocs([ioc_value])
     if ti.get("matched"):
         hit = next((i for i in ti.get("iocs", []) if i.get("value") == ioc_value), None)
-        sources = list({*(result.get("sources") or []), "soorin-tip", *(hit or {}).get("tags") or []})
+        hit_tags = list((hit or {}).get("tags") or []) if hit else []
+        sources = list({*(result.get("sources") or []), "soorin-tip", *hit_tags})
         result["ti_match"] = True
         result["ti_sources"] = sorted({s for s in sources if s})
         result["threat_classification"] = result.get("threat_classification") or "malicious"
