@@ -82,6 +82,11 @@ const navSections: NavSection[] = [
         badgeColor: "bg-red-500",
       },
       {
+        label: "SOC Funnel",
+        href: "/soc-funnel",
+        icon: navIcon(Funnel),
+      },
+      {
         label: "Workflow SOC",
         href: "/workflow-soc",
         icon: navIcon(Workflow),
@@ -116,11 +121,11 @@ const navSections: NavSection[] = [
         href: "/graph-explorer",
         icon: navIcon(Waypoints),
       },
-      {
-        label: "Attack Graph",
-        href: "/graph",
-        icon: navIcon(Waypoints),
-      },
+      // {
+      //   label: "Attack Graph",
+      //   href: "/graph",
+      //   icon: navIcon(Waypoints),
+      // },
       {
         label: "AI Copilot",
         href: "/copilot",

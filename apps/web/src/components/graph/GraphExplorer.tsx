@@ -3,8 +3,15 @@
 import dynamic from 'next/dynamic';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import useSWR, { SWRConfig } from 'swr';
+import { CalendarClock, MousePointer2, Network, RefreshCw, Search, ScanSearch, SlidersHorizontal } from 'lucide-react';
 
+import { Card, IconBadge } from '@/components/dashboard/ui';
+import {
+  GRAPH_ACTION as ACTION, GRAPH_CONTROL as CONTROL, GRAPH_DETAILS, GRAPH_ERROR,
+  GRAPH_FIELD, GRAPH_INSET_DETAILS, GRAPH_LINK, GRAPH_NOTICE, GRAPH_PRIMARY_ACTION, GRAPH_ROW, GRAPH_TOGGLE,
+} from './toolbarStyles';
 import { useTenant } from '@/components/layout/TenantProvider';
+import { useGraphRequestScope } from './useGraphRequestScope';
 import { ApiError, AUTH_SESSION_EVENT, AUTH_TOKEN_KEY } from '@/lib/api';
 import {
   displayGraphName, graphEdgeKind, graphRead, type EntityInspector, type EntityMatches, type GraphBinding,
@@ -14,8 +21,6 @@ import {
 
 const KnowledgeCanvas = dynamic(() => import('./KnowledgeCanvas').then(module => module.KnowledgeCanvas), { ssr: false });
 const PAGE = 20;
-const CONTROL = 'rounded-lg border border-border-subtle bg-surface px-3 py-2 text-sm';
-const ACTION = 'rounded-lg border border-border-subtle px-3 py-1.5 text-sm disabled:opacity-50';
 const EMPTY_GRAPH: KnowledgeGraph = { nodes: [], edges: [] };
 
 type RequestGraph = <T>(route: string, params?: GraphParams, signal?: AbortSignal) => Promise<T>;
@@ -78,19 +83,19 @@ function displayFactValue(value: unknown): string {
 function EvidenceList({ evidence }: { evidence: GraphEvidence[] }) {
   if (evidence.length === 0) return <p className="text-sm text-fg-muted">No linked evidence is available.</p>;
   return <ul className="space-y-2">{evidence.map((item, index) => (
-    <li key={index} className="rounded border border-border-subtle p-2 text-sm">
-      <p className="break-all font-medium">{item.filename} · v{item.doc_version}</p>
+    <li key={index} className="rounded-xl border border-surface-border bg-surface-hover/50 p-3 text-sm">
+      <p className="break-words font-gilroy-semibold text-fg-primary">{item.filename} · v{item.doc_version}</p>
       {item.stale && <span className="text-fg-muted">Earlier document version </span>}
       {item.document_deleted && <span className="text-fg-muted">Document removed</span>}
-      {item.quote && <blockquote className="mt-1 whitespace-pre-wrap break-words">{item.quote}</blockquote>}
+      {item.quote && <blockquote className="mt-2 whitespace-pre-wrap break-words border-l-2 border-teal-20/40 pl-3 leading-relaxed text-fg-secondary">{item.quote}</blockquote>}
     </li>
   ))}</ul>;
 }
 
 function ProofSteps({ steps }: { steps: GraphProofStep[] }) {
-  return <ol className="space-y-2 border-l border-border-subtle pl-3">
+  return <ol className="space-y-3 border-l-2 border-teal-20/30 pl-3">
     {steps.map(step => <li key={`${step.seq}:${step.fact_id}`} className="space-y-1">
-      <p className="text-sm">{displayGraphName(step.subject)} → {step.predicate ?? 'Related'} → {displayGraphName(step.object)}</p>
+      <p className="break-words text-sm leading-relaxed text-fg-secondary">{displayGraphName(step.subject)} → {step.predicate ?? 'Related'} → {displayGraphName(step.object)}</p>
       {step.evidence.length > 0 && <EvidenceList evidence={step.evidence} />}
       {step.premises.length > 0 && <ProofSteps steps={step.premises} />}
     </li>)}
@@ -127,76 +132,82 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
   const validAt = at ? Date.parse(at) : null;
   const nodeName = (id: string) => displayGraphName(graph.nodes.find(node => node.id === id)?.name);
 
-  return <aside aria-label="Entity and evidence inspector" className="space-y-4 overflow-auto rounded-xl border border-border-subtle bg-surface p-4 xl:max-h-[48rem]">
-    <h2 className="text-base font-semibold">Inspector</h2>
-    {!entity && !selectedEdge && <p className="text-sm text-fg-muted">Select an entity or a relationship.</p>}
-    {selectedEdge && <section aria-label="Selected relationship" className="space-y-2 text-sm">
-      <h3 className="font-semibold">{selectedEdge.label ?? selectedEdge.predicate ?? 'Relationship'}</h3>
+  return <aside aria-label="Entity and evidence inspector" className="min-w-0 self-start space-y-4 overflow-auto break-words rounded-2xl border border-surface-border bg-surface-card p-5 xl:sticky xl:top-24 xl:max-h-[calc(100vh-7rem)]">
+    <div className="flex items-center gap-3">
+      <IconBadge accent="blue"><ScanSearch className="h-4 w-4" strokeWidth={1.75} /></IconBadge>
+      <h2 className="text-[17px] font-gilroy-semibold text-fg-primary">Inspector</h2>
+    </div>
+    {!entity && !selectedEdge && <div className="flex flex-col items-center gap-3 rounded-xl bg-surface-hover/60 px-4 py-8 text-center">
+      <MousePointer2 aria-hidden="true" className="h-6 w-6 text-fg-muted" strokeWidth={1.5} />
+      <p className="text-sm leading-relaxed text-fg-muted">Select an entity or a relationship.</p>
+    </div>}
+    {selectedEdge && <section aria-label="Selected relationship" className="space-y-2 rounded-xl border border-surface-border bg-surface-hover/50 p-3 text-sm">
+      <h3 className="font-gilroy-semibold text-fg-primary">{selectedEdge.label ?? selectedEdge.predicate ?? 'Relationship'}</h3>
       <p>{graphEdgeKind(selectedEdge)}{selectedEdge.derived && selectedEdge.contested && !selectedEdge.blocked && ' · Derived'}</p>
       {selectedEdge.rule && <p className="text-fg-muted">Rule {selectedEdge.rule}</p>}
       {selectedEdge.said_as && <p className="break-words text-fg-muted">Source wording “{selectedEdge.said_as}”</p>}
-      <p><button type="button" className="underline" onClick={() => onNode(selectedEdge.source)}>{nodeName(selectedEdge.source)}</button>
-        {' → '}<button type="button" className="underline" onClick={() => onNode(selectedEdge.target)}>{nodeName(selectedEdge.target)}</button></p>
+      <p><button type="button" className={GRAPH_LINK} onClick={() => onNode(selectedEdge.source)}>{nodeName(selectedEdge.source)}</button>
+        {' → '}<button type="button" className={GRAPH_LINK} onClick={() => onNode(selectedEdge.target)}>{nodeName(selectedEdge.target)}</button></p>
       {(selectedEdge.holds_from || selectedEdge.holds_to) && <p className="text-fg-muted">
         Effective {selectedEdge.holds_from ? new Date(selectedEdge.holds_from).toLocaleString() : 'from an unknown start'}
         {' to '}{selectedEdge.holds_to ? new Date(selectedEdge.holds_to).toLocaleString() : 'present'}
       </p>}
       {historical && <p className="text-fg-muted">Evidence and proof are available in the current graph.</p>}
     </section>}
-    {detail.isLoading && <p role="status">Loading entity…</p>}
-    {detail.error && <p role="alert" className="text-sm">{errorText(detail.error)}</p>}
+    {detail.isLoading && <p role="status" className={GRAPH_NOTICE}>Loading entity…</p>}
+    {detail.error && <p role="alert" className={GRAPH_ERROR}>{errorText(detail.error)}</p>}
     {data && <>
       <div>
-        <h3 className="break-words text-lg font-semibold">{displayGraphName(data.entity.name)}</h3>
+        <h3 className="break-words text-lg font-gilroy-semibold text-fg-primary">{displayGraphName(data.entity.name)}</h3>
         <p className="text-sm text-fg-muted">{data.entity.type_label ?? 'Unclassified'} · Graph degree {data.entity.degree}</p>
         {data.entity.disambiguator && <p className="text-sm text-fg-muted">{data.entity.disambiguator}</p>}
-        <details className="mt-2 text-xs text-fg-muted"><summary>Entity identifier</summary>{data.entity.id}</details>
+        <details className={`${GRAPH_INSET_DETAILS} mt-3`}><summary>Entity identifier</summary><p className="mt-2 break-all font-mono text-xs text-fg-muted">{data.entity.id}</p></details>
       </div>
       {data.names.filter(name => displayGraphName(name.name) !== data.entity.name && displayGraphName(name.name) !== 'Unnamed entity').length > 0 &&
-        <details className="text-sm"><summary>Recorded names</summary><ul className="mt-1 space-y-1">
+        <details className={GRAPH_INSET_DETAILS}><summary>Recorded names</summary><ul className="mt-3 space-y-2 text-fg-secondary">
           {data.names.filter(name => displayGraphName(name.name) !== data.entity.name && displayGraphName(name.name) !== 'Unnamed entity')
             .map(name => <li key={name.fact_id}>{name.name}</li>)}
         </ul></details>}
-      {!!data.same_name?.length && <details className="text-sm"><summary>Other entities with this name</summary>
+      {!!data.same_name?.length && <details className={GRAPH_INSET_DETAILS}><summary>Other entities with this name</summary>
         <ul className="mt-1 space-y-1">{data.same_name.map(peer => <li key={peer.id}>
-          <button type="button" className="text-left underline" onClick={() => onNode(peer.id)}>
+          <button type="button" className={GRAPH_ROW} onClick={() => onNode(peer.id)}>
             {displayGraphName(peer.name)} · {peer.disambiguator || peer.type_label || peer.id.slice(-8)}
           </button>
         </li>)}</ul>
       </details>}
-      <details open className="text-sm">
-        <summary className="font-medium">Asserted and open facts</summary>
-        <ul className="mt-2 max-h-80 space-y-2 overflow-auto">
+      <details open className={GRAPH_INSET_DETAILS}>
+        <summary>Asserted and open facts</summary>
+        <ul className="mt-3 max-h-80 space-y-3 overflow-auto [overflow-wrap:anywhere]">
           {data.facts.filter(fact => validAt === null ||
             ((!fact.holds_from || Date.parse(fact.holds_from) <= validAt) &&
-              (!fact.holds_to || Date.parse(fact.holds_to) > validAt))).map(fact => <li key={fact.id} className="border-b border-border-subtle pb-2">
-            {fact.direction === 'out' ? '→' : '←'} {fact.predicate_label ?? fact.predicate_key ?? 'Related'}
-            {fact.other_id ? <button type="button" className="ml-1 break-words text-left underline" onClick={() => onNode(fact.other_id!)}>
-              {displayGraphName(fact.other_name)}</button> : <span className="ml-1 break-words">{displayFactValue(fact.object_value)}</span>}
-            {(fact.holds_from || fact.holds_to) && <p className="text-xs text-fg-muted">
+              (!fact.holds_to || Date.parse(fact.holds_to) > validAt))).map(fact => <li key={fact.id} className="border-b border-surface-border pb-3 last:border-0 last:pb-0">
+            <p className="font-gilroy-semibold text-fg-primary">{fact.direction === 'out' ? '→' : '←'} {fact.predicate_label ?? fact.predicate_key ?? 'Related'}</p>
+            {fact.other_id ? <button type="button" className={`${GRAPH_LINK} mt-1 break-words`} onClick={() => onNode(fact.other_id!)}>
+              {displayGraphName(fact.other_name)}</button> : <p className="mt-1 whitespace-pre-wrap text-fg-secondary">{displayFactValue(fact.object_value)}</p>}
+            {(fact.holds_from || fact.holds_to) && <p className="mt-2 text-xs leading-relaxed text-fg-muted">
               Effective {fact.holds_from ? new Date(fact.holds_from).toLocaleString() : 'from an unknown start'}
               {' to '}{fact.holds_to ? new Date(fact.holds_to).toLocaleString() : 'present'}
             </p>}
-            {!historical && fact.evidence_count > 0 && <button type="button" className="ml-2 underline"
+            {!historical && fact.evidence_count > 0 && <button type="button" className={`${GRAPH_LINK} mt-2 text-xs`}
               onClick={() => setProof({ kind: 'facts', id: fact.id, label: fact.predicate_label ?? 'Fact evidence' })}>
               {fact.evidence_count} source{fact.evidence_count > 1 ? 's' : ''}
             </button>}
           </li>)}
         </ul>
       </details>
-      {!historical && data.derived.length > 0 && <details className="text-sm">
+      {!historical && data.derived.length > 0 && <details className={GRAPH_INSET_DETAILS}>
         <summary>Derived facts</summary>
         <ul className="mt-2 space-y-1">{data.derived.map(fact => <li key={fact.id}>
-          <button type="button" className="text-left underline"
+          <button type="button" className={GRAPH_ROW}
             onClick={() => setProof({ kind: 'derived', id: fact.id, label: fact.predicate ?? 'Derived proof' })}>
             {fact.predicate ?? 'Derived relation'} · {displayGraphName(fact.object)}
           </button>
         </li>)}</ul>
       </details>}
-      {!historical && data.blocked.length > 0 && <details className="text-sm">
+      {!historical && data.blocked.length > 0 && <details className={GRAPH_INSET_DETAILS}>
         <summary>Blocked derivations</summary>
         <ul className="mt-2 space-y-1">{data.blocked.map(fact => <li key={fact.violation_id}>
-          <button type="button" className="text-left underline"
+          <button type="button" className={GRAPH_ROW}
             onClick={() => setProof({ kind: 'violations', id: fact.violation_id, label: fact.predicate ?? 'Violation proof' })}>
             {fact.predicate ?? 'Blocked relation'} · {displayGraphName(fact.object)}
           </button>
@@ -205,29 +216,29 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
       {historical ? <p className="text-sm text-fg-muted">Evidence, proof and the full history are available in the current graph.</p> :
         <button type="button" className={ACTION} aria-expanded={historyOpen} onClick={() => setHistoryOpen(!historyOpen)}>Entity history</button>}
     </>}
-    {historyOpen && <section aria-label="Recorded history" className="space-y-2 text-sm">
-      {history.isLoading && <p role="status">Loading recorded history…</p>}
-      {history.error && <p role="alert">{errorText(history.error)}</p>}
-      {history.data?.events.length === 0 && <p>No recorded events.</p>}
-      {history.data?.events.map((event, index) => <p key={`${event.fact_id}:${event.at}:${index}`}>
+    {historyOpen && <section aria-label="Recorded history" className="space-y-3 border-t border-surface-border pt-4 text-sm">
+      {history.isLoading && <p role="status" className={GRAPH_NOTICE}>Loading recorded history…</p>}
+      {history.error && <p role="alert" className={GRAPH_ERROR}>{errorText(history.error)}</p>}
+      {history.data?.events.length === 0 && <p className={GRAPH_NOTICE}>No recorded events.</p>}
+      {history.data?.events.map((event, index) => <p className="border-l-2 border-teal-20/40 pl-3 leading-relaxed text-fg-secondary" key={`${event.fact_id}:${event.at}:${index}`}>
         <time dateTime={event.at}>{new Date(event.at).toLocaleString()}</time> · {event.kind.replaceAll('_', ' ')}
         {event.predicate_label && ` · ${event.predicate_label}`}
         {event.other_name && ` · ${displayGraphName(event.other_name)}`}
       </p>)}
-      {!!history.data && history.data.total > PAGE && <div className="flex items-center gap-2">
+      {!!history.data && history.data.total > PAGE && <div className="flex flex-wrap items-center gap-2">
         <button type="button" className={ACTION} disabled={!page} onClick={() => setPage(page - 1)}>Previous</button>
         <span>Page {page + 1}</span>
         <button type="button" className={ACTION} disabled={(page + 1) * PAGE >= history.data.total}
           onClick={() => setPage(page + 1)}>Next</button>
       </div>}
     </section>}
-    {selectedProof && !historical && <section aria-label="Evidence and proof" className="space-y-2 border-t border-border-subtle pt-3">
-      <h3 className="text-sm font-semibold">{selectedEdge ? (selectedProof.kind === 'facts' ? 'Evidence' : 'Proof') : selectedProof.label}</h3>
-      {evidence.isLoading && <p role="status" className="text-sm">Loading evidence…</p>}
-      {evidence.error && <p role="alert" className="text-sm">{errorText(evidence.error)}</p>}
+    {selectedProof && !historical && <section aria-label="Evidence and proof" className="space-y-3 border-t border-surface-border pt-4">
+      <h3 className="text-[17px] font-gilroy-semibold text-fg-primary">{selectedEdge ? (selectedProof.kind === 'facts' ? 'Evidence' : 'Proof') : selectedProof.label}</h3>
+      {evidence.isLoading && <p role="status" className={GRAPH_NOTICE}>Loading evidence…</p>}
+      {evidence.error && <p role="alert" className={GRAPH_ERROR}>{errorText(evidence.error)}</p>}
       {evidenceRows && <EvidenceList evidence={evidenceRows} />}
       {steps && steps.length > 0 && <ProofSteps steps={steps} />}
-      {evidence.data && !evidenceRows && !steps?.length && <p className="text-sm">No proof is available.</p>}
+      {evidence.data && !evidenceRows && !steps?.length && <p className={GRAPH_NOTICE}>No proof is available.</p>}
     </section>}
   </aside>;
 }
@@ -312,123 +323,158 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
       : name;
   };
 
-  return <div className="space-y-4 [&_button:focus-visible]:outline [&_button:focus-visible]:outline-2 [&_summary:focus-visible]:outline [&_summary:focus-visible]:outline-2">
+  return <div className="space-y-5 font-gilroy-medium text-fg-primary [&_summary]:cursor-pointer [&_summary]:rounded [&_summary]:font-gilroy-semibold [&_summary]:text-fg-primary [&_summary]:transition-colors [&_summary:hover]:text-fg-secondary [&_summary:focus-visible]:outline-none [&_summary:focus-visible]:ring-2 [&_summary:focus-visible]:ring-teal-20/50">
     <div className="flex flex-wrap items-end justify-between gap-3">
-      <div><h1 className="text-2xl font-semibold">Graph Explorer</h1>
-        <p className="text-sm font-medium">{workspaceName}</p>
+      <div className="min-w-0 space-y-1 break-words"><h1 className="text-[26px] leading-tight font-gilroy-semibold text-fg-primary">Graph Explorer</h1>
+        <p className="text-sm text-fg-secondary">{workspaceName}</p>
         <p className="text-sm text-fg-muted">{binding.knowledge_base!.name} · {historical ? 'Historical snapshot' : 'Current graph'}</p></div>
       <button type="button" className={ACTION} disabled={snapshot.isValidating}
-        onClick={() => { void snapshot.mutate(); }}>Refresh graph</button>
+        onClick={() => { void snapshot.mutate(); }}>
+        <RefreshCw aria-hidden="true" className={`h-4 w-4 ${snapshot.isValidating ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+        Refresh graph</button>
     </div>
-    <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]">
-      <div className="min-w-0 space-y-3">
-        <form className="flex flex-wrap items-end gap-2 rounded-xl border border-border-subtle bg-surface p-3"
-          onSubmit={event => {
-            event.preventDefault();
-            setTime({
-              at: draftAt ? new Date(draftAt).toISOString() : undefined,
-              asOf: draftAsOf ? new Date(draftAsOf).toISOString() : undefined,
-            });
-            setSearchPage(0);
-            setSelectedEdge(null);
-          }}>
-          <label className="flex flex-col gap-1 text-xs">Valid time (local)
-            <input aria-label="Valid time" type="datetime-local" value={draftAt} className={CONTROL}
-              onChange={event => setDraftAt(event.target.value)} />
-          </label>
-          <label className="flex flex-col gap-1 text-xs">Knowledge time (local)
-            <input aria-label="Knowledge time" type="datetime-local" value={draftAsOf} className={CONTROL}
-              onChange={event => setDraftAsOf(event.target.value)} />
-          </label>
-          <button type="submit" className={ACTION}>Apply time</button>
-          {historical && <button type="button" className={ACTION} onClick={() => {
-            setDraftAt(''); setDraftAsOf(''); setTime({}); setSearchPage(0); setSelectedEdge(null);
-          }}>Return to current graph</button>}
-        </form>
-        <div className="rounded-xl border border-border-subtle bg-surface p-3">
-          <label className="block text-sm font-medium" htmlFor="graph-explorer-search">Search all entities</label>
-          <input id="graph-explorer-search" type="search" className={`${CONTROL} mt-2 w-full`}
-            placeholder="Search by name, address, title or identifier" maxLength={512} value={queryInput}
-            onChange={event => setQueryInput(event.target.value)}
-            onKeyDown={event => { if (event.key === 'Enter' && queryInput.trim() === query && search.data?.entities[0]) choose(search.data.entities[0].id); }} />
-          {search.isLoading && <p role="status" className="mt-2 text-sm">Searching…</p>}
-          {search.error && <p role="alert" className="mt-2 text-sm">{errorText(search.error)} <button type="button" className="underline" onClick={() => void search.mutate()}>Retry</button></p>}
-          {search.data && query && <div className="mt-2 text-sm">
-            <p className="text-fg-muted">{search.data.total ? `${search.data.total} matching entities` : 'No matching entities.'}</p>
-            <ul className="max-h-60 overflow-auto">{search.data.entities.map(node => <li key={node.id}>
-              <button type="button" className="w-full rounded px-2 py-1 text-left hover:bg-surface-raised" onClick={() => choose(node.id)}>
-                {label(node)} <span className="text-fg-muted">· {node.type_label ?? 'Unclassified'}</span>
-              </button>
-            </li>)}</ul>
-            {search.data.total > PAGE && <div className="flex items-center gap-2">
-              <button type="button" className={ACTION} disabled={searchPage === 0} onClick={() => setSearchPage(searchPage - 1)}>Previous results</button>
-              <span>Page {searchPage + 1}</span>
-              <button type="button" className={ACTION} disabled={(searchPage + 1) * PAGE >= search.data.total} onClick={() => setSearchPage(searchPage + 1)}>Next results</button>
+    <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_22rem]">
+      <div className="min-w-0 space-y-5">
+        <section aria-labelledby="graph-controls-heading" className="overflow-hidden rounded-2xl border border-surface-border bg-surface-card">
+          <div className="p-5">
+            <div className="mb-4 flex items-center gap-3">
+              <IconBadge accent="teal"><SlidersHorizontal className="h-4 w-4" strokeWidth={1.75} /></IconBadge>
+              <div>
+                <h2 id="graph-controls-heading" className="text-[17px] font-gilroy-semibold text-fg-primary">Explore the graph</h2>
+                <p className="mt-0.5 text-xs text-fg-muted">Find an entity, then refine the visible graph.</p>
+              </div>
+            </div>
+            <label className="block text-xs font-gilroy-medium text-fg-muted" htmlFor="graph-explorer-search">Search all entities</label>
+            <div className="relative mt-2">
+              <Search aria-hidden="true" className="pointer-events-none absolute left-4 top-1/2 h-[18px] w-[18px] -translate-y-1/2 text-fg-muted" strokeWidth={1.75} />
+              <input id="graph-explorer-search" type="search" className={`${CONTROL} w-full pl-11 placeholder:text-fg-subtle`}
+                placeholder="Search by name, address, title or identifier" maxLength={512} value={queryInput}
+                onChange={event => setQueryInput(event.target.value)}
+                onKeyDown={event => { if (event.key === 'Enter' && queryInput.trim() === query && search.data?.entities[0]) choose(search.data.entities[0].id); }} />
+            </div>
+            {search.isLoading && <p role="status" className={`${GRAPH_NOTICE} mt-3`}>Searching…</p>}
+            {search.error && <p role="alert" className={`${GRAPH_ERROR} mt-3`}>{errorText(search.error)} <button type="button" className={GRAPH_LINK} onClick={() => void search.mutate()}>Retry</button></p>}
+            {search.data && query && <div className="mt-2 text-sm">
+              <p className="text-fg-muted">{search.data.total ? `${search.data.total} matching entities` : 'No matching entities.'}</p>
+              <ul className="mt-3 max-h-60 space-y-1 overflow-auto break-words">{search.data.entities.map(node => <li key={node.id}>
+                <button type="button" className={GRAPH_ROW} onClick={() => choose(node.id)}>
+                  {label(node)} <span className="text-fg-muted">· {node.type_label ?? 'Unclassified'}</span>
+                </button>
+              </li>)}</ul>
+              {search.data.total > PAGE && <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-surface-border pt-3">
+                <button type="button" className={ACTION} disabled={searchPage === 0} onClick={() => setSearchPage(searchPage - 1)}>Previous results</button>
+                <span>Page {searchPage + 1}</span>
+                <button type="button" className={ACTION} disabled={(searchPage + 1) * PAGE >= search.data.total} onClick={() => setSearchPage(searchPage + 1)}>Next results</button>
+              </div>}
             </div>}
-          </div>}
-        </div>
-        <div className="flex flex-wrap items-center gap-3 text-sm" role="group" aria-label="Visible graph filters">
-          {entity ? <>
-            <button type="button" className={ACTION} onClick={() => { setEntity(null); setSelectedEdge(null); }}>Back to overview</button>
-            <label>Neighborhood <select aria-label="Neighborhood hops" className={CONTROL} value={hops} onChange={event => setHops(Number(event.target.value))}>
-              <option value={1}>1 hop</option><option value={2}>2 hops</option>
+          </div>
+          <div className="flex flex-wrap items-end gap-3 border-t border-surface-border px-5 py-4" role="group" aria-label="Visible graph filters">
+            {entity ? <>
+              <button type="button" className={ACTION} onClick={() => { setEntity(null); setSelectedEdge(null); }}>Back to overview</button>
+              <label className={GRAPH_FIELD}>Neighborhood <select aria-label="Neighborhood hops" className={CONTROL} value={hops} onChange={event => setHops(Number(event.target.value))}>
+                <option value={1}>1 hop</option><option value={2}>2 hops</option>
+              </select></label>
+            </> : <label className={GRAPH_FIELD}>Overview nodes <select className={CONTROL} value={limit} onChange={event => setLimit(Number(event.target.value))}>
+              <option value={50}>50</option><option value={150}>150</option><option value={300}>300</option>
+            </select></label>}
+            <label className={`${GRAPH_FIELD} flex-1 basis-40`}>Entity type <select aria-label="Entity type" className={CONTROL} value={kind} onChange={event => setKind(event.target.value)}>
+              <option value="">All types</option>
+              {ontology.data?.entity_types.map(type => <option key={type.id} value={type.key}>{type.label}</option>)}
             </select></label>
-          </> : <label>Overview nodes <select className={CONTROL} value={limit} onChange={event => setLimit(Number(event.target.value))}>
-            <option value={50}>50</option><option value={150}>150</option><option value={300}>300</option>
-          </select></label>}
-          <label>Entity type <select aria-label="Entity type" className={CONTROL} value={kind} onChange={event => setKind(event.target.value)}>
-            <option value="">All types</option>
-            {ontology.data?.entity_types.map(type => <option key={type.id} value={type.key}>{type.label}</option>)}
-          </select></label>
-          <label>Relation type <select aria-label="Relation type" className={CONTROL} value={relation} onChange={event => setRelation(event.target.value)}>
-            <option value="">All relations</option>
-            {ontology.data?.relation_types.map(type => <option key={type.id} value={type.key}>{type.label}</option>)}
-            {[...new Set(fullGraph.edges.filter(edge => edge.inferred).flatMap(edge => edge.predicate ? [edge.predicate] : []))]
-              .map(predicate => <option key={predicate} value={predicate}>{predicate}</option>)}
-          </select></label>
-          <label className="inline-flex items-center gap-2">
-            <input type="checkbox" checked={showDerived} onChange={event => setShowDerived(event.target.checked)} /> Derived edges
-          </label>
-          <label className="inline-flex items-center gap-2">
-            <input type="checkbox" checked={contestedOnly} onChange={event => setContestedOnly(event.target.checked)} /> Contested and blocked only
-          </label>
-          {(kind || relation || contestedOnly || !showDerived) && <button type="button" className={ACTION}
-            onClick={() => { setKind(''); setRelation(''); setContestedOnly(false); setShowDerived(true); setRelationshipPage(0); }}>Reset filters</button>}
-        </div>
-        <div role="status" className="text-sm text-fg-muted">
+            <label className={`${GRAPH_FIELD} flex-1 basis-40`}>Relation type <select aria-label="Relation type" className={CONTROL} value={relation} onChange={event => setRelation(event.target.value)}>
+              <option value="">All relations</option>
+              {ontology.data?.relation_types.map(type => <option key={type.id} value={type.key}>{type.label}</option>)}
+              {[...new Set(fullGraph.edges.filter(edge => edge.inferred).flatMap(edge => edge.predicate ? [edge.predicate] : []))]
+                .map(predicate => <option key={predicate} value={predicate}>{predicate}</option>)}
+            </select></label>
+            <label className={GRAPH_TOGGLE}>
+              <input type="checkbox" className="h-4 w-4 accent-teal-20 focus-visible:outline-teal-20" checked={showDerived} onChange={event => setShowDerived(event.target.checked)} /> Derived edges
+            </label>
+            <label className={GRAPH_TOGGLE}>
+              <input type="checkbox" className="h-4 w-4 accent-teal-20 focus-visible:outline-teal-20" checked={contestedOnly} onChange={event => setContestedOnly(event.target.checked)} /> Contested and blocked only
+            </label>
+            {(kind || relation || contestedOnly || !showDerived) && <button type="button" className={ACTION}
+              onClick={() => { setKind(''); setRelation(''); setContestedOnly(false); setShowDerived(true); setRelationshipPage(0); }}>Reset filters</button>}
+          </div>
+          <details className="border-t border-surface-border bg-surface-hover/30 px-5 py-4">
+            <summary className="text-sm">
+              <span className="ml-1 inline-flex flex-wrap items-center gap-2 align-middle">
+                <CalendarClock aria-hidden="true" className="h-4 w-4 text-fg-muted" strokeWidth={1.75} />
+                Graph timeline
+                <span className="rounded-full border border-surface-border bg-surface-card px-2.5 py-0.5 text-xs font-gilroy-medium text-fg-muted">
+                  {historical ? 'Historical snapshot' : 'Current graph'}
+                </span>
+              </span>
+            </summary>
+            <p id="graph-timeline-help" className="mt-3 text-xs leading-relaxed text-fg-muted">
+              Optional: valid time is when facts held; knowledge time is what had been recorded by then. Both use your local timezone.
+            </p>
+            <form className="flex flex-wrap items-end gap-3 pt-4" aria-label="Graph timeline"
+              onSubmit={event => {
+                event.preventDefault();
+                setTime({
+                  at: draftAt ? new Date(draftAt).toISOString() : undefined,
+                  asOf: draftAsOf ? new Date(draftAsOf).toISOString() : undefined,
+                });
+                setSearchPage(0);
+                setSelectedEdge(null);
+              }}>
+              <label className={`${GRAPH_FIELD} w-full sm:w-auto sm:flex-1`}>Valid time (local)
+                <input aria-label="Valid time" aria-describedby="graph-timeline-help" type="datetime-local" value={draftAt} className={`${CONTROL} w-full`}
+                  onChange={event => setDraftAt(event.target.value)} />
+              </label>
+              <label className={`${GRAPH_FIELD} w-full sm:w-auto sm:flex-1`}>Knowledge time (local)
+                <input aria-label="Knowledge time" aria-describedby="graph-timeline-help" type="datetime-local" value={draftAsOf} className={`${CONTROL} w-full`}
+                  onChange={event => setDraftAsOf(event.target.value)} />
+              </label>
+              <button type="submit" className={GRAPH_PRIMARY_ACTION}>Apply time</button>
+              {historical && <button type="button" className={ACTION} onClick={() => {
+                setDraftAt(''); setDraftAsOf(''); setTime({}); setSearchPage(0); setSelectedEdge(null);
+              }}>Return to current graph</button>}
+            </form>
+          </details>
+        </section>
+        <div role="status" className="rounded-2xl border border-surface-border bg-surface-card px-4 py-3 text-xs leading-relaxed text-fg-muted">
           {snapshot.isValidating ? 'Refreshing graph…' : snapshot.data && `Last refreshed ${new Date(snapshot.data.receivedAt).toLocaleTimeString()}`}
           {snapshot.data && ` · ${displayed.nodes.length} visible nodes · ${displayed.edges.length} visible edges`}
           {fullGraph.total_nodes !== undefined && ` · KB totals ${fullGraph.total_nodes} nodes / ${fullGraph.total_edges} edges`}
           {entity && fullGraph.nodes.length === 300 && ' · Neighborhood limit reached'}
         </div>
-        {snapshot.error && <p role="alert" className="rounded-lg border border-border-subtle p-3 text-sm">
+        {snapshot.error && <p role="alert" className={GRAPH_ERROR}>
           {errorText(snapshot.error)} {snapshot.data && 'Showing the last successful refresh.'}
         </p>}
+        {snapshot.isLoading && <Card className="flex min-h-80 flex-col items-center justify-center gap-3 p-6">
+          <RefreshCw aria-hidden="true" className="h-6 w-6 animate-spin text-teal-20 motion-reduce:animate-none" strokeWidth={1.5} />
+          <p role="status" className="text-sm text-fg-muted">Loading graph…</p>
+        </Card>}
         {snapshot.data && <>
-          {displayed.nodes.length === 0 ? <p className="rounded-xl border border-border-subtle p-6 text-sm">No nodes match this view.</p> :
+          {displayed.nodes.length === 0 ? <Card className="flex min-h-80 flex-col items-center justify-center gap-3 p-6 text-center">
+            <IconBadge accent="slate" size={48}><Network className="h-6 w-6" strokeWidth={1.5} /></IconBadge>
+            <p className="text-sm text-fg-muted">No nodes match this view.</p>
+          </Card> :
             <KnowledgeCanvas graph={displayed} selected={entity} selectedEdge={selectedEdge?.id ?? null}
               onNode={choose} onEdge={edge => setSelectedEdge(edge.id)} />}
           <p className="text-xs text-fg-muted">Visible graph filters affect this view. Search covers the full knowledge base.</p>
-          <details className="rounded-lg border border-border-subtle p-3 text-sm">
+          <details className={GRAPH_DETAILS}>
             <summary>Graph legend</summary>
-            <p className="mt-2 text-fg-muted">Arrows point from subject to object. Solid lines show ontology relations, dots show open predicates, and dashes show derived or contested relations. A T-shaped end marks a blocked claim. Circles and squares follow the knowledge base ontology.</p>
+            <p className="mt-3 leading-relaxed text-fg-muted">Arrows point from subject to object. Solid lines show ontology relations, dots show open predicates, and dashes show derived or contested relations. A T-shaped end marks a blocked claim. Circles and squares follow the knowledge base ontology.</p>
           </details>
-          <details className="rounded-lg border border-border-subtle p-3 text-sm">
+          <details className={GRAPH_DETAILS}>
             <summary>Visible entities</summary>
-            <ul className="mt-2 max-h-44 overflow-auto">{displayed.nodes.map(node => <li key={node.id}>
-              <button type="button" className="py-1 text-left underline" onClick={() => choose(node.id)}>
+            <ul className="mt-3 max-h-60 space-y-1 overflow-auto break-words">{displayed.nodes.map(node => <li key={node.id}>
+              <button type="button" className={GRAPH_ROW} onClick={() => choose(node.id)}>
                 {displayGraphName(node.name)} · {node.type_label ?? 'Unclassified'}
               </button>
             </li>)}</ul>
           </details>
-          <details className="rounded-lg border border-border-subtle p-3 text-sm">
+          <details className={GRAPH_DETAILS}>
             <summary>Visible relationships</summary>
-            <ul className="mt-2 max-h-44 overflow-auto">{displayed.edges.slice(visibleRelationshipPage * 30, (visibleRelationshipPage + 1) * 30).map(edge => <li key={edge.id}>
-              <button type="button" className="py-1 text-left underline" onClick={() => setSelectedEdge(edge.id)}>
+            <ul className="mt-3 max-h-60 space-y-1 overflow-auto break-words">{displayed.edges.slice(visibleRelationshipPage * 30, (visibleRelationshipPage + 1) * 30).map(edge => <li key={edge.id}>
+              <button type="button" className={GRAPH_ROW} onClick={() => setSelectedEdge(edge.id)}>
                 {edge.label ?? edge.predicate ?? 'Relationship'} · {graphEdgeKind(edge)}
               </button>
             </li>)}</ul>
-            {lastRelationshipPage > 0 && <div className="mt-2 flex items-center gap-2">
+            {lastRelationshipPage > 0 && <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-surface-border pt-3">
               <button type="button" className={ACTION} disabled={!visibleRelationshipPage}
                 onClick={() => setRelationshipPage(visibleRelationshipPage - 1)}>Previous relationships</button>
               <span>Page {visibleRelationshipPage + 1} of {lastRelationshipPage + 1}</span>
@@ -447,19 +493,20 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
 function ScopedGraph({ workspace, workspaceName, binding, onAccessLost }: {
   workspace: string; workspaceName: string; binding: GraphBinding; onAccessLost: (error: unknown) => void;
 }) {
-  const controller = useRef<AbortController | null>(null);
-  useEffect(() => () => controller.current?.abort(), []);
+  const scope = useGraphRequestScope();
   const read: RequestGraph = async <T,>(route: string, params: GraphParams = {}, signal?: AbortSignal) => {
-    if (!controller.current || controller.current.signal.aborted) controller.current = new AbortController();
-    const active = signal ? AbortSignal.any([signal, controller.current.signal]) : controller.current.signal;
+    const active = signal ? AbortSignal.any([signal, scope.controller.signal]) : scope.controller.signal;
     try {
       const result = await graphRead<T>(workspace, route, params, active, binding.binding_generation);
+      scope.assertActive();
       active.throwIfAborted();
       return result;
     } catch (error) {
-      if (!active.aborted && accessLost(error)) {
+      scope.assertActive();
+      active.throwIfAborted();
+      if (accessLost(error)) {
         onAccessLost(error);
-        controller.current.abort();
+        scope.controller.abort();
       }
       throw error;
     }
@@ -474,15 +521,17 @@ const graphCache = {
 };
 
 function BoundWorkspace({ workspace, workspaceName }: { workspace: string; workspaceName: string }) {
-  const controller = useRef<AbortController | null>(null);
+  const scope = useGraphRequestScope();
   const [blocked, setBlocked] = useState<unknown>(null);
-  useEffect(() => () => controller.current?.abort(), []);
   const binding = useSWR(['tkg-binding', workspace], async () => {
-    if (!controller.current || controller.current.signal.aborted) controller.current = new AbortController();
-    const signal = controller.current.signal;
-    const result = await graphRead<GraphBinding>(workspace, '/binding', {}, signal);
-    signal.throwIfAborted();
-    return result;
+    try {
+      const result = await graphRead<GraphBinding>(workspace, '/binding', {}, scope.controller.signal);
+      scope.assertActive();
+      return result;
+    } catch (error) {
+      scope.assertActive();
+      throw error;
+    }
   }, { refreshInterval: 20000, refreshWhenHidden: false });
   const content = binding.data;
   const rebind = async () => {
@@ -503,13 +552,16 @@ function BoundWorkspace({ workspace, workspaceName }: { workspace: string; works
     </SWRConfig>;
   }
   const error = binding.error || blocked;
-  return <section className="space-y-3">
-    <h1 className="text-2xl font-semibold">Graph Explorer</h1>
-    <p role={error ? 'alert' : 'status'} className="text-sm">
-      {binding.isLoading ? 'Checking the workspace graph…' : error ? errorText(error) :
-        (content?.workspace_id === workspace && states[content.state]) || 'The workspace graph is unavailable.'}
-    </p>
-    {!binding.isLoading && <button type="button" className={ACTION} disabled={binding.isValidating} onClick={() => void rebind()}>Retry</button>}
+  return <section className="space-y-5 font-gilroy-medium text-fg-primary">
+    <h1 className="text-[26px] leading-tight font-gilroy-semibold">Graph Explorer</h1>
+    <Card className="space-y-4 p-6">
+      <IconBadge accent="slate" size={48}><Network className="h-6 w-6" strokeWidth={1.5} /></IconBadge>
+      <p role={error ? 'alert' : 'status'} className={error ? GRAPH_ERROR : 'text-sm leading-relaxed text-fg-muted'}>
+        {binding.isLoading ? 'Checking the workspace graph…' : error ? errorText(error) :
+          (content?.workspace_id === workspace && states[content.state]) || 'The workspace graph is unavailable.'}
+      </p>
+      {!binding.isLoading && <button type="button" className={ACTION} disabled={binding.isValidating} onClick={() => void rebind()}>Retry</button>}
+    </Card>
   </section>;
 }
 
@@ -526,9 +578,12 @@ export function GraphExplorer() {
       window.removeEventListener('storage', storage);
     };
   }, []);
-  if (!current) return <section className="space-y-2">
-    <h1 className="text-2xl font-semibold">Graph Explorer</h1>
-    <p role="status">{loading ? 'Loading workspace…' : 'Select a workspace to open its graph.'}</p>
+  if (!current) return <section className="space-y-5 font-gilroy-medium text-fg-primary">
+    <h1 className="text-[26px] leading-tight font-gilroy-semibold">Graph Explorer</h1>
+    <Card className="space-y-4 p-6">
+      <IconBadge accent="slate" size={48}><Network className="h-6 w-6" strokeWidth={1.5} /></IconBadge>
+      <p role="status" className="text-sm leading-relaxed text-fg-muted">{loading ? 'Loading workspace…' : 'Select a workspace to open its graph.'}</p>
+    </Card>
   </section>;
   return <SWRConfig key={`${sessionGeneration}:${current.id}`} value={graphCache}>
     <BoundWorkspace workspace={current.id} workspaceName={current.name} />

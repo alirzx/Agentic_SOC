@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { useTheme } from '@/components/theme/ThemeProvider';
 import { displayGraphName, graphEdgeKind, type KnowledgeEdge, type KnowledgeGraph } from '@/lib/tkgGraph';
+import { GRAPH_ACTION } from './toolbarStyles';
 
 interface CanvasProps {
   graph: KnowledgeGraph;
@@ -25,7 +26,7 @@ export function graphStyles(theme: 'light' | 'dark'): StylesheetJson {
   return [
     { selector: 'node', style: {
       'background-color': 'data(color)', shape: 'ellipse', width: 26, height: 26,
-      label: 'data(label)', 'font-size': 12, 'text-valign': 'bottom',
+      label: 'data(label)', 'font-family': 'Gilroy, sans-serif', 'font-size': 12, 'text-valign': 'bottom',
       'text-margin-y': 5, 'text-max-width': '144px', 'text-wrap': 'ellipsis',
       color: label, 'text-outline-color': outline, 'text-outline-width': 1.5,
       'border-color': line, 'border-width': 1,
@@ -45,7 +46,7 @@ export function graphStyles(theme: 'light' | 'dark'): StylesheetJson {
       'line-color': blocked, 'target-arrow-color': blocked, 'line-style': 'dotted', 'target-arrow-shape': 'tee',
     } },
     { selector: 'edge.focused', style: {
-      label: 'data(label)', 'font-size': 12, color: label,
+      label: 'data(label)', 'font-family': 'Gilroy, sans-serif', 'font-size': 12, color: label,
       'text-outline-color': outline, 'text-outline-width': 2, width: 3,
     } },
   ];
@@ -126,14 +127,14 @@ export function KnowledgeCanvas({ graph, selected, selectedEdge, onNode, onEdge 
   useEffect(() => { if (core.current) updateGraph(core.current, graph); }, [graph]);
   useEffect(() => { if (core.current) highlightGraph(core.current, selected, selectedEdge); }, [graph, selected, selectedEdge]);
 
-  const button = 'rounded px-3 py-1 hover:bg-surface-raised focus-visible:outline focus-visible:outline-2';
+  const button = GRAPH_ACTION;
   return (
-    <div className="relative flex-1 overflow-hidden rounded-xl border border-border-subtle bg-surface-raised"
+    <div className="relative flex-1 overflow-hidden rounded-2xl border border-surface-border bg-surface-card"
       style={{ minHeight: expanded ? 'max(30rem, 70vh)' : '30rem' }}>
       <div className="absolute inset-0">
         <div ref={host} className="h-full w-full" aria-label="Interactive directed graph" />
       </div>
-      <div className="absolute bottom-3 right-3 flex flex-wrap gap-1 rounded-lg border border-border-subtle bg-surface p-1 text-fg-primary shadow-sm">
+      <div role="group" aria-label="Graph canvas controls" className="absolute bottom-3 right-3 left-3 flex flex-wrap justify-end gap-2 rounded-2xl border border-surface-border bg-surface-card p-2 text-fg-primary shadow-sm sm:left-auto sm:max-w-[calc(100%-1.5rem)]">
         <button type="button" className={button} aria-label="Zoom out" onClick={() => {
           const cy = core.current; if (cy) cy.zoom({ level: cy.zoom() / 1.2, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } });
         }}>−</button>

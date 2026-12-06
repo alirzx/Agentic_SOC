@@ -1,5 +1,6 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { StrictMode } from 'react';
 import { ApiError, AUTH_SESSION_EVENT } from '@/lib/api';
 
 import { GraphExplorer } from './GraphExplorer';
@@ -42,6 +43,76 @@ describe('Graph Explorer', () => {
   afterEach(() => {
     graphRead.mockReset();
     tenant.current = { id: 'cao' };
+  });
+
+  it('keeps initial graph requests alive through Strict Mode effect replay', async () => {
+    serveReads();
+    const reads = graphRead.getMockImplementation()!;
+    const aborted = vi.fn();
+    graphRead.mockImplementation(async (workspace, route, params, signal) => {
+      signal.addEventListener('abort', aborted, { once: true });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      signal.throwIfAborted();
+      return reads(workspace, route, params);
+    });
+
+    render(<StrictMode><GraphExplorer /></StrictMode>);
+
+    await screen.findByTestId('graph-canvas');
+    expect(aborted).not.toHaveBeenCalled();
+    for (const route of ['/binding', '/graph/overview', '/ontology']) {
+      expect(graphRead.mock.calls.filter(([, path]) => path === route)).toHaveLength(1);
+    }
+  });
+
+  it.each(['/binding', '/graph/overview'])('aborts pending %s on a real workspace change and ignores its late result', async route => {
+    serveReads();
+    const reads = graphRead.getMockImplementation()!;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    graphRead.mockImplementation(async (workspace, path, params) => {
+      // Deliberately ignore abort in the transport to exercise the late-result guard.
+      if (workspace === 'cao' && path === route) await pending;
+      return reads(workspace, path, params);
+    });
+    const view = render(<StrictMode><GraphExplorer /></StrictMode>);
+    await waitFor(() => expect(graphRead.mock.calls.some(([, path]) => path === route)).toBe(true));
+    const previous = graphRead.mock.calls.find(([, path]) => path === route)!;
+    expect(previous[3].aborted).toBe(false);
+
+    tenant.current = { id: 'demo' };
+    view.rerender(<StrictMode><GraphExplorer /></StrictMode>);
+    await waitFor(() => expect(previous[3].aborted).toBe(true));
+    await act(async () => { release(); await pending; });
+
+    expect(await screen.findByText('Synthetic Demo · Current graph')).toBeVisible();
+    expect(screen.queryByText('Synthetic CAO · Current graph')).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it.each(['session change', 'unmount'])('aborts outstanding graph reads after %s', async action => {
+    serveReads();
+    const reads = graphRead.getMockImplementation()!;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    let hold = true;
+    graphRead.mockImplementation(async (workspace, route, params) => {
+      if (hold && (route === '/graph/overview' || route === '/ontology')) await pending;
+      return reads(workspace, route, params);
+    });
+    const view = render(<StrictMode><GraphExplorer /></StrictMode>);
+    await waitFor(() => expect(graphRead.mock.calls.some(([, path]) => path === '/ontology')).toBe(true));
+    const signals = graphRead.mock.calls.map(([, , , signal]) => signal as AbortSignal);
+    expect(signals.every(signal => !signal.aborted)).toBe(true);
+
+    hold = false;
+    if (action === 'session change') fireEvent(window, new Event(AUTH_SESSION_EVENT));
+    else view.unmount();
+    await waitFor(() => expect(signals.every(signal => signal.aborted)).toBe(true));
+    await act(async () => { release(); await pending; });
+
+    if (action === 'session change') expect(await screen.findByTestId('graph-canvas')).toBeVisible();
+    else expect(screen.queryByTestId('graph-canvas')).not.toBeInTheDocument();
   });
 
   it('searches globally, pages results and opens a neighborhood', async () => {
@@ -94,6 +165,9 @@ describe('Graph Explorer', () => {
     expect(newSearch).toHaveValue('');
     expect(screen.queryByText('Synthetic CAO result')).not.toBeInTheDocument();
 
+    expect(screen.getByLabelText('Valid time')).not.toBeVisible();
+    fireEvent.click(screen.getByText('Graph timeline'));
+    expect(screen.getByLabelText('Valid time')).toBeVisible();
     fireEvent.change(screen.getByLabelText('Valid time'), { target: { value: '2026-11-30T10:00' } });
     fireEvent.change(screen.getByLabelText('Knowledge time'), { target: { value: '2026-12-01T10:00' } });
     fireEvent.click(screen.getByRole('button', { name: 'Apply time' }));

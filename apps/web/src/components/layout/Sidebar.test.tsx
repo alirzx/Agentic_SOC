@@ -52,7 +52,7 @@ describe('Sidebar', () => {
     expect(insights).toHaveAttribute('href', '/dashboards/soc-insights');
 
     expect(screen.getByRole('link', { name: 'Graph Explorer' })).toHaveAttribute('href', '/graph-explorer');
-    expect(screen.getByRole('link', { name: 'Attack Graph' })).toHaveAttribute('href', '/graph');
+    expect(screen.queryByRole('link', { name: 'Attack Graph' })).not.toBeInTheDocument();
 
     const users = screen.getByRole('link', { name: /^users$/i });
     expect(users).toHaveAttribute('href', '/settings/users');
