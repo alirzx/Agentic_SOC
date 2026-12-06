@@ -804,6 +804,8 @@ export function CorrelationInspectModal({
             pair={selectedPair}
             nodes={graphNodes}
             siblings={selectedEdgeSiblings}
+            observations={observations}
+            timeline={candidate?.timeline ?? []}
             onDismiss={() => setSelectedEdgeId(null)}
             onFocus={(nodeId) => {
               setFocusId(nodeId);

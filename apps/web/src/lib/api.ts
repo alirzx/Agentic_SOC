@@ -3776,10 +3776,16 @@ export const threatIntelApi = {
       body: JSON.stringify({ iocs }),
     }),
 
-  list: (filters: { type?: IndicatorType; tag?: string; q?: string } = {}) =>
+  list: (filters: { type?: IndicatorType; tag?: string; q?: string; limit?: number } = {}) =>
     request<{ indicators: ThreatIndicator[]; total: number }>(
       '/api/v1/threat-intel/indicators',
-      { params: filters as Record<string, string> },
+      {
+        params: {
+          ...(filters as Record<string, string | number | undefined>),
+          // Console inbox — pull the max page so workspace fan-out feeds are visible.
+          limit: filters.limit ?? 500,
+        },
+      },
     ),
 };
 

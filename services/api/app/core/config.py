@@ -188,6 +188,10 @@ class Settings(BaseSettings):
     SOORIN_TIP_API_KEY: str = ""
     SOORIN_TIP_POLL_INTERVAL: int = 86400
     SOORIN_TIP_BACKFILL_DAYS: int = 90
+    # After the initial backfill, each poll pulls every IOC created in this
+    # rolling window (default 24h), paging until the feed is exhausted — not
+    # a single page (TIP often returns ~100 indicators per page).
+    SOORIN_TIP_WINDOW_HOURS: int = 24
     SOORIN_TIP_MAX_PAGES_PER_RUN: int = 10_000
     SOORIN_TIP_WORKER_ENABLED: bool = True
     # Catalog / schemas stay snappy; live ``test_connection`` (esp. Splunk)

@@ -1371,7 +1371,13 @@ class CandidateDiscovery:
         for key in members:
             obs = observations[key]
             node_id = f"obs:{key}"
-            label = obs.role or (obs.techniques[0] if obs.techniques else "observation")
+            # Prefer a MITRE id over the catch-all role so the canvas is readable
+            # when assign_role fell through to ``general:intrusion``.
+            role = str(obs.role or "")
+            if role.startswith("general:") and obs.techniques:
+                label = str(obs.techniques[0])
+            else:
+                label = role or (obs.techniques[0] if obs.techniques else "observation")
             tokens = observation_token_payload(obs)
             endpoints = observation_endpoints(tokens)
             endpoints_by_observation[key] = endpoints

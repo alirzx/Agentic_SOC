@@ -160,11 +160,12 @@ export function ThreatIntelView() {
 
   const { data, error, isLoading } = useSWR(
     'threat-intel-indicators',
-    () => threatIntelApi.list(),
+    () => threatIntelApi.list({}),
   );
 
   // Live feed / tenant IOCs only — never present mock indicators as real intel.
   const allIndicators = data?.indicators ?? [];
+  const totalAvailable = data?.total ?? allIndicators.length;
 
   const indicators = allIndicators.filter((ioc) => {
     if (typeFilter !== 'all' && ioc.type !== typeFilter) return false;
@@ -178,8 +179,21 @@ export function ThreatIntelView() {
     return true;
   });
 
+  const startOfToday = (() => {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  })();
+  const addedToday = allIndicators.filter((i) => {
+    const raw = i.firstSeen ?? i.lastSeen;
+    if (!raw) return false;
+    const ts = new Date(raw).getTime();
+    return Number.isFinite(ts) && ts >= startOfToday;
+  }).length;
+
   const typeCounts = {
-    all: allIndicators.length,
+    // Prefer API total so the chip isn't capped by the page size (~100/500).
+    all: totalAvailable,
     ip: allIndicators.filter(i => i.type === 'ip').length,
     domain: allIndicators.filter(i => i.type === 'domain').length,
     hash: allIndicators.filter(i => i.type === 'hash').length,
@@ -199,10 +213,10 @@ export function ThreatIntelView() {
       {/* Stats */}
       <div className="grid grid-cols-4 gap-3">
         {[
-          { label: 'Total IOCs', value: allIndicators.length, color: 'text-brand-400' },
+          { label: 'Total IOCs', value: totalAvailable, color: 'text-brand-400' },
           { label: 'Malicious', value: allIndicators.filter(i => i.malicious).length, color: 'text-red-400' },
           { label: 'High Confidence', value: allIndicators.filter(i => i.confidence >= 80).length, color: 'text-orange-400' },
-          { label: 'Added Today', value: 3, color: 'text-green-400' },
+          { label: 'Added Today', value: addedToday, color: 'text-green-400' },
         ].map((stat) => (
           <div key={stat.label} className="bg-dark-60 border border-[#374151]/60 rounded-xl p-4">
             <p className={clsx('text-2xl font-bold mb-1', stat.color)}>{stat.value}</p>
@@ -251,7 +265,11 @@ export function ThreatIntelView() {
       <div className="bg-dark-60 border border-[#374151]/60 rounded-xl p-4">
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-sm font-medium text-gray-300">Indicators of Compromise</h3>
-          <span className="text-xs text-gray-500">{indicators.length} indicators</span>
+          <span className="text-xs text-gray-500">
+            {indicators.length === totalAvailable
+              ? `${indicators.length} indicators`
+              : `Showing ${indicators.length} of ${totalAvailable}`}
+          </span>
         </div>
         {isLoading ? (
           <p className="text-xs text-gray-500 py-8 text-center">Loading indicators…</p>
@@ -285,7 +303,7 @@ export function ThreatIntelView() {
             <EmptyState
               icon={EmptyStateIcons.shield}
               title="No threat intel ingested yet"
-              description="Configure SOORIN_TIP_API_KEY (or MISP/OTX/TAXII) on the threatintel service. The Soorin TIP feed polls every 24h and backfills ~90 days on first run."
+              description="Configure SOORIN_TIP_API_KEY on the API service (demo stack) or MISP/OTX/TAXII on threatintel. The Soorin TIP feed polls every 24h, fans out to every active workspace, and backfills ~90 days on first run."
               className="bg-transparent py-8"
             />
           )

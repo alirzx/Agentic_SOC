@@ -259,6 +259,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             pipeline=pipeline,
             max_pages=settings.SOORIN_TIP_MAX_PAGES_PER_RUN,
             backfill_days=settings.SOORIN_TIP_BACKFILL_DAYS,
+            window_hours=settings.SOORIN_TIP_WINDOW_HOURS,
         )
         scheduler.register(
             feed_name="soorin-tip",

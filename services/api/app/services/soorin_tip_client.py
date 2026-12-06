@@ -145,28 +145,44 @@ class SoorinTipClient:
         *,
         max_pages: int = 10_000,
         backfill_days: int | None = 90,
+        window_hours: int | None = None,
         resume: bool = True,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """
         Walk the feed from the saved cursor (or the start) and return
-        normalized IOC dicts ready for ``ThreatIntelPipeline.ingest_iocs``.
+        normalized IOC dicts ready for ingest.
 
-        On first run (no cursor) pages older than ``backfill_days`` are
-        skipped until we enter the window, then consumed. Cursor is always
-        advanced so subsequent 24h polls only pull new indicators.
+        Modes
+        -----
+        * First run (no cursor): skip pages older than ``backfill_days``, then
+          consume forward until the feed is drained.
+        * Daily run (``window_hours``, default 24): resume the cursor and page
+          through **every** remaining page (TIP commonly returns ~100 IOCs per
+          page) keeping only indicators created inside the rolling window.
 
         Returns ``(iocs, stats)``.
         """
         cursor = await self.load_cursor() if resume else None
         backfill_complete = bool(cursor and cursor.get("backfill_complete") == "True")
-        cutoff: datetime | None = None
-        if backfill_days is not None and backfill_days > 0 and not backfill_complete and cursor is None:
-            cutoff = datetime.now(UTC) - timedelta(days=backfill_days)
+
+        # Prefer an explicit daily window once backfill has finished.
+        use_window = (
+            window_hours is not None
+            and window_hours > 0
+            and (backfill_complete or cursor is not None)
+        )
+        skip_until: datetime | None = None
+        keep_since: datetime | None = None
+        if use_window:
+            keep_since = datetime.now(UTC) - timedelta(hours=window_hours)
+        elif backfill_days is not None and backfill_days > 0 and not backfill_complete and cursor is None:
+            skip_until = datetime.now(UTC) - timedelta(days=backfill_days)
 
         all_iocs: list[dict[str, Any]] = []
         pages = 0
         empty_streak = 0
         last_cursor = cursor
+        prev_cursor_key: tuple[str, str] | None = None
 
         async with httpx.AsyncClient(headers=self._headers, timeout=self._timeout) as client:
             while pages < max_pages:
@@ -179,18 +195,23 @@ class SoorinTipClient:
                 results = body.get("results") or []
                 pages += 1
                 new_cursor = body.get("cursor") or {}
+                new_cursor_key = (
+                    (str(new_cursor.get("last_ioc_id") or ""), str(new_cursor.get("last_ioc_created_at") or ""))
+                    if new_cursor.get("last_ioc_id") and new_cursor.get("last_ioc_created_at")
+                    else None
+                )
 
                 if not results:
                     empty_streak += 1
                     if empty_streak >= 2:
                         backfill_complete = True
                         break
-                    # Advance with returned cursor if present, else stop.
-                    if new_cursor.get("last_ioc_id") and new_cursor.get("last_ioc_created_at"):
+                    if new_cursor_key and new_cursor_key != prev_cursor_key:
                         last_cursor = {
-                            "last_ioc_id": str(new_cursor["last_ioc_id"]),
-                            "last_ioc_created_at": str(new_cursor["last_ioc_created_at"]),
+                            "last_ioc_id": new_cursor_key[0],
+                            "last_ioc_created_at": new_cursor_key[1],
                         }
+                        prev_cursor_key = new_cursor_key
                         continue
                     backfill_complete = True
                     break
@@ -198,33 +219,49 @@ class SoorinTipClient:
                 empty_streak = 0
                 page_iocs = self.extract_iocs(results)
 
-                if cutoff is not None and not backfill_complete:
-                    # Drop indicators older than the backfill window; keep paging.
+                if skip_until is not None and not backfill_complete:
+                    # Drop indicators older than the initial backfill window; keep paging.
                     kept: list[dict[str, Any]] = []
                     for ioc in page_iocs:
                         seen = _parse_dt(ioc.get("first_seen") or ioc.get("created"))
-                        if seen is None or seen >= cutoff:
+                        if seen is None or seen >= skip_until:
                             kept.append(ioc)
                     page_iocs = kept
                     # Once we see any in-window IOC, subsequent pages are newer.
                     if kept:
-                        cutoff = None  # stop filtering; feed is ascending by created_at
+                        skip_until = None
+
+                if keep_since is not None:
+                    page_iocs = [
+                        ioc
+                        for ioc in page_iocs
+                        if (
+                            (seen := _parse_dt(ioc.get("first_seen") or ioc.get("created"))) is None
+                            or seen >= keep_since
+                        )
+                    ]
 
                 all_iocs.extend(page_iocs)
 
-                if new_cursor.get("last_ioc_id") and new_cursor.get("last_ioc_created_at"):
-                    last_cursor = {
-                        "last_ioc_id": str(new_cursor["last_ioc_id"]),
-                        "last_ioc_created_at": str(new_cursor["last_ioc_created_at"]),
-                    }
-                    await self.save_cursor(
-                        last_ioc_id=last_cursor["last_ioc_id"],
-                        last_ioc_created_at=last_cursor["last_ioc_created_at"],
-                        backfill_complete=backfill_complete,
-                    )
-                else:
+                if new_cursor_key is None:
                     # No cursor progress — avoid infinite loop.
+                    backfill_complete = True
                     break
+                if new_cursor_key == prev_cursor_key:
+                    logger.warning("soorin_tip.cursor_stalled", page=pages, cursor=new_cursor_key[0])
+                    backfill_complete = True
+                    break
+
+                last_cursor = {
+                    "last_ioc_id": new_cursor_key[0],
+                    "last_ioc_created_at": new_cursor_key[1],
+                }
+                prev_cursor_key = new_cursor_key
+                await self.save_cursor(
+                    last_ioc_id=last_cursor["last_ioc_id"],
+                    last_ioc_created_at=last_cursor["last_ioc_created_at"],
+                    backfill_complete=backfill_complete,
+                )
 
                 # Upstream often reports has_more=False even when more pages exist;
                 # rely on empty results / unchanged cursor instead of pagination flag.
@@ -234,18 +271,19 @@ class SoorinTipClient:
                     logger.warning("soorin_tip.daily_quota_exhausted", remaining=remaining)
                     break
 
-        if last_cursor and last_cursor.get("last_ioc_id"):
-            # Mark backfill complete when we drained the feed or hit empty streak.
+        if last_cursor and last_cursor.get("last_ioc_id") and pages > 0:
+            # Only persist completion after at least one successful page fetch.
             await self.save_cursor(
                 last_ioc_id=last_cursor["last_ioc_id"],
                 last_ioc_created_at=last_cursor["last_ioc_created_at"],
-                backfill_complete=backfill_complete or pages < max_pages,
+                backfill_complete=backfill_complete,
             )
 
         stats = {
             "pages": pages,
             "ioc_count": len(all_iocs),
-            "backfill_complete": backfill_complete or pages < max_pages,
+            "backfill_complete": backfill_complete,
+            "window_hours": window_hours if use_window else None,
             "cursor": last_cursor,
         }
         logger.info("soorin_tip.fetch_complete", **{k: v for k, v in stats.items() if k != "cursor"})

@@ -155,24 +155,31 @@ async def handle_soorin_tip_feed(
     *,
     max_pages: int = 10_000,
     backfill_days: int = 90,
+    window_hours: int = 24,
 ) -> None:
     """
     Poll the Soorin TIP license indicator feed and ingest new IOCs.
 
     First run walks up to ``backfill_days`` of history (cursor persisted in
-    Redis). Subsequent 24h polls resume the cursor and only store new
-    indicators. Bloom-filter dedup in the pipeline covers overlaps.
+    Redis). Subsequent 24h polls resume the cursor and page through **every**
+    TIP page in the rolling ``window_hours`` window (~100 IOCs/page upstream).
+    Bloom-filter dedup in the pipeline covers overlaps.
     """
+    cursor = await client.load_cursor()
+    backfill_done = bool(cursor and cursor.get("backfill_complete") == "True")
+    use_window = backfill_done or cursor is not None
     logger.info(
         "Polling Soorin TIP feed",
         max_pages=max_pages,
-        backfill_days=backfill_days,
+        backfill_days=None if use_window else backfill_days,
+        window_hours=window_hours if use_window else None,
     )
 
     try:
         iocs, fetch_stats = await client.iter_indicators(
             max_pages=max_pages,
-            backfill_days=backfill_days,
+            backfill_days=None if use_window else backfill_days,
+            window_hours=window_hours if use_window else None,
             resume=True,
         )
         if iocs:
