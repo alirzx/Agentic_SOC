@@ -76,6 +76,15 @@ class Settings(BaseSettings):
     OPENCTI_URL: str = ""
     OPENCTI_TOKEN: str = ""
 
+    # Soorin TIP license indicator feed (OpenCTI-style cursor pagination).
+    # API key MUST come from the environment / secret store — never commit it.
+    SOORIN_TIP_URL: str = "http://192.168.0.62:8888/api/license/feed/indicator/"
+    SOORIN_TIP_API_KEY: str = ""
+    SOORIN_TIP_POLL_INTERVAL: int = 86400  # 24 h
+    SOORIN_TIP_BACKFILL_DAYS: int = 90
+    # Upstream returns ~10 IOCs/page; 10_000 pages ≈ 100k IOCs per cycle.
+    SOORIN_TIP_MAX_PAGES_PER_RUN: int = 10_000
+
     # Poll intervals (seconds)
     TAXII_POLL_INTERVAL: int = 900  # 15 min
     MISP_POLL_INTERVAL: int = 1800  # 30 min

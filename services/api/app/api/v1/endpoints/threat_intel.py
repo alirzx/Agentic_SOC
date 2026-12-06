@@ -19,20 +19,28 @@ See ``app.core.security.ROLE_PERMISSIONS`` for the authoritative map.
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
+import httpx
+import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import AuthUser, require_permission
+from app.core.config import settings
 from app.db.database import get_db
 from app.models.threat_intel import ThreatActor, ThreatIntelFeed, ThreatIntelIOC
 
+logger = structlog.get_logger(__name__)
+
 router = APIRouter(prefix="/threat-intel", tags=["threat-intel"])
+
+IndicatorType = Literal["ip", "domain", "hash", "url", "email"]
 
 
 # ---------------------------------------------------------------------------
@@ -109,6 +117,201 @@ class FeedOut(FeedCreate):
     created_at: str
 
     model_config = ConfigDict(from_attributes=True)
+
+
+# ---------------------------------------------------------------------------
+# Console Threat Intel inbox (aggregates feed store + tenant Postgres IOCs)
+# ---------------------------------------------------------------------------
+
+
+class ThreatIndicatorOut(BaseModel):
+    """Shape expected by ``apps/web`` ThreatIntelView / threatIntelApi.list."""
+
+    id: str
+    type: IndicatorType
+    value: str
+    confidence: int = 50
+    severity: str = "medium"
+    malicious: bool = True
+    tags: list[str] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+    firstSeen: str | None = None
+    lastSeen: str | None = None
+    description: str | None = None
+    country: str | None = None
+    asn: str | None = None
+    mitre: list[str] = Field(default_factory=list)
+
+
+class IndicatorListOut(BaseModel):
+    indicators: list[ThreatIndicatorOut]
+    total: int
+
+
+def _ui_ioc_type(raw: str | None) -> IndicatorType | None:
+    t = (raw or "").strip().lower()
+    if t in {"ip", "ipv4", "ipv4-addr", "ipv6", "ipv6-addr", "cidr"}:
+        return "ip"
+    if t in {"domain", "domain-name", "hostname"}:
+        return "domain"
+    if t in {"url", "uri"}:
+        return "url"
+    if t in {"email", "email-addr"}:
+        return "email"
+    if "hash" in t or t in {"md5", "sha1", "sha256", "sha-1", "sha-256", "file", "stixfile"}:
+        return "hash"
+    return None
+
+
+def _score_to_severity(score: int) -> str:
+    if score >= 80:
+        return "critical"
+    if score >= 60:
+        return "high"
+    if score >= 40:
+        return "medium"
+    if score >= 20:
+        return "low"
+    return "info"
+
+
+def _feed_doc_to_indicator(doc: dict[str, Any]) -> ThreatIndicatorOut | None:
+    ui_type = _ui_ioc_type(str(doc.get("type") or ""))
+    value = str(doc.get("value") or "").strip()
+    if not ui_type or not value:
+        return None
+    confidence = int(doc.get("confidence") or doc.get("x_opencti_score") or 50)
+    source = str(doc.get("source") or "threatintel")
+    tags = [str(t) for t in (doc.get("tags") or []) if t]
+    doc_id = hashlib.sha256(f"{source}:{ui_type}:{value}".encode()).hexdigest()[:24]
+    return ThreatIndicatorOut(
+        id=doc_id,
+        type=ui_type,
+        value=value,
+        confidence=max(0, min(100, confidence)),
+        severity=_score_to_severity(confidence),
+        malicious=confidence >= 40,
+        tags=tags,
+        sources=[source],
+        firstSeen=doc.get("first_seen") or doc.get("created"),
+        lastSeen=doc.get("last_seen") or doc.get("ingested_at"),
+        description=doc.get("description"),
+    )
+
+
+def _pg_ioc_to_indicator(ioc: ThreatIntelIOC) -> ThreatIndicatorOut | None:
+    ui_type = _ui_ioc_type(ioc.ioc_type)
+    if not ui_type or not ioc.value:
+        return None
+    return ThreatIndicatorOut(
+        id=str(ioc.id),
+        type=ui_type,
+        value=ioc.value,
+        confidence=int(ioc.confidence or 50),
+        severity=ioc.severity or "medium",
+        malicious=not ioc.false_positive,
+        tags=list(ioc.tags or []),
+        sources=[ioc.source or "internal"],
+        firstSeen=ioc.first_seen.isoformat() if ioc.first_seen else None,
+        lastSeen=ioc.last_seen.isoformat() if ioc.last_seen else None,
+        description=(ioc.context or {}).get("description") if isinstance(ioc.context, dict) else None,
+    )
+
+
+async def _fetch_feed_indicators(
+    *,
+    ioc_type: str | None,
+    source: str | None,
+    q: str | None,
+    limit: int,
+) -> list[ThreatIndicatorOut]:
+    base = (settings.THREATINTEL_SERVICE_URL or "").rstrip("/")
+    if not base:
+        return []
+    params: dict[str, Any] = {"limit": min(limit, 200)}
+    if q:
+        params["value"] = q
+    if ioc_type:
+        # Map UI type → pipeline type prefix for OpenSearch term query.
+        type_map = {
+            "ip": "ipv4-addr",
+            "domain": "domain-name",
+            "url": "url",
+            "email": "email-addr",
+            "hash": "file-hash:SHA-256",
+        }
+        params["ioc_type"] = type_map.get(ioc_type, ioc_type)
+    if source:
+        params["source"] = source
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(f"{base}/api/v1/iocs/search", params=params)
+            resp.raise_for_status()
+            body = resp.json()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("threatintel_feed_proxy_failed", error=str(exc))
+        return []
+    out: list[ThreatIndicatorOut] = []
+    for doc in body.get("iocs") or []:
+        if not isinstance(doc, dict):
+            continue
+        mapped = _feed_doc_to_indicator(doc)
+        if mapped:
+            out.append(mapped)
+    return out
+
+
+@router.get("/indicators", response_model=IndicatorListOut)
+async def list_indicators(
+    current_user: Annotated[AuthUser, Depends(require_permission("threat_intel:read"))],
+    type: str | None = Query(None, description="ip|domain|hash|url|email"),
+    tag: str | None = Query(None),
+    q: str | None = Query(None),
+    source: str | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+) -> IndicatorListOut:
+    """Aggregate live feed IOCs (Soorin TIP et al.) with tenant-local IOCs.
+
+    Powers the Threat Intelligence console. Feed data lives in the
+    threatintel service; tenant-curated rows stay in Postgres.
+    """
+    feed = await _fetch_feed_indicators(ioc_type=type, source=source, q=q, limit=limit)
+
+    q_pg = select(ThreatIntelIOC).where(
+        ThreatIntelIOC.tenant_id == current_user.tenant_id,
+        ThreatIntelIOC.is_active.is_(True),
+    )
+    if type:
+        # Broad match — Postgres stores free-form ioc_type strings.
+        q_pg = q_pg.where(ThreatIntelIOC.ioc_type.ilike(f"%{type}%"))
+    if q:
+        q_pg = q_pg.where(ThreatIntelIOC.value.ilike(f"%{q}%"))
+    if source:
+        q_pg = q_pg.where(ThreatIntelIOC.source == source)
+    q_pg = q_pg.order_by(ThreatIntelIOC.last_seen.desc()).limit(limit)
+    rows = list((await db.execute(q_pg)).scalars().all())
+    local = [ind for ioc in rows if (ind := _pg_ioc_to_indicator(ioc)) is not None]
+
+    # Dedup by value+type, prefer feed hit metadata when both present.
+    merged: dict[tuple[str, str], ThreatIndicatorOut] = {}
+    for ind in local + feed:
+        if tag and tag not in (ind.tags or []):
+            continue
+        key = (ind.type, ind.value.lower())
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = ind
+        else:
+            sources = sorted({*existing.sources, *ind.sources})
+            existing.sources = sources
+            existing.confidence = max(existing.confidence, ind.confidence)
+            if ind.description and not existing.description:
+                existing.description = ind.description
+            merged[key] = existing
+
+    indicators = sorted(merged.values(), key=lambda i: i.confidence, reverse=True)[:limit]
+    return IndicatorListOut(indicators=indicators, total=len(indicators))
 
 
 # ---------------------------------------------------------------------------

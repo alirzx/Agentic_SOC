@@ -176,6 +176,11 @@ class Settings(BaseSettings):
     # exposed on the host. Empty disables proxying entirely (catalog and
     # test endpoints will return 503).
     CONNECTORS_SERVICE_URL: str = "http://connectors:8003"
+    # Threat-intel feed service (OpenSearch IOC store + Soorin TIP poller).
+    THREATINTEL_SERVICE_URL: str = Field(
+        default="http://threatintel:8005",
+        validation_alias=AliasChoices("THREATINTEL_SERVICE_URL", "AISOC_THREATINTEL_URL"),
+    )
     # Catalog / schemas stay snappy; live ``test_connection`` (esp. Splunk)
     # can take up to ~90s on the connectors side, so the test proxy uses
     # CONNECTORS_TEST_TIMEOUT_SECONDS instead of this value.

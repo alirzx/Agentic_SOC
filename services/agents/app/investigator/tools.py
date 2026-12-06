@@ -18,6 +18,7 @@ logger = structlog.get_logger()
 
 _ENRICHMENT_URL = os.getenv("ENRICHMENT_SERVICE_URL", "http://enrichment:8080")
 _API_URL = os.getenv("API_SERVICE_URL", "http://api:8000")
+_THREATINTEL_URL = os.getenv("AISOC_THREATINTEL_URL", "http://threatintel:8005").rstrip("/")
 _TIMEOUT = 10.0
 
 
@@ -28,9 +29,13 @@ _TIMEOUT = 10.0
 
 async def enrich_ioc(ioc_value: str, ioc_type: str) -> dict[str, Any]:
     """
-    Call the AiSOC enrichment micro-service for a single IOC.
-    Returns the enrichment result or an error dict.
+    Enrich a single IOC via the enrichment micro-service and match it
+    against ingested Threat Intel feeds (Soorin TIP / OTX / MISP / …).
+
+    Feed hits are merged into the result so Case Recon can treat known
+    IOCs as higher-confidence malicious observables.
     """
+    result: dict[str, Any] = {"ioc": ioc_value, "ioc_type": ioc_type}
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
             resp = await client.post(
@@ -38,10 +43,49 @@ async def enrich_ioc(ioc_value: str, ioc_type: str) -> dict[str, Any]:
                 json={"value": ioc_value, "type": ioc_type},
             )
             resp.raise_for_status()
-            return resp.json()
+            body = resp.json()
+            if isinstance(body, dict):
+                result.update(body)
     except Exception as exc:  # noqa: BLE001
         logger.warning("enrich_ioc failed", ioc=ioc_value, error=str(exc))
-        return {"error": str(exc), "ioc": ioc_value}
+        result["enrichment_error"] = str(exc)
+
+    ti = await match_threatintel_iocs([ioc_value])
+    if ti.get("matched"):
+        hit = next((i for i in ti.get("iocs", []) if i.get("value") == ioc_value), None)
+        sources = list({*(result.get("sources") or []), "soorin-tip", *(hit or {}).get("tags") or []})
+        result["ti_match"] = True
+        result["ti_sources"] = sorted({s for s in sources if s})
+        result["threat_classification"] = result.get("threat_classification") or "malicious"
+        if hit:
+            result["ti_ioc"] = hit
+            if hit.get("confidence") is not None:
+                result["confidence"] = max(int(result.get("confidence") or 0), int(hit["confidence"]))
+            if hit.get("description") and not result.get("description"):
+                result["description"] = hit["description"]
+    else:
+        result["ti_match"] = False
+
+    return result
+
+
+async def match_threatintel_iocs(values: list[str]) -> dict[str, Any]:
+    """Bulk-match IOC values against the threatintel OpenSearch store."""
+    cleaned = [str(v).strip() for v in values if v and str(v).strip()]
+    if not cleaned:
+        return {"matched": [], "total": 0, "iocs": []}
+    try:
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            resp = await client.post(
+                f"{_THREATINTEL_URL}/api/v1/iocs/match",
+                json={"values": cleaned},
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            return body if isinstance(body, dict) else {"matched": [], "total": 0, "iocs": []}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("threatintel_match failed", error=str(exc), count=len(cleaned))
+        return {"matched": [], "total": 0, "iocs": [], "error": str(exc)}
 
 
 # ---------------------------------------------------------------------------

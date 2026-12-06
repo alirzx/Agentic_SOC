@@ -299,6 +299,24 @@ Source: [`services/ingest/internal/config/config.go`](https://github.com/SoorinS
 
 ---
 
+## Threat Intelligence service (`services/threatintel`)
+
+Source: [`services/threatintel/app/config.py`](https://github.com/SoorinSecurity/Agentic_SOC/blob/main/services/threatintel/app/config.py)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SOORIN_TIP_URL` | `http://192.168.0.62:8888/api/license/feed/indicator/` | Soorin TIP license indicator feed URL |
+| `SOORIN_TIP_API_KEY` | _(empty)_ | **Required to enable the feed.** Sent as `X-Api-Key`. Store only in the deployment secret / `.env` — never commit the key |
+| `SOORIN_TIP_POLL_INTERVAL` | `86400` | Poll cadence in seconds (24h) |
+| `SOORIN_TIP_BACKFILL_DAYS` | `90` | On first run (no Redis cursor), skip indicators older than this window then ingest forward |
+| `SOORIN_TIP_MAX_PAGES_PER_RUN` | `10000` | Safety cap per poll cycle (~10 IOCs/page upstream) |
+| `OTX_API_KEY` / `MISP_URL` / `TAXII_*` | _(empty)_ | Optional community feeds |
+| `AISOC_AIRGAPPED` | `false` | When `true`, public feeds refuse to register; RFC1918 Soorin TIP stays allowed |
+
+Cursor state is stored in Redis under `threatintel:soorin_tip:cursor`. Case Recon matches alert IOCs via `POST /api/v1/iocs/match` on this service (`AISOC_THREATINTEL_URL`, default `http://threatintel:8005`).
+
+---
+
 ## UEBA service (`services/ueba`)
 
 Source: [`services/ueba/app/core/config.py`](https://github.com/SoorinSecurity/Agentic_SOC/blob/main/services/ueba/app/core/config.py)

@@ -10,6 +10,7 @@ AiSOC — open-source AI Security Operations Center (MIT License)
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from functools import partial
@@ -30,12 +31,14 @@ from app.api.actor_attribution import router as actor_attribution_router
 from app.clients.cisa_kev import CisaKevClient
 from app.clients.misp import MispClient
 from app.clients.otx import OtxClient
+from app.clients.soorin_tip import SoorinTipClient
 from app.clients.taxii import TaxiiClient
 from app.config import settings
 from app.feeds.handlers import (
     handle_cisa_kev_feed,
     handle_misp_feed,
     handle_otx_feed,
+    handle_soorin_tip_feed,
     handle_taxii_feed,
 )
 from app.feeds.pipeline import ThreatIntelPipeline
@@ -187,6 +190,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     kev_client = CisaKevClient()
 
+    soorin_tip_client = (
+        SoorinTipClient(
+            base_url=settings.SOORIN_TIP_URL,
+            api_key=settings.SOORIN_TIP_API_KEY,
+            redis=redis,
+        )
+        if settings.SOORIN_TIP_API_KEY
+        else None
+    )
+
     # ── Scheduler ─────────────────────────────────────────────────────────────
     scheduler = FeedScheduler(pipeline)
 
@@ -236,7 +249,29 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             interval_seconds=settings.CISA_KEV_POLL_INTERVAL,
         )
 
+    # Soorin TIP license feed (private RFC1918 endpoint by default).
+    # Requires SOORIN_TIP_API_KEY; polls every 24h and walks ~90d on first run.
+    soorin_tip_handler = None
+    if soorin_tip_client and _airgap_check_feed_url("soorin-tip", settings.SOORIN_TIP_URL):
+        soorin_tip_handler = partial(
+            handle_soorin_tip_feed,
+            client=soorin_tip_client,
+            pipeline=pipeline,
+            max_pages=settings.SOORIN_TIP_MAX_PAGES_PER_RUN,
+            backfill_days=settings.SOORIN_TIP_BACKFILL_DAYS,
+        )
+        scheduler.register(
+            feed_name="soorin-tip",
+            handler=soorin_tip_handler,
+            interval_seconds=settings.SOORIN_TIP_POLL_INTERVAL,
+        )
+
     scheduler.start()
+
+    # Kick the Soorin TIP poll once at boot so the first 90d backfill does not
+    # wait a full day for IntervalTrigger's first fire.
+    if soorin_tip_handler is not None:
+        asyncio.create_task(soorin_tip_handler())
 
     # Store refs for health endpoint
     app.state.scheduler = scheduler
@@ -319,3 +354,23 @@ async def search_iocs(
     pipeline: ThreatIntelPipeline = app.state.pipeline
     iocs = await pipeline._os.search_iocs(value=value, ioc_type=ioc_type, source=source, limit=limit)
     return {"total": len(iocs), "iocs": iocs}
+
+
+@app.post("/api/v1/iocs/match")
+async def match_iocs(body: dict) -> dict:
+    """Return which of the supplied IOC values exist in the feed store.
+
+    Used by Case Recon to correlate alert observables against ingested
+    Soorin TIP / OTX / MISP indicators. Body: ``{"values": ["1.2.3.4", ...]}``.
+    """
+    values = body.get("values") if isinstance(body, dict) else None
+    if not isinstance(values, list):
+        return {"matched": [], "total": 0}
+    os_store: OpenSearchStore = app.state.os_store
+    matched = await os_store.match_ioc_values([str(v) for v in values if v])
+    # Enrich matches with stored metadata (best-effort, capped).
+    details: list[dict] = []
+    for value in matched[:100]:
+        hits = await os_store.search_iocs(value=value, limit=3)
+        details.extend(hits)
+    return {"matched": matched, "total": len(matched), "iocs": details}

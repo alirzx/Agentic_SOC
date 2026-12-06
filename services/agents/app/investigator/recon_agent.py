@@ -26,7 +26,7 @@ from .bundle_prompt import format_bundle_prompt_append
 from .explanation_prompt import format_explanation_guidance
 from .prompt_sanitizer import sanitize_text
 from .state import InvestigatorState, ReconFindings, StepKind
-from .tools import enrich_ioc, extract_iocs, map_to_mitre, sha256_of
+from .tools import enrich_ioc, extract_iocs, map_to_mitre, match_threatintel_iocs, sha256_of
 
 logger = structlog.get_logger()
 
@@ -208,7 +208,24 @@ async def run_recon(state_dict: dict[str, Any]) -> dict[str, Any]:
             iocs.append(h)
             seen.add(h["value"])
 
-    # 2. Enrich IOCs (fan-out, cached) - each enrichment is a tool call, recorded
+    # 2. Enrich IOCs (fan-out, cached) + bulk Threat Intel feed match
+    t_ti = time.monotonic()
+    ti_match = await match_threatintel_iocs([ioc["value"] for ioc in iocs])
+    ti_hits = {str(v) for v in (ti_match.get("matched") or [])}
+    ti_by_value = {
+        str(doc.get("value")): doc
+        for doc in (ti_match.get("iocs") or [])
+        if isinstance(doc, dict) and doc.get("value")
+    }
+    state.log_tool_call(
+        agent="ReconAgent",
+        tool_name="match_threatintel_iocs",
+        args={"count": len(iocs)},
+        result={"matched": sorted(ti_hits), "total": len(ti_hits)},
+        latency_ms=int((time.monotonic() - t_ti) * 1000),
+        success="error" not in ti_match,
+    )
+
     async def _enrich(ioc: dict[str, str]) -> tuple[str, dict[str, Any]]:
         cached = state.enrichment_cache.get(ioc["value"])
         if cached:
@@ -223,10 +240,25 @@ async def run_recon(state_dict: dict[str, Any]) -> dict[str, Any]:
             return ioc["value"], cached
         t_enrich = time.monotonic()
         result = await enrich_ioc(ioc["value"], ioc["type"])
+        # Prefer the bulk TI match so we don't depend on a second round-trip
+        # inside enrich_ioc when the threatintel service is slow.
+        if ioc["value"] in ti_hits:
+            hit = ti_by_value.get(ioc["value"])
+            result["ti_match"] = True
+            result["threat_classification"] = result.get("threat_classification") or "malicious"
+            if hit:
+                result["ti_ioc"] = hit
+                result["ti_sources"] = sorted(
+                    {*(result.get("ti_sources") or []), hit.get("source") or "soorin-tip"}
+                )
+                if hit.get("confidence") is not None:
+                    result["confidence"] = max(
+                        int(result.get("confidence") or 0), int(hit["confidence"])
+                    )
         state.log_tool_call(
             agent="ReconAgent",
             tool_name="enrich_ioc",
-            args={"value": ioc["value"], "type": ioc["type"]},
+            args={"value": ioc["value"], "type": ioc["type"], "ti_match": ioc["value"] in ti_hits},
             result=result,
             latency_ms=int((time.monotonic() - t_enrich) * 1000),
             success=bool(result),
@@ -241,8 +273,8 @@ async def run_recon(state_dict: dict[str, Any]) -> dict[str, Any]:
             agent="ReconAgent",
             evidence_kind="ioc",
             ref=val,
-            weight=1.0,
-            details={"enrichment": result},
+            weight=1.5 if result.get("ti_match") else 1.0,
+            details={"enrichment": result, "ti_match": bool(result.get("ti_match"))},
         )
 
     # 3. Build ReconFindings

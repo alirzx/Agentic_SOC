@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Soorin TIP feed → Threat Intel + Case Recon IOC match.** The threatintel
+  service polls `SOORIN_TIP_URL` every 24h (`X-Api-Key` via `SOORIN_TIP_API_KEY`,
+  never committed), cursor-paginates into OpenSearch/Qdrant/Neo4j, and on first
+  run backfills ~90 days. `GET /api/v1/threat-intel/indicators` surfaces live
+  feed IOCs in the console (mock fallback removed). Case Recon `enrich_ioc`
+  calls `POST /api/v1/iocs/match` so known feed hits raise `ti_match`.
 - **SIEM-aware SPL in Case Investigate + Ledger AUDIT.** Weekly Splunk
   inventory (`tstats` / `fieldsummary` / `sai_asset_lookup` / datamodel rest)
   lands in `splunk_siem_inventory`. Case Investigate graph is now

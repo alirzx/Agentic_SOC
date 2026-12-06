@@ -17,6 +17,7 @@ import structlog
 from app.clients.cisa_kev import CisaKevClient
 from app.clients.misp import MispClient
 from app.clients.otx import OtxClient
+from app.clients.soorin_tip import SoorinTipClient
 from app.clients.taxii import TaxiiClient
 from app.parsers.stix import StixParser
 
@@ -143,3 +144,41 @@ async def handle_cisa_kev_feed(
 
     except Exception as exc:
         logger.error("CISA KEV feed handler failed", error=str(exc))
+
+
+# ─── Soorin TIP Feed Handler ──────────────────────────────────────────────────
+
+
+async def handle_soorin_tip_feed(
+    client: SoorinTipClient,
+    pipeline: ThreatIntelPipeline,
+    *,
+    max_pages: int = 10_000,
+    backfill_days: int = 90,
+) -> None:
+    """
+    Poll the Soorin TIP license indicator feed and ingest new IOCs.
+
+    First run walks up to ``backfill_days`` of history (cursor persisted in
+    Redis). Subsequent 24h polls resume the cursor and only store new
+    indicators. Bloom-filter dedup in the pipeline covers overlaps.
+    """
+    logger.info(
+        "Polling Soorin TIP feed",
+        max_pages=max_pages,
+        backfill_days=backfill_days,
+    )
+
+    try:
+        iocs, fetch_stats = await client.iter_indicators(
+            max_pages=max_pages,
+            backfill_days=backfill_days,
+            resume=True,
+        )
+        if iocs:
+            stats = await pipeline.ingest_iocs(iocs, source="soorin-tip")
+            logger.info("Soorin TIP IOCs ingested", **stats, **fetch_stats)
+        else:
+            logger.info("Soorin TIP feed produced no new IOCs", **fetch_stats)
+    except Exception as exc:
+        logger.error("Soorin TIP feed handler failed", error=str(exc))
