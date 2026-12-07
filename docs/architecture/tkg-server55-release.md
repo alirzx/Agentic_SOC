@@ -65,3 +65,9 @@ Exercise SOC sign-in and workspace switching, binding rotation or revocation in 
 ## G. Rollback
 
 If an acceptance gate fails, disable affected feature flags and pause writers. Keep receipts, queued snapshots and frozen payloads intact. Check prior image compatibility with migrations 099 and 100 before reverting any worker. For example, an older worker would apply the legacy projection to a versioned pending snapshot that has no frozen payload yet. A compatible runtime must drain those rows, or the coordinated restore procedure must account for them. Reconciliation must keep polling existing accepted receipts. Restore matched backups only under the approved recovery plan and verify the recovery point, both KBs and all selected scopes before reopening ingestion.
+
+### Projection V3 upgrade
+
+Migration 103 selects V3 for newly enqueued automatic alerts. V3 retains the original reviewed source fields ahead of the curated mirror and keeps observed, source and destination host roles separate. Generic host and risk object columns do not establish an endpoint role. Explicit backfill retains its historical behavior. Previously frozen bytes, receipt identities and checksums are preserved.
+
+Pause submission while migrating and replacing workers. A retained worker understands versions 1 and 2 only. Before rolling a worker back, stop the new producer and drain or hold every unfrozen V3 row. Preserve the migration ledger and data.

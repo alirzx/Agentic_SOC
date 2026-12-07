@@ -137,7 +137,8 @@ def test_reviewed_projection_uses_attributed_time_fallback_and_omits_unknown_obs
     row['llm_payload']['alert_fields'] = {'src_ip': '192.0.2.16'}
     result = json.loads(freeze(row, b))['record']
     assert result['event_time_source'] == 'reported_event_fallback'
-    assert all(field not in result for field in ('src_ip', 'dst_ip', 'host', 'network_scope'))
+    assert result['src_ip'] == '192.0.2.16'  # Validated Splunk result-column fallback.
+    assert all(field not in result for field in ('dst_ip', 'host', 'network_scope'))
     row['llm_payload']['event_time'] = 'bad-time'
     with pytest.raises(RecordError, match='missing_or_invalid_source_time'):
         freeze(row, b)
@@ -775,3 +776,15 @@ async def test_reconciler_fairly_recovers_pending_receipts_without_ingest(store)
         await reconcile_batch(pool, http, settings)
     assert len(observed) == 3 and len(set(observed)) == 2
     assert await conn.fetchval("SELECT count(*) FROM tkg_alert_deliveries WHERE state='bound'") == 2
+
+
+def test_v3_curated_host_roles_preserve_legacy_frozen_semantics():
+    from app.services.tkg.projection import curated_alert_field_observations
+    payload = {"alert_fields": {"observed_host": "sensor.example", "risk_object": "asset.example",
+                                "src_host": "client.example", "host": "indexer.example"}}
+    assert curated_alert_field_observations(payload) == {"dst_host": "sensor.example"}
+    assert curated_alert_field_observations(payload, role_aware=True) == {
+        "host": "sensor.example", "src_host": "client.example",
+    }
+    payload["alert_fields"]["dest_nt_host"] = "server.example"
+    assert curated_alert_field_observations(payload, role_aware=True)["dst_host"] == "server.example"
