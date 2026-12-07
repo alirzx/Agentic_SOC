@@ -123,3 +123,19 @@ def test_history_availability_is_not_reported_as_a_measured_zero():
     assert "Institutional memory state=unavailable" in guardrails
     assert "Soorin TKG history state=partial" in guardrails
     assert "top_sim=0.00" not in guardrails
+
+
+def test_model_cannot_supply_the_validated_confidence_appendix():
+    from types import SimpleNamespace
+
+    body = """# Fixture
+## Evidence-to-Claim Validation
+| Attribution confidence | certain |
+## Evidence notes
+Retain this section.
+"""
+    result = validate_and_repair_report(body, SimpleNamespace())
+    assert "certain" not in result.report_md
+    assert "| Attribution confidence | unverified |" in result.report_md
+    assert result.report_md.count("## Evidence-to-Claim Validation") == 1
+    assert "Retain this section." in result.report_md

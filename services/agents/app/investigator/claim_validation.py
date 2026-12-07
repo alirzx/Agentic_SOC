@@ -359,6 +359,17 @@ def _soften_overclaims(md: str, inventory: EvidenceInventory) -> str:
     return out
 
 
+def confidence_breakdown(inventory: EvidenceInventory) -> dict[str, str]:
+    """Stable evidence-based labels for the prompt and published appendix."""
+    return {
+        "Detection": "high" if inventory.uac_context or inventory.has_registry_artefact else "medium",
+        "Technique": "high" if inventory.uac_context and inventory.has_registry_artefact else "medium",
+        "Execution": "high" if inventory.has_process_evidence else "low",
+        "Compromise": "high" if inventory.has_process_evidence and inventory.has_integrity_evidence else "low",
+        "Attribution": "unverified",
+    }
+
+
 def _appendix(checks: list[ClaimCheck], inventory: EvidenceInventory) -> str:
     rows = [
         "| Claim | Evidence | Status | Note |",
@@ -381,14 +392,7 @@ def _appendix(checks: list[ClaimCheck], inventory: EvidenceInventory) -> str:
         "",
         "| Axis | Assessment |",
         "|------|------------|",
-        f"| Detection confidence | "
-        f"{'high' if inventory.uac_context or inventory.has_registry_artefact else 'medium'} |",
-        f"| Technique confidence | "
-        f"{'high' if inventory.uac_context and inventory.has_registry_artefact else 'medium'} |",
-        f"| Execution confidence | "
-        f"{'high' if inventory.has_process_evidence else 'low'} |",
-        f"| Compromise confidence | "
-        f"{'high' if inventory.has_process_evidence and inventory.has_integrity_evidence else 'low'} |",
+        *(f"| {axis} confidence | {value} |" for axis, value in confidence_breakdown(inventory).items()),
         "",
         f"Case model: **{inventory.case_model}** · linked alerts: **{inventory.linked_alert_count}**.",
         "",
@@ -413,8 +417,10 @@ def validate_and_repair_report(report_md: str, state: Any) -> ValidationResult:
     checks = evaluate_claims(inventory)
     md, rewrites = _rewrite_mitre_in_markdown(report_md or "", uac_context=inventory.uac_context)
     md = _soften_overclaims(md, inventory)
-    if "## Evidence-to-Claim Validation" not in md:
-        md = md.rstrip() + _appendix(checks, inventory)
+    # Replace a model-supplied appendix with validated evidence and confidence.
+    md = re.sub(r"^## Evidence-to-Claim Validation[ \t]*$.*?(?=^#{1,2} |\Z)", "",
+                md, flags=re.MULTILINE | re.DOTALL)
+    md = md.rstrip() + _appendix(checks, inventory)
     from app.integrations.tkg.recon import references
 
     refs = references(getattr(state.recon, "history", {}).get("evidence", [])) if getattr(state, "recon", None) else []
@@ -445,7 +451,12 @@ def report_writer_guardrails(inventory: EvidenceInventory) -> str:
         "only with an observed similarity ≥ 0.25. Claim a zero score only when a scored candidate exists.",
         f"Institutional memory state={inventory.historical_retrieval_state}. Soorin TKG history state={inventory.tkg_history_state}.",
         "9. Response plan actions are Recommended (not activated/executed) unless evidence says so.",
-        "10. Include confidence breakdown: Detection / Technique / Execution / Compromise.",
+        "10. Use these validated confidence labels consistently: "
+        + ", ".join(f"{axis}={value}" for axis, value in confidence_breakdown(inventory).items()) + ".",
+        "11. A rule name or risk object alone does not establish threat-actor attribution or warrant "
+        "actor-specific action. Keep such recommendations conditional on verified attribution.",
+        "12. Treat event-to-recording differences as observed delays. State measured processing latency "
+        "only when both processing timestamps are verified. Missing telemetry alone does not establish root cause.",
         f"Case model hint: {inventory.case_model}; linked_alerts={inventory.linked_alert_count}; "
         f"has_host={inventory.has_host}; process_evidence={inventory.has_process_evidence}.",
         (f"similar_above_floor={inventory.similar_case_count}, top_sim={inventory.similar_top_score:.2f}."
