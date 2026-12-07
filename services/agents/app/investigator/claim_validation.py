@@ -66,6 +66,8 @@ class EvidenceInventory:
     similar_case_count: int = 0
     similar_top_score: float = 0.0
     retrieved_history_candidates: int = 0
+    historical_retrieval_state: str = "not_executed"
+    tkg_history_state: str = "not_executed"
     uac_context: bool = False
     case_model: str = "incident"
 
@@ -119,11 +121,23 @@ def build_evidence_inventory(state: Any) -> EvidenceInventory:
     has_user = bool(users) or ("user" in text and "username" in text)
     has_ip = bool(ips)
 
-    hist = []
-    if isinstance(bundle, dict):
-        hist = list(bundle.get("historical_similar_cases") or [])
-    similar = [h for h in hist if float((h or {}).get("similarity_score") or 0.0) >= _SIMILARITY_FLOOR]
-    top = max((float((h or {}).get("similarity_score") or 0.0) for h in hist), default=0.0)
+    scores = []
+    for row in bundle.get("historical_similar_cases", []) if isinstance(bundle, dict) else ():
+        score = row.get("similarity_score") if isinstance(row, dict) else None
+        if type(score) in (int, float) and 0 <= score <= 1:
+            scores.append(score)
+    similar = [score for score in scores if score >= _SIMILARITY_FLOOR]
+    top = max(scores, default=0.0)
+    history_state = bundle.get("historical_retrieval_state") if isinstance(bundle, dict) else None
+    if scores:
+        history_state = "results"
+    elif history_state not in ("empty", "unavailable"):
+        history_state = "not_executed"
+    recon_history = getattr(recon, "history", None)
+    tkg_state = recon_history.get("historical_status") if isinstance(recon_history, dict) else None
+    if tkg_state not in ("complete", "partial", "empty", "unavailable", "disabled", "pending_materialization",
+                        "budget_exhausted", "privacy_unavailable", "unauthorized_scope"):
+        tkg_state = "not_executed"
 
     linked = 1
     if isinstance(raw, dict):
@@ -161,7 +175,9 @@ def build_evidence_inventory(state: Any) -> EvidenceInventory:
         mitre_techniques=tuple(str(t) for t in mitre),
         similar_case_count=len(similar),
         similar_top_score=float(top),
-        retrieved_history_candidates=len(hist),
+        retrieved_history_candidates=len(scores),
+        historical_retrieval_state=history_state,
+        tkg_history_state=tkg_state,
         uac_context=_has_any(text, _UAC_MARKERS),
         case_model=case_model,
     )
@@ -330,16 +346,16 @@ def _soften_overclaims(md: str, inventory: EvidenceInventory) -> str:
             out,
         )
     if inventory.similar_top_score < _SIMILARITY_FLOOR:
-        out = re.sub(
-            r"(?i)total similar historical cases:\s*\d+[^.]*\.",
-            "No meaningful historical similarity found (retrieved candidates scored below threshold). ",
-            out,
-        )
-        out = re.sub(
-            r"(?i)\d+\s+similar cases",
-            "0 similar cases (above threshold)",
-            out,
-        )
+        if inventory.historical_retrieval_state == "results":
+            finding = "No meaningful historical similarity found (retrieved candidates scored below threshold)"
+        else:
+            finding = {
+                "empty": "Institutional memory returned no case candidates",
+                "unavailable": "Institutional memory was unavailable",
+                "not_executed": "Institutional memory case lookup was not recorded",
+            }[inventory.historical_retrieval_state]
+        out = re.sub(r"(?i)total similar historical cases:\s*\d+[^\n]*(?:\n|$)", finding + ".\n", out)
+        out = re.sub(r"(?i)\d+\s+similar cases", finding, out)
     return out
 
 
@@ -374,10 +390,13 @@ def _appendix(checks: list[ClaimCheck], inventory: EvidenceInventory) -> str:
         f"| Compromise confidence | "
         f"{'high' if inventory.has_process_evidence and inventory.has_integrity_evidence else 'low'} |",
         "",
-        f"Case model: **{inventory.case_model}** · linked alerts: **{inventory.linked_alert_count}** · "
-        f"historical similar (≥{_SIMILARITY_FLOOR:.2f}): **{inventory.similar_case_count}** "
-        f"(retrieved candidates: {inventory.retrieved_history_candidates}, "
-        f"top={inventory.similar_top_score:.2f}).",
+        f"Case model: **{inventory.case_model}** · linked alerts: **{inventory.linked_alert_count}**.",
+        "",
+        f"SOC institutional memory: {inventory.historical_retrieval_state}. "
+        f"Soorin TKG history: {inventory.tkg_history_state}.",
+        (f"Scored candidates: {inventory.retrieved_history_candidates}. "
+         f"Above floor: {inventory.similar_case_count}. Highest score: {inventory.similar_top_score:.2f}."
+         if inventory.retrieved_history_candidates else "No case similarity score was measured."),
     ]
     return (
         "\n\n## Evidence-to-Claim Validation\n\n"
@@ -422,13 +441,15 @@ def report_writer_guardrails(inventory: EvidenceInventory) -> str:
         "2. Never claim successful privilege escalation, persistence, lateral movement,",
         "   or data exfiltration without process/network evidence in the case payload.",
         "7. Do not call a single-alert case an attack campaign without multi-alert evidence.",
-        "8. Historical similarity: only cite cases with similarity ≥ 0.25; if top=0.00 write",
-        "   'No meaningful historical similarity found.'",
+        "8. SOC institutional memory and Soorin TKG history are independent sources. Cite SOC cases "
+        "only with an observed similarity ≥ 0.25. Claim a zero score only when a scored candidate exists.",
+        f"Institutional memory state={inventory.historical_retrieval_state}. Soorin TKG history state={inventory.tkg_history_state}.",
         "9. Response plan actions are Recommended (not activated/executed) unless evidence says so.",
         "10. Include confidence breakdown: Detection / Technique / Execution / Compromise.",
         f"Case model hint: {inventory.case_model}; linked_alerts={inventory.linked_alert_count}; "
-        f"has_host={inventory.has_host}; process_evidence={inventory.has_process_evidence}; "
-        f"similar_above_floor={inventory.similar_case_count}; top_sim={inventory.similar_top_score:.2f}.",
+        f"has_host={inventory.has_host}; process_evidence={inventory.has_process_evidence}.",
+        (f"similar_above_floor={inventory.similar_case_count}, top_sim={inventory.similar_top_score:.2f}."
+         if inventory.historical_retrieval_state == "results" else "No measured case similarity score."),
     ]
     if inventory.uac_context:
         lines.extend([

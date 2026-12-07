@@ -109,3 +109,17 @@ def test_build_inventory_filters_similarity_floor():
     assert inventory.similar_top_score == 0.4
     assert inventory.uac_context is True
     assert inventory.case_model == "incident"
+
+
+def test_history_availability_is_not_reported_as_a_measured_zero():
+    from types import SimpleNamespace
+
+    from app.investigator.claim_validation import report_writer_guardrails
+
+    state = SimpleNamespace(context_bundle={"historical_retrieval_state": "unavailable"},
+                            recon=SimpleNamespace(history={"historical_status": "partial"}))
+    inventory = build_evidence_inventory(state)
+    guardrails = report_writer_guardrails(inventory)
+    assert "Institutional memory state=unavailable" in guardrails
+    assert "Soorin TKG history state=partial" in guardrails
+    assert "top_sim=0.00" not in guardrails
