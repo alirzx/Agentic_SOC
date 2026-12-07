@@ -151,12 +151,18 @@ async def test_forward_projection_keeps_existing_and_backfilled_snapshots_on_ori
     migration = MIGRATION.with_name('100_tkg_source_observation_projection.sql')
     await conn.execute(migration.read_text())
     current = await insert(conn, demo, 'closed')
+    await conn.execute(MIGRATION.with_name('103_tkg_projection_roles.sql').read_text())
+    role_aware = await insert(conn, demo, 'closed')
     await conn.execute('UPDATE workspace_tkg_bindings SET auto_ingest=false WHERE id=$1', demo.id)
     historical = await insert(conn, demo, 'closed')
     await backfill(conn, Namespace(workspace=demo.tenant_id, connector=demo.connector_id, after=None,
                                    batch=100, rate=100000, apply=True))
     items = await conn.fetch("SELECT alert_row_id,snapshot->>'producer_projection_version' AS version FROM tkg_alert_deliveries")
-    assert {row['alert_row_id']: row['version'] for row in items} == {old: None, historical: None, current: '2'}
+    assert {row['alert_row_id']: row['version'] for row in items} == {old: None, historical: None, current: '2', role_aware: '3'}
+    await conn.execute("UPDATE tkg_alert_deliveries SET snapshot=NULL WHERE alert_row_id=$1", role_aware)
+    assert await conn.fetchval(
+        "SELECT producer_projection_version FROM tkg_alert_deliveries WHERE alert_row_id=$1", role_aware,
+    ) == 3
 
 
 @pytest.mark.asyncio
@@ -788,3 +794,22 @@ def test_v3_curated_host_roles_preserve_legacy_frozen_semantics():
     }
     payload["alert_fields"]["dest_nt_host"] = "server.example"
     assert curated_alert_field_observations(payload, role_aware=True)["dst_host"] == "server.example"
+
+def test_role_aware_frozen_projection_remains_valid_on_tkg(monkeypatch):
+    adjacent = os.getenv("TKG_TEST_CHECKOUT")
+    if not adjacent:
+        pytest.skip("requires coordinated TKG checkout")
+    monkeypatch.syspath_prepend(adjacent)
+    from soorin.ops.http_adapter import normalize
+
+    binding = Binding(uuid4(), DEMO, "fixture", uuid4(), uuid4(), "demo-fixture", "splunk", "fixture", uuid4())
+    snapshot = payload(binding) | {"producer_projection_version": 3}
+    snapshot["llm_payload"]["alert_fields"] = {"observed_host": "sensor.example", "risk_object": "asset.example",
+                                               "dest_nt_host": "server.example"}
+    wire = json.loads(freeze(snapshot, binding))
+    assert wire["record"]["host"] == "sensor.example"
+    assert wire["record"]["dst_host"] == "server.example"
+    event = normalize({**wire, "tenant_id": binding.tkg_tenant,
+                       "source_system": binding.source_system, "source_instance": binding.source_instance})["canonical_event"]
+    assert event["source_record_id"] == snapshot["id"]
+    assert event["content_checksum_version"] == "soorin.source-content.sha256.v3"
