@@ -223,7 +223,8 @@ def pack_context(metadata, observations, budget, *, selected=None):
     def render(value):
         return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
-    core = ("stop_reason", "historical_status", "coverage", "tool_calls_left", "requests_left", "examined")
+    core = ("stop_reason", "historical_status", "coverage", "tool_calls_left", "requests_left",
+            "examined", "authorized_case_root", "last_planner_error")
     state = {key: sanitize_value(metadata[key]) for key in core if key in metadata}
     packed = {"state": state, "evidence": [], "omitted": len(observations), "omitted_state_fields": 0}
     # Reserve the structural fields; add optional metadata one field at a time.
@@ -327,15 +328,22 @@ def validate_historical_claims(value, history):
 
 async def choose(state, session):
     limits = session.limits
-    schemas = {k: v.model_json_schema() for k, v in SCHEMAS.items()}
+    schemas = {name: schema.model_json_schema() for name, schema in SCHEMAS.items()}
+    for schema in schemas.values():
+        schema.pop("title", None)
+        for field in schema.get("properties", {}).values():
+            field.pop("title", None)
+    last = session.evidence[-1] if session.evidence else {}
+    repair = REPAIR_HINTS.get(last.get("status")) if last.get("tool") == "planner" else None
     prompts = default_registry()
     guidance = "\n".join(prompts.get("recon." + name).text for name in (
         "system", "planner", "tool_guide", "evidence_policy", "case_investigation"
-    )) + json.dumps(schemas)
+    )) + "\nTool argument schemas:\n" + json.dumps(schemas, separators=(",", ":"))
     content = pack_context(
         {"alert": state.alert_summary[:1000], "seeds": session.seed_metadata or list(session.seeds),
          "examined": sorted(session.examined), "authorized_case_root": bool(session.case_bindings), "tool_calls_left": limits.max_tool_calls - session.calls,
          "requests_left": limits.max_transport_requests - session.requests, "objectives": session.objectives,
+         "last_planner_error": repair,
          "queries_completed": len(session.seen), "retryable_queries": len(session.memory.retryable_queries)},
         prompt_evidence(session.evidence, limits.semantic_excerpt_chars, derived_context=limits.derived_context_enabled), limits.history_context_tokens,
     )
@@ -354,6 +362,43 @@ async def choose(state, session):
 
 class PlannerTruncated(ValueError):
     """Provider stopped at its completion limit."""
+
+
+REPAIR_HINTS = {
+    "malformed_json": "Return one JSON object with quoted keys and values. Omit surrounding prose.",
+    "invalid_reasoning_schema": "Use the declared action and fields. Omit unsupported fields.",
+    "invalid_action_use_schema": "Use the selected tool's exact argument names, or conclude without tool fields.",
+    "planner_output_truncated": "Use only action, tool and arguments. Omit optional planning fields.",
+}
+
+
+def parse_planner_step(payload):
+    if isinstance(payload, list):
+        if not payload or any(not isinstance(block, dict) or block.get("type") != "text"
+                              or not isinstance(block.get("text"), str) for block in payload):
+            raise ValueError("invalid_reasoning_schema")
+        payload = "".join(block["text"] for block in payload)
+    if isinstance(payload, str):
+        payload = payload.strip()
+        # Some providers wrap a single structured reply even at temperature 0.
+        for opener in ("```json\n", "```\n"):
+            if payload.startswith(opener) and payload.endswith("\n```"):
+                payload = payload[len(opener):-4].strip()
+                break
+    return ReasoningStep.model_validate_json(payload)
+
+
+def history_search_anchor(state):
+    iocs = extract_iocs(state.alert_summary)
+    if iocs:
+        return iocs[0]["value"]
+    raw = getattr(state, "raw_alert", None)
+    if isinstance(raw, dict):
+        for key in ("rule_name", "rule_id"):
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                return sanitize_text(value, max_len=120)
+    return None
 
 
 class ReasoningStep(BaseModel):
@@ -546,9 +591,9 @@ async def reason(state, session, registry, assess, planner=choose):
                     if session.calls >= max(0, limits.max_tool_calls - 1):
                         break
                     await preflight("get_entity_context", {"entity": entity})
-                iocs = extract_iocs(state.alert_summary)
-                if iocs and session.calls < limits.max_tool_calls - 1:
-                    await preflight("search_history", {"q": iocs[0]["value"], "top_k": limits.max_results})
+                anchor = history_search_anchor(state)
+                if anchor and session.calls < limits.max_tool_calls - 1:
+                    await preflight("search_history", {"q": anchor, "top_k": limits.max_results})
                 await activity("preflight_completed")
             for _ in range(limits.max_iterations if limits.loop_enabled and session.bindings else 0):
                 if clock.time() >= deadline - reserve:
@@ -568,7 +613,7 @@ async def reason(state, session, registry, assess, planner=choose):
                 try:
                     async with asyncio.timeout(min(limits.planner_timeout_seconds, max(0, deadline - clock.time() - reserve))):
                         await activity("planner_started")
-                        step = ReasoningStep.model_validate_json(await planner(state, session))
+                        step = parse_planner_step(await planner(state, session))
                         await activity("planner_completed")
                     if step.action != "call_tool":
                         if step.tool or step.arguments:

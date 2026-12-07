@@ -553,3 +553,25 @@ async def test_case_root_rechecks_revision_before_remote_lookup(binding):
     result = await session.execute("resolve_entity", {"case_root": True})
     assert result[0]["status"] == "case_revision_incomplete"
     session.post.assert_not_awaited()
+
+
+def test_planner_accepts_provider_text_blocks_and_single_json_fence():
+    step = recon.parse_planner_step([
+        {"type": "text", "text": "```json\n"},
+        {"type": "text", "text": '{"action":"call_tool","tool":"get_timeline","arguments":{}}\n```'},
+    ])
+    assert step.action == "call_tool" and step.tool == "get_timeline"
+    with pytest.raises(ValueError):
+        recon.parse_planner_step([{"type": "tool_call", "text": '{"action":"conclude"}'}])
+
+
+def test_rule_anchor_is_available_without_iocs_and_case_authority_is_in_prompt():
+    from types import SimpleNamespace
+    state = SimpleNamespace(alert_summary="Synthetic telemetry gap", raw_alert={"rule_name": "Delayed heartbeat detector"})
+    assert recon.history_search_anchor(state) == "Delayed heartbeat detector"
+    packed = recon.pack_context(
+        {"authorized_case_root": True, "last_planner_error": recon.REPAIR_HINTS["malformed_json"]},
+        [], 1500,
+    )
+    assert '"authorized_case_root":true' in packed
+    assert "Omit surrounding prose" in packed

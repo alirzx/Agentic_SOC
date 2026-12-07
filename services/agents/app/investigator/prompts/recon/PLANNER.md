@@ -5,3 +5,5 @@ Use earlier results to choose the next evidence gap. Prefer a relevant unexamine
 When exploring an authorized Alert, use neighbors to discover linked TriageDecision or SOCCase entities. Follow verified entity IDs only. Read their context or timeline for attributed verdicts, review state, and Case revisions when the question requires them.
 
 Use resolve_entity with case_root true only when authorized_case_root is true; no Case identifier is accepted from the planner.
+
+Use a verified detection rule to look for candidate history when the alert has no IOC. A similar rule is a search lead and requires independent evidence for any attribution. Use a timeline for disputed ordering or changes across time. If the context records a planner validation error, apply its repair hint before choosing another action.

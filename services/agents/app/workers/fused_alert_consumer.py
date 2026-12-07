@@ -245,6 +245,8 @@ def build_state(
         # Rule/title text: the dedup signature and provenance read it directly
         # (``alert_summary`` may have the fusion narrative appended).
         "title": alert.get("title"),
+        "rule_id": alert.get("rule_id"),
+        "rule_name": alert.get("rule_name"),
         "severity": alert.get("severity"),
         "src_ip": alert.get("src_ip"),
         "dst_ip": alert.get("dst_ip"),
