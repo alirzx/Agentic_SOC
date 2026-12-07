@@ -71,3 +71,14 @@ If an acceptance gate fails, disable affected feature flags and pause writers. K
 Migration 103 selects V3 for newly enqueued automatic alerts. V3 retains the original reviewed source fields ahead of the curated mirror and keeps observed, source and destination host roles separate. Generic host and risk object columns do not establish an endpoint role. Explicit backfill retains its historical behavior. Previously frozen bytes, receipt identities and checksums are preserved.
 
 Pause submission while migrating and replacing workers. A retained worker understands versions 1 and 2 only. Before rolling a worker back, stop the new producer and drain or hold every unfrozen V3 row. Preserve the migration ledger and data.
+
+### Historical 500 and 422 delivery diagnostics
+
+Run the existing recovery CLI with explicit workspace, binding and delivery IDs. Add `--diagnose` for read-only correlation. The report records SOC delivery state, projection version, frozen hash and allowlisted TKG receipt status. It checks the receipt with the diagnostics credential. When there is no local receipt, the immutable bytes are sent to the authenticated read-only Preview with receipt lookup. The response is scoped to the bound source. An absent receipt only describes the current receiver. For a confirmed receipt, the TKG administrator can use the existing receipt diagnostics endpoint to check document version, readiness and job failure code.
+
+```bash
+python -m app.services.tkg.recovery --diagnose --workspace "$WORKSPACE_ID" \
+  --binding "$BINDING_ID" --delivery "$DELIVERY_ID"
+```
+
+Retain the diagnosis per delivery. For confirmed historical Preview outages, use the existing dry-run and then explicitly approved apply workflow. For an existing accepted receipt, confirm reconciliation. For 422, inspect the sanitized class and route and reproduce with a fixture before considering a corrected, separately versioned revision. Preserve the original frozen bytes and exclude 422 from the HTTP 500 recovery selection. Preserve 382 historical bound deliveries. The 49 reported failures are a historical inventory and each cause still needs evidence.

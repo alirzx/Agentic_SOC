@@ -69,3 +69,24 @@ async def test_shutdown_interrupts_idle_wait():
         asyncio.get_running_loop().call_soon(stop.set)
         await asyncio.wait_for(sleep_or_stop(stop, 60), timeout=1)
         assert stop.is_set()
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_cannot_write_or_return_frozen_payload(monkeypatch):
+    workspace, binding, delivery, alert, receipt, source, kb = (uuid4() for _ in range(7))
+    payload = b'{"message":"synthetic private marker"}'
+    row = dict(alert_row_id=alert, state="quarantined", error_code="http_500", payload=payload,
+               payload_hash=hashlib.sha256(payload).hexdigest(), producer_projection_version=3, receipt_id=receipt)
+    conn = SimpleNamespace(fetchrow=AsyncMock(return_value=row), execute=AsyncMock())
+    scope = SimpleNamespace(kb_id=kb, source_id=source, origin=lambda: "https://example.invalid",
+                            credential=lambda role: "synthetic-" + role)
+    monkeypatch.setattr(recovery.Binding, "from_row", lambda *_: scope)
+    def respond(request):
+        assert request.method == "GET"
+        return httpx.Response(200, json={"receipt_id": str(receipt), "source_id": str(source), "status": "bound"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        report = await recovery.diagnose(conn, http, workspace, binding, delivery)
+    assert report["outcome"] == "receipt_confirmed"
+    assert report["producer_projection_version"] == 3
+    assert "synthetic private marker" not in str(report)
+    conn.execute.assert_not_awaited()
