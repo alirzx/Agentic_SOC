@@ -41,3 +41,60 @@ The December 7, 2026 checkpoint qualifies targeted source changes and native dat
 | WP-35 Timestamp provenance | Both | V3 reported and original clock behavior tested | Production provenance spot check |
 | WP-36 Library and receipt progress consistency | TKG | Conservative readiness preserved | Library-to-receipt browser journey |
 | WP-37 Original payload provenance and authorized access | Both | Bounded payload-free receipt diagnostics verified | Authorized original evidence retrieval journey |
+
+## Historical failure and recovery evidence
+
+The supplied historical CAO snapshot reports 780 SOC deliveries with 615 locally bound, 116 materialization quarantines, 46 HTTP 500 quarantines and three HTTP 422 quarantines. It separately reports 731 TKG source keys with bound receipts, including 116 with a historical quarantine and zero unresolved quarantined source keys. The counts support investigating local receipt convergence. They do not establish identity matches per delivery or prove that this branch drained production.
+
+The 500 cohort still needs per-record evidence. A normalizer decimal round-trip defect was reproduced in the prior release work and the current branch retains that fix. Source, binding, receipt and frozen hash must be correlated before any recovered-state transition. Exclude all three 422 records from HTTP 500 recovery. Use qualified Preview and the receipt identity before considering any explicitly versioned replacement. The current sprint ran no bulk recovery and made no production read.
+
+## TKG phase qualification
+
+| Register item | Status | Evidence or remaining scope |
+|---|---|---|
+| TKG-01 Scheduler | FIXED_AND_VERIFIED | Native generation, rollback and cooldown test passed |
+| TKG-02 Worker capacity | IMPLEMENTED_NOT_FULLY_QUALIFIED | Existing worker caps preserved. Mixed-KB fairness remains open |
+| TKG-03 Deferred policy | IMPLEMENTED_NOT_FULLY_QUALIFIED | Existing deferred retry and age policies preserved. Scale impact unmeasured |
+| TKG-04 Materialization dependencies | IMPLEMENTED_NOT_FULLY_QUALIFIED | Native receipt test passed through extraction and graph dependencies |
+| TKG-05 Receipt readiness | IMPLEMENTED_NOT_FULLY_QUALIFIED | Active source document checked locally. Sustained concurrent revision stress pending |
+| TKG-06 Embedding | IMPLEMENTED_NOT_FULLY_QUALIFIED | In-request dedup retained and Python tests passed. Actual model evaluation pending |
+| TKG-07 Model telemetry | IMPLEMENTED_NOT_FULLY_QUALIFIED | Existing counters verified by focused tests. Full per-receipt correlation pending |
+| TKG-08 NER | DEFERRED_WITH_REASON | Pinned model was not run in isolated sprint stack. Offset-based fixtures passed |
+| TKG-09 Reranker | DEFERRED_WITH_REASON | Real reranker comparison pending isolated CPU model qualification |
+| TKG-10 Normalizer | FIXED_AND_VERIFIED | Three adapter profiles and cross-repository V3 contract verified locally |
+| TKG-11 Graph quality | IMPLEMENTED_NOT_FULLY_QUALIFIED | Directed source roles and graph proof exercised in synthetic fixtures |
+| TKG-12 Search | IMPLEMENTED_NOT_FULLY_QUALIFIED | Exact path and embedding outage verified. Hybrid and latency gates pending |
+| TKG-13 APIs | IMPLEMENTED_NOT_FULLY_QUALIFIED | Receipt and gateway contract suites passed. Live discovery and permissions pending |
+| TKG-14 Isolation | IMPLEMENTED_NOT_FULLY_QUALIFIED | Native SOC receipt and SOC database role isolation tested. Mixed-tenant scale pending |
+| TKG-15 Deployment | IMPLEMENTED_NOT_FULLY_QUALIFIED | Migration and backup schema gate verified. New image qualification deferred |
+| TKG-16 Acceptance | DEFERRED_WITH_REASON | Largest source wave completed. Current full model/image stack and HTTP-to-search 5K remain pending |
+## Investigator quality
+
+| Register item | Status | Evidence or remaining scope |
+|---|---|---|
+| INV-01 Invalid reasoning classification | IMPLEMENTED_NOT_FULLY_QUALIFIED | Existing parser and bounded error categories retained |
+| INV-02 Structured planner repair | IMPLEMENTED_NOT_FULLY_QUALIFIED | Existing repair loop covered by focused Recon suite. Comparative gate pending |
+| INV-03 Repeated and depth-limited tool selection | IMPLEMENTED_NOT_FULLY_QUALIFIED | Existing read-only tool registry and limits preserved |
+| INV-04 Historical retrieval without IOC | DEFERRED_WITH_REASON | No dedicated no-IOC provider evaluation this checkpoint |
+| INV-05 Semantic search evaluation | DEFERRED_WITH_REASON | Live pinned semantic evaluation pending |
+| INV-06 Temporal tool selection | IMPLEMENTED_NOT_FULLY_QUALIFIED | Existing valid-time and record-time controls retained. Planner choice not benchmarked |
+| INV-07 Incomplete context coverage | IMPLEMENTED_NOT_FULLY_QUALIFIED | Availability and partial coverage propagated to report inputs |
+| INV-08 Metadata facts versus substantive historical evidence | IMPLEMENTED_NOT_FULLY_QUALIFIED | Existing evidence references and provenance retained. Quality benchmark pending |
+| INV-09 Historical similarity execution-state semantics | FIXED_AND_VERIFIED | Distinct memory and TKG availability. No default zero in evidence appendix |
+| INV-10 Unsupported normal-latency claim | IMPLEMENTED_NOT_FULLY_QUALIFIED | Updated report prompt policy. Real causal-claim evaluation pending |
+| INV-11 Confidence consistency | FIXED_AND_VERIFIED | Shared prompt and canonical appendix labels verified with synthetic report |
+| INV-12 Incorrect threat-actor attribution | IMPLEMENTED_NOT_FULLY_QUALIFIED | Attribution remains unverified in validated summary. Recommendation entailment pending |
+| INV-13 Cross-agent recommendation validation | DEFERRED_WITH_REASON | No new cross-agent recommendation evaluator |
+| INV-14 Recommendation deduplication | DEFERRED_WITH_REASON | Recommendation deduplication was not independently qualified |
+| INV-15 Planner prompt and schema overhead | DEFERRED_WITH_REASON | Planner overhead remains unmeasured |
+| INV-16 Model-aware token estimation | IMPLEMENTED_NOT_FULLY_QUALIFIED | Existing budget math retained. Real-provider token calibration pending |
+| INV-17 Planner and assessment activity completeness | IMPLEMENTED_NOT_FULLY_QUALIFIED | SIEM progress and activity tested. Complete event coverage still open |
+| INV-18 ReportWriter latency and output size | DEFERRED_WITH_REASON | Live ReportWriter performance pending protected-provider run |
+| INV-19 Human-readable graph labels | IMPLEMENTED_NOT_FULLY_QUALIFIED | Both graph component suites passed. Full browser evidence pending |
+| INV-20 Bitemporal metadata completeness | IMPLEMENTED_NOT_FULLY_QUALIFIED | Temporal contracts preserved and tested. User-facing completeness pending |
+| INV-21 Risk-object and entity attribution | IMPLEMENTED_NOT_FULLY_QUALIFIED | Role-aware V3 exercised. Richer risk-object and report cases pending |
+| INV-22 Alert symptom versus underlying root cause | IMPLEMENTED_NOT_FULLY_QUALIFIED | Guardrails require verified causes and separate delayed recording from processing |
+| INV-23 Report formatting and assembly | FIXED_AND_VERIFIED | Generated evidence appendix replaced by validated appendix while preserving peer sections |
+| INV-24 Real-provider evaluation harness | DEFERRED_WITH_REASON | No approved real provider traffic this checkpoint |
+| INV-25 Full investigation cost accounting | IMPLEMENTED_NOT_FULLY_QUALIFIED | Existing cost tracking and one-time finalization tested. Live cost accounting pending |
+| INV-26 TKG-enabled versus disabled comparison | DEFERRED_WITH_REASON | Six-mode study requires pinned model and an isolated runtime |
