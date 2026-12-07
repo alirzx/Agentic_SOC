@@ -744,6 +744,7 @@ function AlertIncidentReportPanel({
 const INV_RUN_STORAGE_PREFIX = 'aisoc.alert.invRun:';
 
 const INV_STAGE_LABEL: Record<string, string> = {
+  siem_investigate: 'Reviewing SIEM evidence…',
   queued: 'Queued — starting agents…',
   recon: 'Recon — collecting IOCs & context…',
   forensic: 'Forensic — timeline & root-cause…',

@@ -2,7 +2,7 @@ name: SOC TKG release checks
 
 on:
   push:
-    branches: [main, feat/soc-derived-knowledge-v1, feat/unified-tkg-access-v1, fix/tkg-release-polish-v1, fix/server55-soc-integration-hardening]
+    branches: [main, feat/soc-derived-knowledge-v1, feat/unified-tkg-access-v1, fix/tkg-release-polish-v1, fix/server55-soc-integration-hardening, fix/soc-tkg-runtime-quality-v1]
   pull_request:
     branches: [main]
   workflow_dispatch:

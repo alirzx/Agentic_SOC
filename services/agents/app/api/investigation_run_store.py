@@ -101,7 +101,7 @@ return ARGV[1]
 
 
 # Stage publication is a conditional field update, never a whole-run write.
-_STAGE_ORDER = {"queued": 0, "recon": 1, "forensic": 2, "responder": 3, "report": 4}
+_STAGE_ORDER = {"queued": 0, "recon": 1, "siem_investigate": 2, "forensic": 3, "responder": 4, "report": 5}
 _ADVANCE_STAGE = """
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return false end
 redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
