@@ -115,6 +115,32 @@ def reviewed_observations(original):
     return observations
 
 
+def curated_alert_field_observations(payload):
+    """Fill gaps from Splunk notable result columns kept under llm_payload.alert_fields.
+
+    OCSF wrapping often drops result-row ``src`` / ``dest_ip`` from the vendor
+    original, while the curated alert_fields mirror still carries them. Promote
+    only validated addresses/hosts so Graph Explorer can resolve attacker IPs.
+    """
+    fields = obj(payload.get("alert_fields")) if payload else {}
+    if not fields:
+        return {}
+    observations = {}
+    src = reviewed_values((fields.get("src_ip"), fields.get("src"), fields.get("clientip")), source_address)
+    if src is not None:
+        observations["src_ip"] = src
+    dst = reviewed_values((fields.get("dest_ip"), fields.get("dst_ip")), source_address)
+    if dst is not None:
+        observations["dst_ip"] = dst
+    host = reviewed_values(
+        (fields.get("dest_nt_host"), fields.get("observed_host"), fields.get("host"), fields.get("dest")),
+        source_host,
+    )
+    if host is not None:
+        observations["dst_host"] = host
+    return observations
+
+
 def first_source_time(*values):
     for value in values:
         try:
@@ -187,6 +213,9 @@ def freeze(snapshot, binding):
         payload["alert_time"] = first_source_time(payload["alert_time"]) if reviewed else source_time(payload["alert_time"])
     rule = snapshot.get("rule_id") or original.get("detection_id")
     observations = reviewed_observations(original) if reviewed else {"src_ip": original.get("src_ip")}
+    for field, value in curated_alert_field_observations(payload).items():
+        if observations.get(field) is None:
+            observations[field] = value
     if not any(
         (
             rule,

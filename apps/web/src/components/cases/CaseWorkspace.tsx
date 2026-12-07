@@ -953,7 +953,7 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
                   return (
                     <li key={alert.id}>
                       <Link
-                        href={`/alerts?focus=${encodeURIComponent(alert.id)}`}
+                        href={`/alerts/${encodeURIComponent(alert.id)}`}
                         title={[alert.title, alert.summary, alert.id]
                           .filter(Boolean)
                           .join('\n')}
