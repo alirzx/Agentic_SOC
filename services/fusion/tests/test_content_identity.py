@@ -129,6 +129,21 @@ async def test_concurrent_posts_share_alert_and_one_outbox_then_preserve_next_oc
             return await sink.persist(fused, content=identity)
 
         try:
+            # Inject a failure after the alert insert and outbox trigger.
+            # The entire transaction must roll back, leaving Kafka replay safe.
+            trigger = "qa_occurrence_" + tid.hex
+            await pool.execute(f"""
+                CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'synthetic occurrence insert failure'; END; $$;
+                CREATE TRIGGER {trigger} BEFORE INSERT ON alert_occurrences
+                FOR EACH ROW WHEN (NEW.tenant_id='{tid}') EXECUTE FUNCTION {trigger}();
+            """)
+            try:
+                assert (await submit(first)).outcome is PersistOutcome.FAILED
+                assert await pool.fetchval("SELECT count(*) FROM alerts WHERE tenant_id=$1", tid) == 0
+                assert await pool.fetchval("SELECT count(*) FROM tkg_alert_deliveries WHERE tenant_id=$1", tid) == 0
+            finally:
+                await pool.execute(f"DROP TRIGGER {trigger} ON alert_occurrences; DROP FUNCTION {trigger}();")
             submissions = await asyncio.gather(*(submit(first) for _ in range(12)))
             assert sum(item.outcome is PersistOutcome.INSERTED for item in submissions) == 1
             assert len({item.alert_id for item in submissions}) == 1

@@ -100,14 +100,14 @@ WHERE NOT EXISTS (
         dedup_hash = $11::text OR (dedup_hash = $26::text AND connector_id = $18)
     )
 )
-ON CONFLICT (id) DO NOTHING
+ON CONFLICT DO NOTHING
 RETURNING id
 """
 # Two idempotency guards, complementary (issue #568):
 #   * WHERE NOT EXISTS (tenant_id, dedup_hash) — content dedup; also protects
 #     legacy rows written before ids were deterministic (random id, same hash).
-#   * ON CONFLICT (id) DO NOTHING — exact-replay idempotency on the canonical
-#     deterministic UUID (RawAlert.deterministic_id()).
+#   * ON CONFLICT DO NOTHING — concurrent attempts can hit either the UUID
+#     or the tenant/digest unique index. Verify the scoped row before reuse.
 # NB: $11 (dedup_hash) is cast ::text in BOTH the INSERT target and the WHERE.
 # `dedup_hash` is VARCHAR(64); a varchar/text mismatch makes asyncpg's prepare
 # fail to unify parameter $11 ("inconsistent types deduced"), silently dropping
