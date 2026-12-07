@@ -437,6 +437,23 @@ def _coerce_uuid(value: Any) -> uuid.UUID | None:
         return None
 
 
+async def lock_canonical_triage(conn, tenant_id: uuid.UUID, alert_id: uuid.UUID, run_id: uuid.UUID) -> bool:
+    """Verify ownership and check the verdict under the same run-local lock."""
+    await _set_rls_context(conn, tenant_id)
+    if not await conn.fetchval(
+        """SELECT EXISTS(SELECT 1 FROM alerts WHERE id=$1 AND tenant_id=$2
+           AND canonical_content_version='splunk-content-v1')""", alert_id, tenant_id,
+    ):
+        raise LedgerPersistError("canonical_alert_unavailable")
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"triage:{tenant_id}:{run_id}")
+    return await conn.fetchval(
+        """SELECT EXISTS(SELECT 1 FROM investigation_runs r JOIN investigation_events e
+           ON (e.run_id,e.tenant_id)=(r.id,r.tenant_id)
+           WHERE r.id=$1 AND r.tenant_id=$2 AND r.status='completed' AND e.kind='triage_verdict')""",
+        run_id, tenant_id,
+    )
+
+
 async def persist_auto_triage(
     *,
     run_id: uuid.UUID,

@@ -282,6 +282,10 @@ def build_state(
     )
 
 
+class CanonicalTriagePending(RuntimeError):
+    """The durable admission or run lock is temporarily unavailable."""
+
+
 class FusedAlertTriageWorker:
     """Consumes ``aisoc.alerts.fused`` and auto-triages each alert (copilot)."""
 
@@ -378,6 +382,8 @@ class FusedAlertTriageWorker:
             try:
                 await self.triage(message)
                 return True
+            except CanonicalTriagePending:
+                raise
             except ledger_module.LedgerPersistError as exc:
                 stage = "persist"
                 last_error = type(exc).__name__
@@ -478,6 +484,24 @@ class FusedAlertTriageWorker:
         logger.info("auto_triage_worker.stopped", metrics=dict(_METRICS))
 
     async def triage(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(message, dict) or message.get("canonical_content_version") != "splunk-content-v1":
+            return await self._triage(message)
+        alert_id = uuid.UUID(str(message["alert_row_id"]))
+        tenant_id = uuid.UUID(str(message["tenant_id"]))
+        run_id = uuid.uuid5(_NAMESPACE, f"{alert_id}:{WORKFLOW_VERSION}")
+        pool = await ledger_module.get_pool()
+        if pool is None:
+            raise CanonicalTriagePending("canonical_triage_database_unavailable")
+        async with pool.acquire(timeout=10) as conn, conn.transaction():
+            try:
+                completed = await ledger_module.lock_canonical_triage(conn, tenant_id, alert_id, run_id)
+            except (TimeoutError, ledger_module.LedgerPersistError) as exc:
+                raise CanonicalTriagePending("canonical_triage_lock_unavailable") from exc
+            if completed:
+                return {"skipped": True, "reason": "canonical_verdict_already_persisted", "response_dispatched": False}
+            return await self._triage(message)
+
+    async def _triage(self, message: dict[str, Any]) -> dict[str, Any] | None:
         """Auto-triage one fused alert. Read-only (copilot): never dispatches a
         response. Returns a verdict summary dict, or None if unprocessable."""
         # Layer-1: Fusion already absorbed this source event — skip LLM/triage
