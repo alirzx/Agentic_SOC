@@ -344,6 +344,7 @@ async def _load_run_or_404(run_id: str) -> dict[str, Any]:
         ),
         "error": row.get("error"),
         "report_md": row.get("report_md") or "",
+        "report_md_fa": row.get("report_md_fa") or "",
         "report_html": "",
         "audit_log": [],
     }
@@ -362,13 +363,77 @@ async def get_investigation(run_id: str, request: Request):
 
 
 @router.get("/investigations/{run_id}/report.md", response_class=PlainTextResponse)
-async def get_report_md(run_id: str, request: Request):
-    """Download the Markdown incident report."""
+async def get_report_md(run_id: str, request: Request, lang: str = "en"):
+    """Download the Markdown incident report (``lang=en|fa|both``)."""
     run = await _load_run_or_404(run_id)
     await require_run_owner(request, run.get("_tenant_owner"))
     if run["status"] != "completed":
         raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
-    return run.get("report_md", "")
+    en = (run.get("report_md") or "").strip()
+    fa = (run.get("report_md_fa") or "").strip()
+    choice = (lang or "en").strip().lower()
+    if choice in {"fa", "fa-ir", "persian", "farsi"}:
+        if not fa:
+            raise HTTPException(status_code=404, detail="Persian report not yet generated")
+        return fa
+    if choice in {"both", "bilingual", "en+fa"}:
+        parts = []
+        if en:
+            parts.append("# English\n\n" + en)
+        if fa:
+            parts.append("# فارسی\n\n" + fa)
+        return "\n\n---\n\n".join(parts) if parts else ""
+    return en
+
+
+@router.post("/investigations/{run_id}/report.fa")
+async def generate_report_fa(run_id: str, request: Request):
+    """Generate (or refresh) the Persian SOC report from the English artifact."""
+    from uuid import UUID as _UUID
+
+    from app.investigator import ledger as ledger_mod
+    from app.investigator.persian_report import write_persian_soc_report
+
+    run = await _load_run_or_404(run_id)
+    await require_run_owner(request, run.get("_tenant_owner"))
+    if run["status"] != "completed":
+        raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
+    english = (run.get("report_md") or "").strip()
+    if not english:
+        raise HTTPException(status_code=404, detail="English report missing")
+    case_id = str(run.get("case_id") or run_id)
+    persian = await write_persian_soc_report(
+        case_id=case_id,
+        english_md=english,
+        context=str(run.get("alert_summary") or "")[:4000],
+    )
+    tenant_owner = run.get("_tenant_owner")
+    try:
+        run_uuid = _UUID(str(run_id))
+        tenant_uuid = _UUID(str(tenant_owner)) if tenant_owner else None
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="invalid run or tenant id") from exc
+    if tenant_uuid is not None and persian.strip():
+        await ledger_mod.record_artifact(
+            run_id=run_uuid,
+            tenant_id=tenant_uuid,
+            kind="report_md_fa",
+            content=persian,
+        )
+    # Keep in-memory run store fresh for subsequent GETs.
+    try:
+        stored = await run_store.get_run(run_id)
+        if isinstance(stored, dict):
+            stored["report_md_fa"] = persian
+            await run_store.put_run(run_id, stored)
+    except Exception:  # noqa: BLE001
+        logger.debug("report_fa.run_store_update_skipped", run_id=run_id)
+    return {
+        "run_id": run_id,
+        "case_id": case_id,
+        "chars": len(persian),
+        "report_md_fa": persian,
+    }
 
 
 @router.get("/investigations/{run_id}/report.html", response_class=HTMLResponse)

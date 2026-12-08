@@ -539,7 +539,9 @@ async def explain_step(
         seen = {a.id for a in arts}
         extras_q = select(InvestigationArtifact).where(
             InvestigationArtifact.run_id == run_id,
-            InvestigationArtifact.kind.in_(("report_md", "report_html", "summary_md")),
+            InvestigationArtifact.kind.in_(
+                ("report_md", "report_md_fa", "report_html", "summary_md")
+            ),
         )
         for art in (await db.execute(extras_q)).scalars().all():
             if art.id in seen:
@@ -548,8 +550,16 @@ async def explain_step(
                 arts.append(art)
                 seen.add(art.id)
                 continue
-            # Fallback: any unbound report_md for this run when focus is a report step.
-            if focus_kind in {"report", "rpt"} and art.event_id is None and art.kind == "report_md":
+            # Fallback: any unbound report artifact for this run when focus is a report step.
+            if (
+                focus_kind in {"report", "rpt"}
+                and art.event_id is None
+                and art.kind in {"report_md", "report_md_fa"}
+            ):
+                arts.append(art)
+                seen.add(art.id)
+            # Always surface the Persian companion when explaining a report step.
+            if focus_kind in {"report", "rpt"} and art.kind == "report_md_fa" and art.id not in seen:
                 arts.append(art)
                 seen.add(art.id)
 

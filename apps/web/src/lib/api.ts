@@ -2494,6 +2494,7 @@ export const casesApi = {
   getInvestigationReportMarkdown: async (
     caseId: string,
     runId: string,
+    lang: 'en' | 'fa' | 'both' = 'en',
   ): Promise<string> => {
     const headers: Record<string, string> = {
       Accept: 'text/markdown, text/plain;q=0.9, */*;q=0.8',
@@ -2507,8 +2508,9 @@ export const casesApi = {
         /* localStorage unavailable; ignore */
       }
     }
+    const qs = lang && lang !== 'en' ? `?lang=${encodeURIComponent(lang)}` : '';
     const resp = await fetch(
-      `${API_BASE}/api/v1/cases/${encodeURIComponent(caseId)}/investigations/${encodeURIComponent(runId)}/report.md`,
+      `${API_BASE}/api/v1/cases/${encodeURIComponent(caseId)}/investigations/${encodeURIComponent(runId)}/report.md${qs}`,
       { headers, cache: 'no-store' },
     );
     if (!resp.ok) {
@@ -2520,6 +2522,17 @@ export const casesApi = {
       );
     }
     return resp.text();
+  },
+
+  /** Generate / refresh Persian SOC report for a completed investigation run. */
+  generateInvestigationReportFa: async (
+    caseId: string,
+    runId: string,
+  ): Promise<{ report_md_fa: string; chars: number }> => {
+    return request<{ report_md_fa: string; chars: number }>(
+      `/api/v1/cases/${encodeURIComponent(caseId)}/investigations/${encodeURIComponent(runId)}/report.fa`,
+      { method: 'POST' },
+    );
   },
 
   // WS-D2 — auto-summary at investigation close.

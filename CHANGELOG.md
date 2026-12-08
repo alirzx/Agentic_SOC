@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Case auto-close worker.** Opt-in `AISOC_CASE_AUTO_CLOSE_*` ages idle
   open cases past N days (default 7) into `closed` with a system comment.
   Analysts/responders still own active status changes.
+- **Bilingual investigation reports (EN + FA).** ReportWriterAgent writes a
+  structured Persian SOC report (`report_md_fa` artifact) alongside English.
+  Decision Timeline has an EN / فارسی toggle; existing runs can
+  `POST …/report.fa` without re-investigating.
 
 
 - **Soorin TIP feed → Threat Intel + Case Recon IOC match.** The threatintel

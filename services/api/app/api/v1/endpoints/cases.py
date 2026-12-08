@@ -4077,6 +4077,7 @@ async def _proxy_investigation_report(
     suffix: str,
     default_media_type: str,
     disposition: str,
+    lang: str | None = None,
 ) -> Response:
     """Proxy an agents investigation report artifact (``.md`` / ``.html`` / ``.pdf``).
 
@@ -4089,10 +4090,15 @@ async def _proxy_investigation_report(
     if suffix not in {"md", "html", "pdf"}:
         raise HTTPException(status_code=400, detail="unsupported_report_format")
     safe_run_id = quote(run_id, safe="")
+    path = f"/api/v1/investigations/{safe_run_id}/report.{suffix}"
+    proxy_kwargs: dict[str, Any] = {}
+    if lang and suffix == "md":
+        proxy_kwargs["params"] = {"lang": lang}
     resp = await _agents_proxy(
         "GET",
-        f"/api/v1/investigations/{safe_run_id}/report.{suffix}",
+        path,
         tenant_id=tenant_id,
+        **proxy_kwargs,
     )
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail=resp.text)
@@ -4120,6 +4126,7 @@ async def case_investigation_markdown(
     case_id: str,
     run_id: str,
     user: AuthUser,
+    lang: str = "en",
 ) -> Response:
     return await _proxy_investigation_report(
         case_id=case_id,
@@ -4128,6 +4135,34 @@ async def case_investigation_markdown(
         suffix="md",
         default_media_type="text/markdown; charset=utf-8",
         disposition="inline",
+        lang=lang,
+    )
+
+
+@router.post(
+    "/{case_id}/investigations/{run_id}/report.fa",
+    summary="Generate Persian SOC report from English investigation report",
+)
+async def case_investigation_generate_fa(
+    case_id: str,
+    run_id: str,
+    user: AuthUser,
+) -> Response:
+    """Proxy ``POST /investigations/{run_id}/report.fa`` on agents."""
+    del case_id  # path segment for console routing only
+    safe_run_id = quote(run_id, safe="")
+    resp = await _agents_proxy(
+        "POST",
+        f"/api/v1/investigations/{safe_run_id}/report.fa",
+        tenant_id=user.tenant_id,
+        timeout=180.0,
+    )
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+    return Response(
+        content=resp.content,
+        media_type=resp.headers.get("content-type", "application/json"),
+        status_code=resp.status_code,
     )
 
 

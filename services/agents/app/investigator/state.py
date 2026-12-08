@@ -163,6 +163,7 @@ class InvestigatorState(BaseModel):
     forensic: ForensicFindings = Field(default_factory=ForensicFindings)
     responder: ResponderPlan = Field(default_factory=ResponderPlan)
     report_md: str = ""
+    report_md_fa: str = ""
     report_html: str = ""
 
     # Shared enrichment cache (IOC → enrichment result)
