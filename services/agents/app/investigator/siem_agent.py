@@ -55,20 +55,43 @@ Respond ONLY with JSON:
 """
 
 
+def _iter_entity_values(value: Any) -> list[Any]:
+    """Flatten Splunk multi-value fields (lists) and {value:…} wrappers.
+
+    Notable ``alert_fields.dest_ip`` is often a JSON array. Hydration used to
+    append that array wholesale into ``affected_ips``, and a naive
+    ``(value or {}).get("value")`` then raised ``AttributeError`` on list —
+    aborting the whole SIEM stage. Always walk scalars / dicts / lists here.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        out: list[Any] = []
+        for item in value:
+            out.extend(_iter_entity_values(item))
+        return out
+    if isinstance(value, dict):
+        if "value" in value:
+            return _iter_entity_values(value.get("value"))
+        return []
+    return [value]
+
+
 def _extract_entities(state: InvestigatorState) -> dict[str, list[str]]:
     raw = state.raw_alert if isinstance(state.raw_alert, dict) else {}
     entities: dict[str, list[str]] = {"host": [], "user": [], "ip": []}
 
     def _add(kind: str, value: Any) -> None:
-        text = str(value or "").strip().strip('"').strip("'")
-        if not text or text.lower() in {"none", "null", "-", "unknown", "n/a"}:
-            return
-        # Strip common host\user DOMAIN\user noise for the user bucket.
-        if kind == "user" and "\\" in text:
-            text = text.rsplit("\\", 1)[-1]
-        bucket = entities.setdefault(kind, [])
-        if text not in bucket:
-            bucket.append(text)
+        for item in _iter_entity_values(value):
+            text = str(item or "").strip().strip('"').strip("'")
+            if not text or text.lower() in {"none", "null", "-", "unknown", "n/a"}:
+                continue
+            # Strip common host\user DOMAIN\user noise for the user bucket.
+            if kind == "user" and "\\" in text:
+                text = text.rsplit("\\", 1)[-1]
+            bucket = entities.setdefault(kind, [])
+            if text not in bucket:
+                bucket.append(text)
 
     def _harvest_mapping(mapping: dict[str, Any] | None) -> None:
         if not isinstance(mapping, dict):
@@ -96,10 +119,13 @@ def _extract_entities(state: InvestigatorState) -> dict[str, list[str]]:
                 # ``src``/``dest`` may be host OR IP — classify lightly.
                 val = mapping.get(key)
                 if kind == "ip" and key in {"src", "dest"}:
-                    text = str(val or "")
-                    if any(ch.isalpha() for ch in text):
-                        _add("host", val)
-                        continue
+                    for item in _iter_entity_values(val):
+                        text = str(item or "")
+                        if any(ch.isalpha() for ch in text):
+                            _add("host", item)
+                        else:
+                            _add("ip", item)
+                    continue
                 _add(kind, val)
 
     _harvest_mapping(raw)
@@ -111,12 +137,12 @@ def _extract_entities(state: InvestigatorState) -> dict[str, list[str]]:
         alert_fields = raw.get("alert_fields") if isinstance(raw.get("alert_fields"), dict) else {}
     _harvest_mapping(alert_fields if isinstance(alert_fields, dict) else None)
 
-    for host in raw.get("affected_hosts") or []:
-        _add("host", host if isinstance(host, str) else (host or {}).get("value"))
-    for ip in raw.get("affected_ips") or []:
-        _add("ip", ip if isinstance(ip, str) else (ip or {}).get("value"))
-    for user in raw.get("affected_users") or []:
-        _add("user", user if isinstance(user, str) else (user or {}).get("value"))
+    for host in _iter_entity_values(raw.get("affected_hosts")):
+        _add("host", host)
+    for ip in _iter_entity_values(raw.get("affected_ips")):
+        _add("ip", ip)
+    for user in _iter_entity_values(raw.get("affected_users")):
+        _add("user", user)
 
     # Case correlation tags: entity_matches: [{kind, value}, ...]
     tags = raw.get("tags") if isinstance(raw.get("tags"), dict) else {}

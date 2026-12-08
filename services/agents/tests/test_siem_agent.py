@@ -167,6 +167,41 @@ def test_extract_entities_from_alert_fields_and_summary() -> None:
     assert "cao01vw148" in fallback[0]["query"] or "cao01vw148.cao.ir" in fallback[0]["query"]
 
 
+def test_extract_entities_flattens_multivalue_dest_ip_lists() -> None:
+    """Regression: list-valued dest_ip used to AttributeError the SIEM stage."""
+    state = InvestigatorState(
+        case_id="case-mv",
+        tenant_id="00000000-0000-0000-0000-000000000001",
+        alert_summary="Graph-correlated campaign on ip:172.16.239.65",
+        raw_alert={
+            "alert_fields": {
+                "src": "185.93.89.167",
+                "dest_ip": [
+                    "192.168.30.183",
+                    "172.16.239.65",
+                    "192.168.30.169",
+                    "172.18.0.1",
+                ],
+            },
+            # Mimic the bad hydration that appended the array as one element.
+            "affected_ips": [
+                ["192.168.30.183", "172.16.239.65", "192.168.30.169"],
+                "185.93.89.167",
+            ],
+        },
+    )
+    entities = _extract_entities(state)
+    assert "172.16.239.65" in entities["ip"]
+    assert "185.93.89.167" in entities["ip"]
+    assert "192.168.30.183" in entities["ip"]
+    # No nested list leaked into the bucket as a stringified blob.
+    assert all(isinstance(v, str) and not v.startswith("[") for v in entities["ip"])
+    fallback = _fallback_searches(state, {"indexes": [{"name": "web"}]})
+    assert fallback
+    # Fallback pivots on the first harvested IP — any flattened value is fine.
+    assert any(ip in fallback[0]["query"] for ip in entities["ip"][:3])
+
+
 @pytest.mark.asyncio
 async def test_propose_searches_reads_call_record_attributes() -> None:
     """Regression: CallRecord is not a dict — ``.get`` used to AttributeError."""

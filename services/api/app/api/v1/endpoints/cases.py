@@ -3822,6 +3822,22 @@ async def _hydrate_case_investigation_inputs(
                 ).bindparams(tenant_id=tenant_id, ids=alert_uuids)
             )
         ).mappings().all() if alert_uuids else []
+        def _field_scalars(value: Any) -> list[str]:
+            """Expand Splunk multi-value JSON arrays into scalar strings."""
+            if value is None or value is False:
+                return []
+            if isinstance(value, (list, tuple, set)):
+                out: list[str] = []
+                for item in value:
+                    out.extend(_field_scalars(item))
+                return out
+            if isinstance(value, dict):
+                return _field_scalars(value.get("value"))
+            text = str(value).strip()
+            if not text or text.lower() in {"none", "null", "-", "unknown", "n/a"}:
+                return []
+            return [text]
+
         linked: list[dict[str, Any]] = []
         for row in rows:
             payload = row.get("llm_payload") if isinstance(row.get("llm_payload"), dict) else {}
@@ -3831,45 +3847,61 @@ async def _hydrate_case_investigation_inputs(
                 "title": row.get("title"),
                 "connector_id": str(row["connector_id"]) if row.get("connector_id") else None,
                 "connector_type": row.get("connector_type"),
-                "affected_hosts": row.get("affected_hosts") or [],
-                "affected_users": row.get("affected_users") or [],
-                "affected_ips": row.get("affected_ips") or [],
+                "affected_hosts": _field_scalars(row.get("affected_hosts")),
+                "affected_users": _field_scalars(row.get("affected_users")),
+                "affected_ips": _field_scalars(row.get("affected_ips")),
                 "alert_fields": fields,
             }
             linked.append(entry)
             if row.get("connector_type") == "splunk" and row.get("connector_id") and not raw_alert.get("connector_id"):
                 raw_alert["connector_id"] = str(row["connector_id"])
                 raw_alert["connector_type"] = "splunk"
-            for host in entry["affected_hosts"] or []:
-                if host and host not in raw_alert["affected_hosts"]:
+            for host in entry["affected_hosts"]:
+                if host not in raw_alert["affected_hosts"]:
                     raw_alert["affected_hosts"].append(host)
-            for user_v in entry["affected_users"] or []:
-                if user_v and user_v not in raw_alert["affected_users"]:
+            for user_v in entry["affected_users"]:
+                if user_v not in raw_alert["affected_users"]:
                     raw_alert["affected_users"].append(user_v)
-            for ip in entry["affected_ips"] or []:
-                if ip and ip not in raw_alert["affected_ips"]:
+            for ip in entry["affected_ips"]:
+                if ip not in raw_alert["affected_ips"]:
                     raw_alert["affected_ips"].append(ip)
             # Flatten alert_fields onto the investigation raw_alert.
+            # Splunk multi-value columns (dest_ip/dest_asset/…) arrive as JSON
+            # arrays — expand them to scalars so SIEM entity harvest never sees
+            # a nested list in affected_* (that previously AttributeError'd).
             for key in ("dest", "host", "hostname", "src", "user", "username", "src_ip", "dest_ip"):
-                val = fields.get(key)
-                if val and key not in raw_alert["alert_fields"]:
-                    raw_alert["alert_fields"][key] = val
-                if key in {"dest", "host", "hostname"} and val:
-                    raw_alert.setdefault("hostname", val)
-                    raw_alert.setdefault("dest", val)
-                    if val not in raw_alert["affected_hosts"]:
-                        raw_alert["affected_hosts"].append(val)
-                if key in {"user", "username"} and val:
-                    raw_alert.setdefault("user", val)
-                    raw_alert.setdefault("username", val)
-                    if val not in raw_alert["affected_users"]:
-                        raw_alert["affected_users"].append(val)
-                if key in {"src_ip", "dest_ip"} and val:
-                    raw_alert.setdefault(key, val)
-                    if val not in raw_alert["affected_ips"]:
-                        raw_alert["affected_ips"].append(val)
-                if key == "src" and val and not any(ch.isalpha() for ch in str(val)):
-                    raw_alert.setdefault("src_ip", val)
+                scalars = _field_scalars(fields.get(key))
+                if not scalars:
+                    continue
+                if key not in raw_alert["alert_fields"]:
+                    # Keep a scalar for single-value consumers; store the list
+                    # when Splunk emitted multi-value so nothing is dropped.
+                    raw_alert["alert_fields"][key] = (
+                        scalars[0] if len(scalars) == 1 else scalars
+                    )
+                if key in {"dest", "host", "hostname"}:
+                    raw_alert.setdefault("hostname", scalars[0])
+                    raw_alert.setdefault("dest", scalars[0])
+                    for host in scalars:
+                        if host not in raw_alert["affected_hosts"]:
+                            raw_alert["affected_hosts"].append(host)
+                if key in {"user", "username"}:
+                    raw_alert.setdefault("user", scalars[0])
+                    raw_alert.setdefault("username", scalars[0])
+                    for user_v in scalars:
+                        if user_v not in raw_alert["affected_users"]:
+                            raw_alert["affected_users"].append(user_v)
+                if key in {"src_ip", "dest_ip"}:
+                    raw_alert.setdefault(key, scalars[0])
+                    for ip in scalars:
+                        if ip not in raw_alert["affected_ips"]:
+                            raw_alert["affected_ips"].append(ip)
+                if key == "src":
+                    for ip in scalars:
+                        if not any(ch.isalpha() for ch in ip):
+                            raw_alert.setdefault("src_ip", ip)
+                            if ip not in raw_alert["affected_ips"]:
+                                raw_alert["affected_ips"].append(ip)
         raw_alert["linked_alerts"] = linked
         if linked and not raw_alert.get("title"):
             raw_alert["title"] = linked[0].get("title")

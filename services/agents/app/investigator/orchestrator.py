@@ -130,7 +130,12 @@ def _safe_node(fn, stage, timeout_field):
                 state.error = category
                 state.completed_at = datetime.now(UTC)
                 state.log(StepKind.ERROR, fn.__name__, category)
-                logger.error("investigation.stage_failed", agent=fn.__name__, error_type=type(exc).__name__)
+                logger.error(
+                    "investigation.stage_failed",
+                    agent=fn.__name__,
+                    error_type=type(exc).__name__,
+                    error=str(exc)[:400],
+                )
                 return state.to_dict()
 
     return wrapper
