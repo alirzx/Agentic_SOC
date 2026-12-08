@@ -267,6 +267,12 @@ services:
       # setting OPENAI_BASE_URL=http://litellm:4000/v1 + OPENAI_API_KEY=$LITELLM_MASTER_KEY.
       LLM_GATEWAY_URL: http://litellm:4000/v1
       AISOC_THREATINTEL_URL: ${AISOC_THREATINTEL_URL:-http://threatintel:8005}
+      # Idle case aging (opt-in). Demo compose defaults these on.
+      AISOC_CASE_AUTO_CLOSE_ENABLED: ${AISOC_CASE_AUTO_CLOSE_ENABLED:-0}
+      AISOC_CASE_AUTO_CLOSE_DRY_RUN: ${AISOC_CASE_AUTO_CLOSE_DRY_RUN:-1}
+      AISOC_CASE_AUTO_CLOSE_DAYS: ${AISOC_CASE_AUTO_CLOSE_DAYS:-7}
+      AISOC_CASE_AUTO_CLOSE_INTERVAL_SECONDS: ${AISOC_CASE_AUTO_CLOSE_INTERVAL_SECONDS:-3600}
+      AISOC_CASE_AUTO_CLOSE_BATCH_SIZE: ${AISOC_CASE_AUTO_CLOSE_BATCH_SIZE:-100}
     # Phase 2.6 — use /readyz, not /health, so the orchestrator
     # only routes traffic once the lifespan has finished wiring
     # Postgres, Redis, Kafka, OpenSearch, Qdrant, and Neo4j.
