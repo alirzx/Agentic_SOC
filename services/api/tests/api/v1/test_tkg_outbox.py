@@ -130,17 +130,30 @@ def test_reviewed_projection_preserves_original_roles_and_time():
     assert new['alert_row_id'] == old['alert_row_id'] and new['source_event_ids'] == old['source_event_ids']
 
 
-def test_reviewed_projection_uses_attributed_time_fallback_and_omits_unknown_observations():
+def test_reviewed_projection_uses_attributed_time_fallback_and_alert_field_ips():
     b = Binding(uuid4(), DEMO, 'fixture', uuid4(), uuid4(), 'demo-fixture', 'splunk', 'fixture', uuid4())
     row = payload(b) | {'producer_projection_version': 2}
     row['raw_event']['raw_data']['raw_event'].update({'event_time': '2026-10-30', 'host': 'indexer.example'})
-    row['llm_payload']['alert_fields'] = {'src_ip': '192.0.2.16'}
+    # Curated Splunk result columns survive under alert_fields when OCSF drops them
+    # from the vendor original — promote validated IPs so Graph Explorer can search.
+    row['llm_payload']['alert_fields'] = {'src_ip': '192.0.2.16', 'dest_ip': '198.51.100.20', 'dest': 'unknown'}
     result = json.loads(freeze(row, b))['record']
     assert result['event_time_source'] == 'reported_event_fallback'
-    assert all(field not in result for field in ('src_ip', 'dst_ip', 'host', 'network_scope'))
+    assert result['src_ip'] == '192.0.2.16'
+    assert result['dst_ip'] == '198.51.100.20'
+    assert 'host' not in result and 'network_scope' not in result
     row['llm_payload']['event_time'] = 'bad-time'
     with pytest.raises(RecordError, match='missing_or_invalid_source_time'):
         freeze(row, b)
+
+
+def test_curated_alert_fields_fill_src_when_original_lacks_observations():
+    b = Binding(uuid4(), DEMO, 'fixture', uuid4(), uuid4(), 'demo-fixture', 'splunk', 'fixture', uuid4())
+    row = payload(b)
+    row['llm_payload']['alert_fields'] = {'src': '78.38.153.140', 'dest_ip': ['192.168.30.183', 'not-an-ip']}
+    result = json.loads(freeze(row, b))['record']
+    assert result['src_ip'] == '78.38.153.140'
+    assert result['dst_ip'] == '192.168.30.183'
 
 
 @pytest.mark.asyncio
