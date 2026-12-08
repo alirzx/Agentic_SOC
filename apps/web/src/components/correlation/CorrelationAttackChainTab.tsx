@@ -6,7 +6,9 @@
  * Prefer the case `/attack-chain` reconstruction when a caseId is present;
  * otherwise (or when the API returns an empty chain) fall back to an ordered
  * walk of the correlation timeline so the analyst still sees start → next
- * steps. Clicking a node loads the full alert into a side panel.
+ * steps. Cards emphasise the actor walk (user / IP → host → process), not
+ * just the detection rule title. Clicking a node loads the full alert —
+ * including llm_payload — into a side panel.
  */
 
 import { clsx } from 'clsx';
@@ -56,6 +58,27 @@ const SEVERITY_DOT: Record<string, string> = {
   info: 'bg-sky-500',
 };
 
+const ACTOR_CHIP: Record<string, string> = {
+  user: 'border-violet-500/30 bg-violet-500/10 text-violet-200',
+  ip: 'border-sky-500/30 bg-sky-500/10 text-sky-200',
+  host: 'border-teal-500/30 bg-teal-500/10 text-teal-200',
+  process: 'border-amber-500/30 bg-amber-500/10 text-amber-200',
+  domain: 'border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-200',
+};
+
+export interface AttackActors {
+  users: string[];
+  ips: string[];
+  hosts: string[];
+  processes: string[];
+  domains: string[];
+}
+
+export interface ActorStoryPart {
+  kind: 'user' | 'ip' | 'host' | 'process' | 'domain';
+  value: string;
+}
+
 export interface ChainNodeView {
   alertId: string;
   title: string;
@@ -71,6 +94,8 @@ export interface ChainNodeView {
   distance: number | null;
   role?: string | null;
   observationKey?: string | null;
+  /** Immediate actors from the correlation observation (before alert fetch). */
+  actors: AttackActors;
   source: 'api' | 'timeline';
 }
 
@@ -78,6 +103,176 @@ export interface CorrelationAttackChainTabProps {
   caseId?: string | null;
   timeline: CandidateTimelineEvent[];
   observations: CandidateObservation[];
+}
+
+function emptyActors(): AttackActors {
+  return { users: [], ips: [], hosts: [], processes: [], domains: [] };
+}
+
+function pushUnique(target: string[], value: unknown, max = 4): void {
+  if (value === null || value === undefined) return;
+  const raw = String(value).trim();
+  if (!raw || raw === '0' || raw === '-' || raw === 'unknown') return;
+  const key = raw.toLowerCase();
+  if (target.some((item) => item.toLowerCase() === key)) return;
+  if (target.length >= max) return;
+  target.push(raw);
+}
+
+function looksLikeIp(value: string): boolean {
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(value) || value.includes(':');
+}
+
+function basenamePath(value: string): string {
+  const cleaned = value.replace(/\\/g, '/');
+  const parts = cleaned.split('/');
+  return parts[parts.length - 1] || value;
+}
+
+/** Actors from a correlation observation (hosts/users/ips/tokens). */
+export function actorsFromObservation(
+  obs?: CandidateObservation | null,
+): AttackActors {
+  const actors = emptyActors();
+  if (!obs) return actors;
+  for (const value of obs.users ?? []) pushUnique(actors.users, value);
+  for (const value of obs.ips ?? []) pushUnique(actors.ips, value);
+  for (const value of obs.hosts ?? []) pushUnique(actors.hosts, value);
+  for (const value of obs.domains ?? []) pushUnique(actors.domains, value);
+  for (const token of obs.tokens ?? []) {
+    const kind = (token.kind || '').toLowerCase();
+    const value = token.value;
+    if (kind === 'user') pushUnique(actors.users, value);
+    else if (kind === 'ip') pushUnique(actors.ips, value);
+    else if (kind === 'host') pushUnique(actors.hosts, value);
+    else if (kind === 'domain') pushUnique(actors.domains, value);
+    else if (kind === 'process' || kind === 'process_name') {
+      pushUnique(actors.processes, basenamePath(String(value)));
+    }
+    // process_guid alone is not analyst-friendly — skip unless no process name.
+  }
+  return actors;
+}
+
+/** Actors harvested from llm_payload / nested alert_fields (Splunk notables). */
+export function actorsFromLlmPayload(
+  payload: Record<string, unknown> | null | undefined,
+): AttackActors {
+  const actors = emptyActors();
+  if (!payload || typeof payload !== 'object') return actors;
+
+  const fields =
+    payload.alert_fields && typeof payload.alert_fields === 'object'
+      ? (payload.alert_fields as Record<string, unknown>)
+      : {};
+
+  const pick = (...keys: string[]) => {
+    const out: unknown[] = [];
+    for (const key of keys) {
+      if (fields[key] !== undefined) out.push(fields[key]);
+      if (payload[key] !== undefined) out.push(payload[key]);
+    }
+    return out;
+  };
+
+  for (const value of pick('user', 'username', 'src_user', 'dest_user', 'account', 'entity')) {
+    const text = String(value ?? '').trim();
+    if (!text) continue;
+    if (looksLikeIp(text)) pushUnique(actors.ips, text);
+    else if (text.includes('.') && !text.includes(' ') && text.includes('\\') === false) {
+      // hostname-like entity values land as hosts
+      pushUnique(actors.hosts, text);
+    } else if (!/^\d+$/.test(text)) {
+      pushUnique(actors.users, text);
+    }
+  }
+
+  for (const value of pick(
+    'src_ip',
+    'dest_ip',
+    'srcip',
+    'dst_ip',
+    'client_ip',
+    'source_ip',
+    'destination_ip',
+  )) {
+    pushUnique(actors.ips, value);
+  }
+
+  for (const value of pick('host', 'dest_host', 'src_host', 'hostname', 'dvc', 'dest', 'src', 'dst')) {
+    const text = String(value ?? '').trim();
+    if (!text) continue;
+    if (looksLikeIp(text)) pushUnique(actors.ips, text);
+    else pushUnique(actors.hosts, text);
+  }
+
+  for (const value of pick(
+    'process_name',
+    'process_exec',
+    'OriginalFileName',
+    'original_file_name',
+    'ParentImage',
+    'parent_process_name',
+    'Image',
+  )) {
+    const text = String(value ?? '').trim();
+    if (!text) continue;
+    pushUnique(actors.processes, basenamePath(text));
+  }
+
+  // Registry / DLL load still imply an action — surface loaded_file when no process.
+  if (actors.processes.length === 0) {
+    for (const value of pick('loaded_file', 'ImageLoaded')) {
+      const text = String(value ?? '').trim();
+      if (!text) continue;
+      pushUnique(actors.processes, basenamePath(text));
+    }
+  }
+
+  for (const value of pick('domain', 'query', 'query_name', 'dest_dns')) {
+    pushUnique(actors.domains, value);
+  }
+
+  return actors;
+}
+
+export function mergeActors(...parts: AttackActors[]): AttackActors {
+  const merged = emptyActors();
+  for (const part of parts) {
+    for (const value of part.users) pushUnique(merged.users, value);
+    for (const value of part.ips) pushUnique(merged.ips, value);
+    for (const value of part.hosts) pushUnique(merged.hosts, value);
+    for (const value of part.processes) pushUnique(merged.processes, value);
+    for (const value of part.domains) pushUnique(merged.domains, value);
+  }
+  return merged;
+}
+
+/**
+ * Ordered story chips: user → ip → host → process → domain.
+ * Matches how analysts narrate “who hit what and ran what”.
+ */
+export function actorStoryParts(actors: AttackActors): ActorStoryPart[] {
+  const parts: ActorStoryPart[] = [];
+  for (const value of actors.users.slice(0, 2)) parts.push({ kind: 'user', value });
+  for (const value of actors.ips.slice(0, 2)) parts.push({ kind: 'ip', value });
+  for (const value of actors.hosts.slice(0, 2)) parts.push({ kind: 'host', value });
+  for (const value of actors.processes.slice(0, 2)) parts.push({ kind: 'process', value });
+  for (const value of actors.domains.slice(0, 1)) parts.push({ kind: 'domain', value });
+  return parts;
+}
+
+export function formatActorStory(actors: AttackActors): string {
+  return actorStoryParts(actors)
+    .map((part) => `${part.kind} ${part.value}`)
+    .join(' → ');
+}
+
+function shortRuleTitle(title: string): string {
+  return title
+    .replace(/^ESCU\s*-\s*/i, '')
+    .replace(/\s*-\s*Rule$/i, '')
+    .trim();
 }
 
 function safeFormat(iso: string | null | undefined, pattern: string): string {
@@ -98,6 +293,17 @@ function dtLabel(isSeed: boolean, dtSeconds: number): string {
 }
 
 function linkToNode(link: AttackChainLink, index: number): ChainNodeView {
+  const fromShared = emptyActors();
+  for (const entity of link.sharedEntities ?? []) {
+    const kind = (entity.kind || '').toLowerCase();
+    if (kind === 'user') pushUnique(fromShared.users, entity.value);
+    else if (kind === 'ip') pushUnique(fromShared.ips, entity.value);
+    else if (kind === 'host') pushUnique(fromShared.hosts, entity.value);
+    else if (kind === 'domain') pushUnique(fromShared.domains, entity.value);
+    else if (kind === 'process' || kind === 'process_name') {
+      pushUnique(fromShared.processes, basenamePath(entity.value));
+    }
+  }
   return {
     alertId: link.alertId,
     title: link.title || 'Untitled alert',
@@ -111,6 +317,7 @@ function linkToNode(link: AttackChainLink, index: number): ChainNodeView {
     connectorType: link.connectorType ?? null,
     score: typeof link.score === 'number' ? link.score : null,
     distance: typeof link.distance === 'number' ? link.distance : null,
+    actors: fromShared,
     source: 'api',
   };
 }
@@ -128,7 +335,6 @@ export function buildTimelineChain(
   const steps = assignAttackPathSteps(observations, timeline);
   const obsByKey = new Map(observations.map((o) => [o.observation_key, o]));
 
-  // Prefer observation step order when path steps exist; otherwise pure time.
   const ranked = [...timeline].sort((a, b) => {
     const sa =
       a.observation_key && steps.has(a.observation_key)
@@ -179,6 +385,7 @@ export function buildTimelineChain(
       distance: null,
       role: obs?.role ?? null,
       observationKey: event.observation_key ?? null,
+      actors: actorsFromObservation(obs),
       source: 'timeline',
     });
   }
@@ -193,6 +400,7 @@ export function CorrelationAttackChainTab({
 }: CorrelationAttackChainTabProps) {
   const [windowParam, setWindowParam] = useState<AttackChainWindow>(DEFAULT_WINDOW);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [payloadOpen, setPayloadOpen] = useState(true);
 
   const hasCaseId = Boolean(caseId);
   const { data, error, isLoading } = useSWR<AttackChainTimeline | null>(
@@ -213,8 +421,27 @@ export function CorrelationAttackChainTab({
 
   const nodes = apiNodes.length > 0 ? apiNodes : fallbackNodes;
   const usingFallback = apiNodes.length === 0 && fallbackNodes.length > 0;
+  const alertIdsKey = nodes.map((n) => n.alertId).join(',');
 
-  // Auto-select the seed when the chain first appears / changes.
+  // Prefetch every chain alert so cards can show user→host→process from
+  // llm_payload without waiting for a click.
+  const { data: alertMap } = useSWR<Record<string, Alert | null>>(
+    alertIdsKey ? ['correlation:attack-chain:alerts', alertIdsKey] : null,
+    async () => {
+      const entries = await Promise.all(
+        nodes.map(async (node) => {
+          try {
+            return [node.alertId, await alertsApi.get(node.alertId)] as const;
+          } catch {
+            return [node.alertId, null] as const;
+          }
+        }),
+      );
+      return Object.fromEntries(entries);
+    },
+    { revalidateOnFocus: false, shouldRetryOnError: false },
+  );
+
   useEffect(() => {
     if (!nodes.length) {
       setSelectedId(null);
@@ -227,17 +454,31 @@ export function CorrelationAttackChainTab({
     );
   }, [nodes]);
 
-  const selected = nodes.find((n) => n.alertId === selectedId) ?? null;
+  useEffect(() => {
+    setPayloadOpen(true);
+  }, [selectedId]);
 
-  const {
-    data: alertDetail,
-    error: alertError,
-    isLoading: alertLoading,
-  } = useSWR<Alert | null>(
-    selectedId ? ['correlation:attack-chain:alert', selectedId] : null,
-    () => alertsApi.get(selectedId!),
-    { revalidateOnFocus: false, shouldRetryOnError: false },
-  );
+  const enrichedNodes = useMemo(() => {
+    return nodes.map((node) => {
+      const alert = alertMap?.[node.alertId] ?? null;
+      const fromPayload = actorsFromLlmPayload(
+        (alert?.llmPayload as Record<string, unknown> | null | undefined) ?? null,
+      );
+      return {
+        ...node,
+        actors: mergeActors(node.actors, fromPayload),
+      };
+    });
+  }, [nodes, alertMap]);
+
+  const selected =
+    enrichedNodes.find((n) => n.alertId === selectedId) ?? null;
+  const alertDetail = selectedId ? alertMap?.[selectedId] ?? null : null;
+  const alertLoading = Boolean(selectedId && alertMap === undefined);
+  const selectedStory = selected ? actorStoryParts(selected.actors) : [];
+  const llmPayloadText = alertDetail?.llmPayload
+    ? JSON.stringify(alertDetail.llmPayload, null, 2)
+    : '';
 
   if (hasCaseId && isLoading && nodes.length === 0) {
     return (
@@ -281,7 +522,8 @@ export function CorrelationAttackChainTab({
         <div className="min-w-0">
           <p className="text-sm font-medium text-gray-200">Attack chain</p>
           <p className="text-[11px] text-gray-500">
-            {nodes.length} step{nodes.length === 1 ? '' : 's'} · oldest → newest
+            {enrichedNodes.length} step{enrichedNodes.length === 1 ? '' : 's'} ·
+            actor walk (user / IP → host → process)
             {usingFallback ? ' · ordered from correlation timeline' : ''}
             {confidencePct !== null ? ` · confidence ${confidencePct}%` : ''}
           </p>
@@ -292,22 +534,26 @@ export function CorrelationAttackChainTab({
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        {/* Horizontal chain */}
         <div className="min-h-0 min-w-0 flex-1 overflow-auto border-b border-[#374151]/60 p-5 lg:border-b-0 lg:border-r">
           <ol className="flex min-w-max items-stretch gap-0 pb-2">
-            {nodes.map((node, index) => {
+            {enrichedNodes.map((node, index) => {
               const selectedNode = node.alertId === selectedId;
-              const ring =
-                SEVERITY_RING[node.severity] ?? SEVERITY_RING.info;
+              const ring = SEVERITY_RING[node.severity] ?? SEVERITY_RING.info;
+              const story = actorStoryParts(node.actors);
+              const storyText = formatActorStory(node.actors);
               return (
                 <li key={node.alertId} className="flex items-center">
                   <button
                     type="button"
                     onClick={() => setSelectedId(node.alertId)}
                     aria-pressed={selectedNode}
-                    aria-label={`Step ${node.step}: ${node.title}`}
+                    aria-label={
+                      storyText
+                        ? `Step ${node.step}: ${storyText}`
+                        : `Step ${node.step}: ${node.title}`
+                    }
                     className={clsx(
-                      'relative flex w-[220px] flex-col rounded-xl border px-3 py-3 text-left transition-colors',
+                      'relative flex w-[250px] flex-col rounded-xl border px-3 py-3 text-left transition-colors',
                       selectedNode
                         ? 'border-brand-500/70 bg-brand-500/10 shadow-[0_0_0_1px_rgba(59,130,246,0.35)]'
                         : 'border-[#374151]/70 bg-dark-70 hover:border-gray-500/80 hover:bg-dark-60',
@@ -334,14 +580,45 @@ export function CorrelationAttackChainTab({
                             {dtLabel(node.isSeed, node.dtSeconds)}
                           </span>
                         </div>
-                        <p
-                          className="mt-1 line-clamp-2 text-xs font-medium text-gray-100"
-                          title={node.title}
-                        >
-                          {node.title}
-                        </p>
                       </div>
                     </div>
+
+                    {story.length > 0 ? (
+                      <div className="mt-2 flex flex-col gap-1">
+                        {story.map((part, partIndex) => (
+                          <div key={`${part.kind}-${part.value}`} className="flex items-center gap-1">
+                            {partIndex > 0 && (
+                              <span className="w-3 shrink-0 text-center text-[10px] text-gray-600">
+                                ↓
+                              </span>
+                            )}
+                            {partIndex === 0 && <span className="w-3 shrink-0" />}
+                            <span
+                              className={clsx(
+                                'inline-flex max-w-full items-center gap-1 truncate rounded border px-1.5 py-0.5 text-[10px] font-medium',
+                                ACTOR_CHIP[part.kind],
+                              )}
+                              title={`${part.kind}: ${part.value}`}
+                            >
+                              <span className="opacity-70">{part.kind}</span>
+                              <span className="truncate font-mono">{part.value}</span>
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="mt-2 line-clamp-2 text-xs font-medium text-gray-100">
+                        {shortRuleTitle(node.title)}
+                      </p>
+                    )}
+
+                    <p
+                      className="mt-2 line-clamp-2 text-[10px] leading-snug text-gray-500"
+                      title={node.title}
+                    >
+                      {shortRuleTitle(node.title)}
+                    </p>
+
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <span
                         className={clsx(
@@ -369,7 +646,7 @@ export function CorrelationAttackChainTab({
                       </div>
                     )}
                   </button>
-                  {index < nodes.length - 1 && (
+                  {index < enrichedNodes.length - 1 && (
                     <div
                       className="mx-1 flex w-8 shrink-0 flex-col items-center justify-center"
                       aria-hidden
@@ -403,8 +680,7 @@ export function CorrelationAttackChainTab({
           )}
         </div>
 
-        {/* Alert detail pane */}
-        <aside className="flex w-full shrink-0 flex-col overflow-y-auto lg:w-[360px]">
+        <aside className="flex w-full shrink-0 flex-col overflow-y-auto lg:w-[380px]">
           {!selected ? (
             <div className="p-5 text-sm text-gray-500">
               Select a chain step to read the alert.
@@ -425,6 +701,28 @@ export function CorrelationAttackChainTab({
                     {selected.isSeed ? 'Attack start' : `Step ${selected.step}`}
                   </span>
                 </div>
+
+                {selectedStory.length > 0 && (
+                  <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                    {selectedStory.map((part, i) => (
+                      <span key={`${part.kind}-${part.value}`} className="contents">
+                        {i > 0 && (
+                          <span className="text-[10px] text-gray-600">→</span>
+                        )}
+                        <span
+                          className={clsx(
+                            'inline-flex max-w-full items-center gap-1 truncate rounded border px-1.5 py-0.5 text-[10px]',
+                            ACTOR_CHIP[part.kind],
+                          )}
+                        >
+                          <span className="opacity-70">{part.kind}</span>
+                          <span className="truncate font-mono">{part.value}</span>
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
                 <div className="mt-2">
                   <AlertLink alertId={selected.alertId} title={selected.title} />
                 </div>
@@ -448,11 +746,9 @@ export function CorrelationAttackChainTab({
                 </div>
               )}
 
-              {alertError && (
+              {!alertLoading && !alertDetail && (
                 <p className="text-xs text-amber-400">
-                  Could not load full alert detail
-                  {alertError instanceof Error ? `: ${alertError.message}` : ''}.
-                  Chain metadata is still shown below.
+                  Could not load full alert detail. Chain metadata is still shown.
                 </p>
               )}
 
@@ -495,6 +791,46 @@ export function CorrelationAttackChainTab({
                       </p>
                     </section>
                   )}
+
+                  {alertDetail.llmPayload && (
+                    <section>
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="text-[10px] font-medium uppercase tracking-wide text-gray-500">
+                          LLM Payload
+                        </h4>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(llmPayloadText);
+                            }}
+                            className="text-[10px] text-gray-400 hover:text-teal-300"
+                          >
+                            Copy
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPayloadOpen((open) => !open)}
+                            className="text-[10px] text-gray-400 hover:text-gray-200"
+                            aria-expanded={payloadOpen}
+                          >
+                            {payloadOpen ? 'Hide' : 'Show'}
+                          </button>
+                        </div>
+                      </div>
+                      {payloadOpen && (
+                        <>
+                          <AlertFieldsSummary
+                            payload={alertDetail.llmPayload as Record<string, unknown>}
+                          />
+                          <pre className="mt-2 max-h-72 overflow-auto rounded-lg border border-[#374151]/60 bg-dark-80 p-2 font-mono text-[10px] leading-relaxed text-gray-300">
+                            {llmPayloadText}
+                          </pre>
+                        </>
+                      )}
+                    </section>
+                  )}
+
                   {alertDetail.mitreAttack && alertDetail.mitreAttack.length > 0 && (
                     <section>
                       <h4 className="text-[10px] font-medium uppercase tracking-wide text-gray-500">
@@ -557,12 +893,6 @@ export function CorrelationAttackChainTab({
                 <div className="space-y-2 text-xs text-gray-400">
                   <MetaRow label="Severity" value={selected.severity} />
                   {selected.role && <MetaRow label="Role" value={selected.role} />}
-                  {selected.connectorType && (
-                    <MetaRow label="Connector" value={selected.connectorType} />
-                  )}
-                  {selected.score !== null && (
-                    <MetaRow label="Chain score" value={selected.score.toFixed(2)} />
-                  )}
                   {selected.mitreTechniques.length > 0 && (
                     <div className="flex flex-wrap gap-1 pt-1">
                       {selected.mitreTechniques.map((tech) => (
@@ -582,6 +912,52 @@ export function CorrelationAttackChainTab({
         </aside>
       </div>
     </div>
+  );
+}
+
+function AlertFieldsSummary({
+  payload,
+}: {
+  payload: Record<string, unknown>;
+}) {
+  const fields =
+    payload.alert_fields && typeof payload.alert_fields === 'object'
+      ? (payload.alert_fields as Record<string, unknown>)
+      : null;
+  if (!fields) return null;
+
+  const preferred = [
+    'user',
+    'dest',
+    'src',
+    'src_ip',
+    'dest_ip',
+    'process_name',
+    'process_exec',
+    'Image',
+    'parent_process_name',
+    'ParentImage',
+    'loaded_file',
+    'registry_path',
+    'registry_value_data',
+    'action',
+    'signature',
+  ];
+  const rows = preferred
+    .filter((key) => fields[key] !== undefined && fields[key] !== null && fields[key] !== '')
+    .map((key) => ({ key, value: String(fields[key]) }));
+
+  if (!rows.length) return null;
+
+  return (
+    <dl className="mt-2 space-y-1 rounded-lg border border-[#374151]/50 bg-dark-70/50 px-2.5 py-2">
+      {rows.map((row) => (
+        <div key={row.key} className="flex gap-2 text-[11px]">
+          <dt className="w-28 shrink-0 truncate font-mono text-gray-500">{row.key}</dt>
+          <dd className="min-w-0 flex-1 break-all font-mono text-gray-200">{row.value}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
