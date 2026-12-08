@@ -384,7 +384,15 @@ export function CopilotView() {
         context: { page: 'copilot' },
       });
       setConversationId(res.conversationId);
-      setMessages((prev) => [...prev, res.reply]);
+      const reply = res.reply as CopilotMessage & { timestamp?: string };
+      setMessages((prev) => [
+        ...prev,
+        {
+          ...reply,
+          createdAt: reply.createdAt || reply.timestamp || new Date().toISOString(),
+        },
+      ]);
+      void conversationsState.mutate();
     } catch (err) {
       // Backend not reachable / not implemented yet — fall back to a demo
       // reply so the dock still feels alive in local dev.
@@ -407,6 +415,33 @@ export function CopilotView() {
     setMessages([]);
     setConversationId(undefined);
     setError(null);
+  };
+
+  const openConversation = async (id: string) => {
+    if (!id || sending) return;
+    setConversationId(id);
+    setError(null);
+    setSending(true);
+    try {
+      const detail = await copilotApi.getConversation(id);
+      const loaded: CopilotMessage[] = (detail.messages ?? []).map((m) => {
+        const raw = m as CopilotMessage & { timestamp?: string };
+        return {
+          id: raw.id,
+          role: raw.role,
+          content: raw.content,
+          createdAt: raw.createdAt || raw.timestamp || new Date().toISOString(),
+          citations: raw.citations,
+          suggestions: raw.suggestions,
+        };
+      });
+      setMessages(loaded);
+    } catch (err) {
+      setError(err);
+      setMessages([]);
+    } finally {
+      setSending(false);
+    }
   };
 
   const empty = messages.length === 0;
@@ -465,7 +500,7 @@ export function CopilotView() {
                         ? 'bg-slate-800 text-white'
                         : 'text-slate-300 hover:bg-slate-800/60',
                     )}
-                    onClick={() => setConversationId(c.id)}
+                    onClick={() => void openConversation(c.id)}
                     title={c.title}
                   >
                     {c.title}

@@ -25,7 +25,7 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 logger = structlog.get_logger()
 
@@ -42,6 +42,14 @@ class CopilotMessage(BaseModel):
     role: str  # "user" | "assistant"
     content: str
     timestamp: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    # Web CopilotView reads createdAt; keep both for back-compat with stored rows.
+    createdAt: str | None = None
+
+    @model_validator(mode="after")
+    def _sync_created_at(self) -> CopilotMessage:
+        if not self.createdAt:
+            self.createdAt = self.timestamp
+        return self
 
 
 class CopilotChatRequest(BaseModel):
@@ -241,10 +249,20 @@ async def get_conversation(conversation_id: str, request: Request) -> dict[str, 
         if conversation_id in _CONVERSATIONS:
             raise HTTPException(status_code=404, detail="Conversation not found")
         return {"id": conversation_id, "title": "Not found", "messages": []}
+    # Normalize timestamp → createdAt so the web CopilotView can hydrate
+    # Recent chats without a separate client-side field shim forever.
+    messages: list[dict[str, Any]] = []
+    for raw in conv.get("messages") or []:
+        if not isinstance(raw, dict):
+            continue
+        msg = dict(raw)
+        if "createdAt" not in msg and isinstance(msg.get("timestamp"), str):
+            msg["createdAt"] = msg["timestamp"]
+        messages.append(msg)
     return {
         "id": conv["id"],
         "title": conv["title"],
-        "messages": conv["messages"],
+        "messages": messages,
     }
 
 

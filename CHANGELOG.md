@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `output` alongside hashes. Non-prod can set `AISOC_LEDGER_STORE_LLM_CONTENT=1`
   so LLM prompt/response plaintext appears in the ledger UI (production still
   hash-only).
+- **Copilot Recent chat hydrate.** Clicking a conversation in `/copilot`
+  Recent loads its messages via `GET /conversations/{id}` instead of only
+  switching the selected id.
 
 ### Added
 
