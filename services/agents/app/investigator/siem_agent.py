@@ -125,14 +125,28 @@ async def _propose_searches(state: InvestigatorState, catalogue: str) -> dict[st
         response = await safe_ainvoke(llm, messages)
         content = response.content if hasattr(response, "content") else str(response)
         latency_ms = int((time.monotonic() - t0) * 1000)
+        # ``last_llm_call_record()`` returns a ``CallRecord`` dataclass, not a
+        # dict — ``.get(...)`` here caused AttributeError on every successful
+        # LLM proposal and discarded the SPL JSON.
         record = last_llm_call_record()
-        tokens = int((record or {}).get("total_tokens") or 0)
+        if record is not None:
+            tokens = int(record.prompt_tokens or 0) + int(record.completion_tokens or 0) + int(
+                getattr(record, "unsplit_tokens", 0) or 0
+            )
+            cost_usd = float(record.cost_usd or 0.0)
+            model_name = str(record.model or model)
+        else:
+            tokens = 0
+            cost_usd = 0.0
+            model_name = model
         state.log_llm_response(
             agent="SiemInvestigateAgent",
             response=content if isinstance(content, str) else str(content),
             prompt_hash=prompt_hash,
+            model=model_name,
             tokens_used=tokens,
             latency_ms=latency_ms,
+            cost_usd=cost_usd,
         )
         text = content if isinstance(content, str) else str(content)
         start = text.find("{")
@@ -140,7 +154,11 @@ async def _propose_searches(state: InvestigatorState, catalogue: str) -> dict[st
         if start >= 0 and end > start:
             return json.loads(text[start : end + 1])
     except Exception as exc:  # noqa: BLE001
-        logger.warning("siem_agent.llm_failed", error=type(exc).__name__)
+        logger.warning(
+            "siem_agent.llm_failed",
+            error=type(exc).__name__,
+            detail=str(exc)[:240],
+        )
         state.log(
             StepKind.ERROR,
             "SiemInvestigateAgent",

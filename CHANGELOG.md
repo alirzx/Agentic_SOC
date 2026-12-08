@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **SiemInvestigateAgent AttributeError on every SPL proposal.** After a
+  successful LLM call the agent treated ``CallRecord`` as a dict
+  (``.get("total_tokens")``), raised ``AttributeError``, discarded the SPL
+  JSON, and logged a false ERROR step. Now reads dataclass fields.
 - **Correlation pair-link inspector hid the “why”.** Selecting a CORRELATION
   edge only showed `general:intrusion` + L1/L2/L3 numbers. The inspector now
   explains the catch-all role, prints a Why-linked narrative, attack-path

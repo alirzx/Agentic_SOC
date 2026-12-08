@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from app.core.cost_telemetry import CallRecord
 from app.integrations.splunk.models import SplunkSearchResult
-from app.investigator.siem_agent import run_siem_investigate
+from app.investigator.siem_agent import _propose_searches, run_siem_investigate
 from app.investigator.state import InvestigatorState, StepKind
 
 
@@ -128,3 +131,42 @@ def test_orchestrator_graph_includes_siem_investigate() -> None:
     assert "siem_investigate" in nodes
     assert "recon" in nodes
     assert "forensic" in nodes
+
+
+@pytest.mark.asyncio
+async def test_propose_searches_reads_call_record_attributes() -> None:
+    """Regression: CallRecord is not a dict — ``.get`` used to AttributeError."""
+    state = InvestigatorState(
+        case_id="case-3",
+        tenant_id="00000000-0000-0000-0000-000000000001",
+        alert_summary="web path traversal",
+        raw_alert={"src_ip": "172.16.239.65"},
+    )
+    payload = {
+        "searches": [
+            {
+                "query": 'index=web src_ip="172.16.239.65"',
+                "earliest": "-6h",
+                "reason": "Pivot on attacker IP",
+            }
+        ],
+        "summary": "Web attack pivot",
+    }
+    response = SimpleNamespace(content=json.dumps(payload))
+    record = CallRecord(
+        model="GPT-6-Luna",
+        prompt_tokens=10,
+        completion_tokens=20,
+        latency_ms=12.0,
+        cost_usd=0.0,
+    )
+    with (
+        patch("app.investigator.siem_agent.resolve_model_alias", return_value="GPT-6-Luna"),
+        patch("app.investigator.siem_agent.make_chat_model", return_value=object()),
+        patch("app.investigator.siem_agent.safe_ainvoke", new=AsyncMock(return_value=response)),
+        patch("app.investigator.siem_agent.last_llm_call_record", return_value=record),
+    ):
+        out = await _propose_searches(state, catalogue="indexes: web")
+
+    assert out["searches"][0]["query"].startswith("index=web")
+    assert not any(e.kind == StepKind.ERROR for e in state.audit_log)
