@@ -30,6 +30,8 @@ def test_detect_report_kind_daily_weekly_management() -> None:
         )
         == "management"
     )
+    assert detect_report_kind("یک ریپورت از کارکرد soc ماه گذشته بهم بده") == "monthly"
+    assert detect_report_kind("گزارش عملکرد ماهانه SOC") == "monthly"
     assert detect_report_kind("Explain MITRE T1078") is None
 
 

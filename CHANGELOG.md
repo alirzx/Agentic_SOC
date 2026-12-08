@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Copilot Recent chat hydrate.** Clicking a conversation in `/copilot`
   Recent loads its messages via `GET /conversations/{id}` instead of only
   switching the selected id.
+- **Copilot monthly SOC reports + RTL.** Persian/Arabic bubbles render RTL.
+  Report intents recognize `ریپورت` / `ماه گذشته` and ground on a 30-day
+  digest + agentic funnel so Copilot writes a real performance report.
 
 ### Added
 

@@ -37,6 +37,11 @@ const SUGGESTED_PROMPTS: Array<{ label: string; prompt: string }> = [
       'Prepare this week’s executive security digest with headline, key metrics, MITRE trends, automation outcomes, and board recommendations. Point me to the PDF export.',
   },
   {
+    label: 'Monthly SOC report',
+    prompt:
+      'یک ریپورت از کارکرد SOC ماه گذشته بده: شاخص‌ها، قیف agentic، رخدادهای مهم، MITRE و پیشنهادهای مدیریتی.',
+  },
+  {
     label: 'Management report',
     prompt:
       'Write a management-ready security status report for leadership covering the last 7 days: risk posture, MTTR/MTTD, top tactics, and decisions needed.',
@@ -50,12 +55,13 @@ const SUGGESTED_PROMPTS: Array<{ label: string; prompt: string }> = [
     prompt:
       'Investigate host WIN-FIN-DB01: show recent alerts, related users, and ATT&CK techniques observed.',
   },
-  {
-    label: 'Tune a noisy rule',
-    prompt:
-      'Show me the noisiest detection rules this week and recommend exceptions to reduce false positives.',
-  },
 ];
+
+function looksRtl(text: string): boolean {
+  return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(
+    text,
+  );
+}
 
 // ─── Demo fallback reply ─────────────────────────────────────────────────────
 
@@ -585,8 +591,10 @@ export function CopilotView() {
                       </div>
                     )}
                     <div
+                      dir={looksRtl(m.content) ? 'rtl' : 'ltr'}
                       className={clsx(
                         'max-w-[85%] rounded-2xl px-4 py-3 shadow-sm',
+                        looksRtl(m.content) ? 'text-right' : 'text-left',
                         m.role === 'user'
                           ? 'bg-emerald-500/15 text-white ring-1 ring-emerald-500/30'
                           : 'bg-slate-800/70 text-slate-100 ring-1 ring-slate-700/60',
@@ -660,8 +668,12 @@ export function CopilotView() {
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={onKeyDown}
               rows={1}
+              dir={looksRtl(input) ? 'rtl' : 'ltr'}
               placeholder="Ask anything — try 'investigate WIN-FIN-DB01'…"
-              className="flex-1 resize-none bg-transparent px-2 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none"
+              className={clsx(
+                'flex-1 resize-none bg-transparent px-2 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none',
+                looksRtl(input) ? 'text-right' : 'text-left',
+              )}
             />
             <button
               onClick={() => void send(input)}

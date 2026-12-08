@@ -143,14 +143,16 @@ def _owned_conversation(conversation_id: str, owner: str) -> dict[str, Any] | No
 
 def _system_prompt(context: dict[str, Any] | None) -> str:
     base = (
-        "You are AiSOC Copilot — a hands-on SOC assistant for analysts and managers. "
-        "Help investigate alerts, correlate events, recommend response steps, and draft "
-        "daily / weekly / management security reports. Be concise, technical, and "
-        "actionable. Prefer live tenant metrics from any provided digest JSON over "
-        "guesswork. Reference MITRE ATT&CK when relevant. When drafting reports, use "
-        "clear sections (Headline, Key metrics, Notable incidents, Trends, "
-        "Recommendations) and end with a short next-actions list. If a digest UI path "
-        "is provided, mention that JSON/HTML/PDF exports are available there."
+        "You are AiSOC Copilot — the operator assistant for the whole Agentic SOC. "
+        "You can reason across alerts, cases, investigation ledger, automation/funnel, "
+        "hunt, threat intel, and executive digests. Draft daily / weekly / monthly / "
+        "management reports from live tenant metrics. Reply in the user's language. "
+        "Be concrete and actionable. Never invent counts when live JSON is provided; "
+        "never claim 'no data' when digest/funnel JSON is present — write the full "
+        "report from those numbers. Report sections: Headline, Key metrics, Agentic "
+        "SOC funnel (ingest→triage→case→response), Notable incidents, MITRE trends, "
+        "Automation outcomes, Recommendations, Next actions. Mention console paths "
+        "from the digest.ui object when useful (e.g. /reports/digest, /soc-funnel)."
     )
     if not context:
         return base
@@ -162,13 +164,20 @@ def _system_prompt(context: dict[str, Any] | None) -> str:
     if isinstance(kind, str) and kind.strip():
         bits.append(
             f"This turn is a `{kind.strip()}` reporting request. Ground every metric "
-            "in the digest JSON below; do not invent counts."
+            "in the live JSON below. Produce a complete report now; do not ask the "
+            "user to paste dashboards unless the JSON is empty."
         )
     digest = context.get("digest")
     if isinstance(digest, dict) and digest:
         bits.append(
-            "Live digest JSON (tenant-scoped, deterministic):\n"
+            "Live executive digest JSON (tenant-scoped, deterministic):\n"
             + json.dumps(digest, ensure_ascii=False, default=str)[:12_000]
+        )
+    funnel = context.get("funnel")
+    if isinstance(funnel, dict) and funnel:
+        bits.append(
+            "Live Agentic SOC funnel snapshot:\n"
+            + json.dumps(funnel, ensure_ascii=False, default=str)[:6_000]
         )
     return "\n\n".join(bits)
 
@@ -189,8 +198,14 @@ async def _get_openai_reply(
         from app.privacy.tenant import resolve_tenant_for_llm
 
         canonical_tenant = await resolve_tenant_for_llm(tenant_id)
-        reporting = bool(context and context.get("digest"))
-        max_tokens = 1400 if reporting else 700
+        reporting = bool(context and (context.get("digest") or context.get("funnel")))
+        kind = (context or {}).get("report_kind") if context else None
+        if reporting and kind == "monthly":
+            max_tokens = 2200
+        elif reporting:
+            max_tokens = 1800
+        else:
+            max_tokens = 700
 
         messages: list[dict[str, str]] = [
             {"role": "system", "content": _system_prompt(context)},

@@ -97,9 +97,8 @@ async def _enrich_copilot_report_context(raw_body: bytes, tenant_id: uuid.UUID) 
         return raw_body
 
     from app.services.copilot_digest_context import (
-        build_report_digest,
+        build_copilot_grounding,
         detect_report_kind,
-        digest_for_llm,
     )
 
     kind = detect_report_kind(message)
@@ -108,8 +107,7 @@ async def _enrich_copilot_report_context(raw_body: bytes, tenant_id: uuid.UUID) 
 
     try:
         async with AsyncSessionLocal() as db:
-            digest = await build_report_digest(db, tenant_id, kind)
-        compact = digest_for_llm(digest)
+            grounding = await build_copilot_grounding(db, tenant_id, kind)
     except Exception:  # noqa: BLE001 — never block chat on digest failures
         logger.warning(
             "agent_llm.copilot_digest_failed tenant_id=%s",
@@ -121,12 +119,7 @@ async def _enrich_copilot_report_context(raw_body: bytes, tenant_id: uuid.UUID) 
     context = payload.get("context")
     if not isinstance(context, dict):
         context = {}
-    context = {
-        **context,
-        "report_kind": kind,
-        "digest": compact,
-        "assistant_mode": "soc_reporting",
-    }
+    context = {**context, **grounding}
     payload["context"] = context
     return json.dumps(payload, default=str).encode("utf-8")
 
