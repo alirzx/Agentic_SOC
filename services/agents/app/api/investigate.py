@@ -393,6 +393,7 @@ async def generate_report_fa(run_id: str, request: Request):
 
     from app.investigator import ledger as ledger_mod
     from app.investigator.persian_report import write_persian_soc_report
+    from app.privacy.context import PrivacyConfigurationError, async_privacy_context
 
     run = await _load_run_or_404(run_id)
     await require_run_owner(request, run.get("_tenant_owner"))
@@ -402,17 +403,48 @@ async def generate_report_fa(run_id: str, request: Request):
     if not english:
         raise HTTPException(status_code=404, detail="English report missing")
     case_id = str(run.get("case_id") or run_id)
-    persian = await write_persian_soc_report(
-        case_id=case_id,
-        english_md=english,
-        context=str(run.get("alert_summary") or "")[:4000],
-    )
     tenant_owner = run.get("_tenant_owner")
     try:
         run_uuid = _UUID(str(run_id))
         tenant_uuid = _UUID(str(tenant_owner)) if tenant_owner else None
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="invalid run or tenant id") from exc
+
+    # Privacy-required deployments need a bound tenant session before any LLM call.
+    privacy_tenant: str | None = None
+    try:
+        privacy_tenant = await resolve_tenant_for_llm(
+            str(tenant_owner or ""),
+            allow_default=False,
+        )
+    except PrivacyConfigurationError:
+        try:
+            authenticated = resolve_request_tenant(request)
+            if authenticated:
+                privacy_tenant = await resolve_tenant_for_llm(
+                    authenticated,
+                    allow_default=False,
+                )
+        except PrivacyConfigurationError as exc:
+            logger.warning(
+                "report_fa.privacy_tenant_unresolved",
+                run_id=run_id,
+                error=str(exc),
+            )
+
+    async def _generate() -> str:
+        return await write_persian_soc_report(
+            case_id=case_id,
+            english_md=english,
+            context=str(run.get("alert_summary") or "")[:4000],
+        )
+
+    if privacy_tenant:
+        async with async_privacy_context(privacy_tenant):
+            persian = await _generate()
+    else:
+        persian = await _generate()
+
     if tenant_uuid is not None and persian.strip():
         await ledger_mod.record_artifact(
             run_id=run_uuid,
@@ -433,6 +465,7 @@ async def generate_report_fa(run_id: str, request: Request):
         "case_id": case_id,
         "chars": len(persian),
         "report_md_fa": persian,
+        "privacy_bound": bool(privacy_tenant),
     }
 
 
