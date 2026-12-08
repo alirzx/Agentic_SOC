@@ -16,11 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Copilot as SOC reporting assistant.** Copilot drafts daily / weekly /
   management briefs. Report intents are grounded with a live tenant digest
   before the LLM call. Dock and `/copilot` suggested prompts updated.
+- **Decision Timeline readable I/O.** Stage steps now persist `input` /
+  `output` alongside hashes. Non-prod can set `AISOC_LEDGER_STORE_LLM_CONTENT=1`
+  so LLM prompt/response plaintext appears in the ledger UI (production still
+  hash-only).
 
 ### Added
 
 - **`GET /api/v1/reports/digest/daily`.** Last-24h executive digest in
   JSON/HTML/PDF (same renderer as weekly).
+- **`AISOC_LEDGER_STORE_LLM_CONTENT`.** Opt-in readable LLM audit for Decision
+  Timeline on non-production deployments.
 
 
 - **Soorin TIP feed → Threat Intel + Case Recon IOC match.** The threatintel

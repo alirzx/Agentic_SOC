@@ -798,6 +798,9 @@ function ExplainPanel({ runId, step }: { runId: string; step: number }) {
         {/* Readable investigation report (resolved from hash / artifact) */}
         <ReportReadableBlock runId={runId} focus={focus} artifacts={artifacts} />
 
+        {/* Operator-readable I/O (prompt/response or stage input/output) */}
+        <ReadableIOBlock payload={focus.payload} />
+
         {/* Cryptographic hashes for replay verification */}
         {(focus.input_hash || focus.output_hash || reportHashOf(focus)) && (
           <div className="rounded-lg border border-slate-800/60 bg-slate-950/40 p-3">
@@ -810,7 +813,7 @@ function ExplainPanel({ runId, step }: { runId: string; step: number }) {
               )}
               {(focus.output_hash || reportHashOf(focus)) && (
                 <HashRow
-                  label="report"
+                  label="output"
                   value={focus.output_hash || reportHashOf(focus) || ''}
                 />
               )}
@@ -821,9 +824,10 @@ function ExplainPanel({ runId, step }: { runId: string; step: number }) {
         {/* Payload — hide opaque hash-only blobs when we already show the report */}
         {focus.payload &&
           Object.keys(focus.payload).length > 0 &&
-          !isHashOnlyReportPayload(focus.payload) && (
+          !isHashOnlyReportPayload(focus.payload) &&
+          !isReadableIOOnlyPayload(focus.payload) && (
           <CollapsibleBlock title="Payload" defaultOpen={false}>
-            <JsonView value={stripReportPreview(focus.payload)} />
+            <JsonView value={stripReadableIOFields(stripReportPreview(focus.payload))} />
           </CollapsibleBlock>
         )}
 
@@ -879,6 +883,96 @@ function isHashOnlyReportPayload(payload: Record<string, unknown>): boolean {
 function stripReportPreview(payload: Record<string, unknown>): Record<string, unknown> {
   const { report_preview: _preview, ...rest } = payload;
   return rest;
+}
+
+const READABLE_IO_KEYS = [
+  'prompt',
+  'response',
+  'messages',
+  'input',
+  'output',
+] as const;
+
+function isReadableIOOnlyPayload(payload: Record<string, unknown>): boolean {
+  const keys = Object.keys(payload).filter((k) => payload[k] !== undefined && payload[k] !== null);
+  const meta = new Set([
+    'duration_ms',
+    'model',
+    'purpose',
+    'tokens_used',
+    'cost_usd',
+    'prompt_hash',
+    'payload_logged',
+    'message_count',
+    'input_hash',
+    'output_hash',
+    'report_hash',
+    'report_chars',
+    'report_format',
+    'report_preview',
+  ]);
+  const interesting = keys.filter((k) => !meta.has(k));
+  return (
+    interesting.length > 0 &&
+    interesting.every((k) => (READABLE_IO_KEYS as readonly string[]).includes(k))
+  );
+}
+
+function stripReadableIOFields(payload: Record<string, unknown>): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...payload };
+  for (const key of READABLE_IO_KEYS) delete next[key];
+  delete next.input_hash;
+  delete next.output_hash;
+  return next;
+}
+
+function formatReadableValue(value: unknown): string {
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function ReadableIOBlock({ payload }: { payload: Record<string, unknown> | null | undefined }) {
+  if (!payload) return null;
+  const sections: Array<{ title: string; body: string }> = [];
+  if (typeof payload.prompt === 'string' && payload.prompt.trim()) {
+    sections.push({ title: 'LLM prompt', body: payload.prompt });
+  }
+  if (Array.isArray(payload.messages) && payload.messages.length > 0) {
+    sections.push({ title: 'LLM messages', body: formatReadableValue(payload.messages) });
+  }
+  if (typeof payload.response === 'string' && payload.response.trim()) {
+    sections.push({ title: 'LLM response', body: payload.response });
+  }
+  if (payload.input !== undefined && payload.input !== null) {
+    sections.push({ title: 'Step input', body: formatReadableValue(payload.input) });
+  }
+  if (payload.output !== undefined && payload.output !== null) {
+    sections.push({ title: 'Step output', body: formatReadableValue(payload.output) });
+  }
+  if (payload.payload_logged === false && sections.length === 0) {
+    return (
+      <div className="rounded-lg border border-amber-900/40 bg-amber-950/20 p-3 text-[11px] text-amber-200/90">
+        Prompt/response plaintext was not stored for this run (privacy ledger mode).
+        Re-run investigation after enabling <code className="font-mono">AISOC_LEDGER_STORE_LLM_CONTENT=1</code>.
+      </div>
+    );
+  }
+  if (sections.length === 0) return null;
+  return (
+    <div className="space-y-2">
+      {sections.map((section) => (
+        <CollapsibleBlock key={section.title} title={section.title} defaultOpen>
+          <pre className="max-h-[400px] overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-slate-200">
+            {section.body}
+          </pre>
+        </CollapsibleBlock>
+      ))}
+    </div>
+  );
 }
 
 function resolveReportMarkdown(

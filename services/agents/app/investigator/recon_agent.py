@@ -307,6 +307,7 @@ async def run_recon(state_dict: dict[str, Any]) -> dict[str, Any]:
     from app.integrations.tkg.analyst import history_for_ledger
 
     history_view = history_for_ledger(state)
+    recon_out = state.recon.model_dump()
     state.log(
         StepKind.RECON,
         "ReconAgent",
@@ -314,8 +315,10 @@ async def run_recon(state_dict: dict[str, Any]) -> dict[str, Any]:
         ioc_count=len(iocs),
         duration_ms=elapsed_ms,
         **({"tkg_history_v1": history_view} if history_view else {}),
+        input=state.alert_summary,
+        output=recon_out,
         input_hash=sha256_of(state.alert_summary),
-        output_hash=sha256_of(state.recon.model_dump()),
+        output_hash=sha256_of(recon_out),
     )
     state.iteration += 1
     logger.info("recon_agent.done", case_id=state.case_id, iocs=len(iocs), ms=elapsed_ms)

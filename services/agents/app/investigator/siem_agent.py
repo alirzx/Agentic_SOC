@@ -467,12 +467,15 @@ async def run_siem_investigate(state_dict: dict[str, Any]) -> dict[str, Any]:
     state.context_bundle = bundle
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
+    siem_in = {"catalogue": catalogue[:500], "entities": _extract_entities(state)}
     state.log(
         StepKind.DECISION_REASON,
         "SiemInvestigateAgent",
         f"SIEM investigate: {len(results)} SPL, {hits} with hits — {sanitize_text(str(summary), max_len=160)}",
         duration_ms=elapsed_ms,
-        input_hash=sha256_of({"catalogue": catalogue[:500], "entities": _extract_entities(state)}),
+        input=siem_in,
+        output=results,
+        input_hash=sha256_of(siem_in),
         output_hash=sha256_of(results),
         tool="splunk_search_batch",
         search_count=len(results),

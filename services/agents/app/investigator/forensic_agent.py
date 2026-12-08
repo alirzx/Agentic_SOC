@@ -196,13 +196,17 @@ async def run_forensic(state_dict: dict[str, Any]) -> dict[str, Any]:
         )
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
+    forensic_in = state.recon.model_dump()
+    forensic_out = state.forensic.model_dump()
     state.log(
         StepKind.FORENSIC,
         "ForensicAgent",
         f"Timeline: {len(state.forensic.timeline)} events, confidence {state.forensic.confidence:.0%}",
         duration_ms=elapsed_ms,
-        input_hash=sha256_of(state.recon.model_dump()),
-        output_hash=sha256_of(state.forensic.model_dump()),
+        input=forensic_in,
+        output=forensic_out,
+        input_hash=sha256_of(forensic_in),
+        output_hash=sha256_of(forensic_out),
     )
     state.iteration += 1
     logger.info("forensic_agent.done", case_id=state.case_id, ms=elapsed_ms)

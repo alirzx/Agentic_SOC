@@ -31,10 +31,48 @@ def _stable_hash(payload: Any) -> str:
 
 
 def _may_store_plaintext_llm_audit() -> bool:
-    """Prohibit raw prompt/response persistence with production or mandatory DLP."""
-    prod = any(os.getenv(k, "").strip().lower() in {"production", "prod"} for k in ("ENV", "ENVIRONMENT", "AISOC_ENV", "APP_ENV"))
-    required = os.getenv("AISOC_LLM_PRIVACY_REQUIRED", "0").strip().lower() in {"1", "true", "yes", "on"}
-    return not (prod or required)
+    """Decide whether ledger events may retain readable LLM prompt/response text.
+
+    Production always stays hash-only. Non-prod deployments may opt in with
+    ``AISOC_LEDGER_STORE_LLM_CONTENT=1`` even when remote DLP is required, so
+    Decision Timeline can show operators what each agent sent and received.
+    Hashes are still recorded for replay verification either way.
+    """
+    prod = any(
+        os.getenv(k, "").strip().lower() in {"production", "prod"}
+        for k in ("ENV", "ENVIRONMENT", "AISOC_ENV", "APP_ENV")
+    )
+    if prod:
+        return False
+    if os.getenv("AISOC_LEDGER_STORE_LLM_CONTENT", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return True
+    required = os.getenv("AISOC_LLM_PRIVACY_REQUIRED", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    return not required
+
+
+def _clip_ledger_value(value: Any, *, max_chars: int = 16_000) -> Any:
+    """Keep ledger payloads readable without unbounded JSON blobs."""
+    try:
+        encoded = json.dumps(value, sort_keys=True, default=str, ensure_ascii=False)
+    except (TypeError, ValueError):
+        encoded = str(value)
+    if len(encoded) <= max_chars:
+        return value
+    return {
+        "_truncated": True,
+        "preview": encoded[:max_chars],
+        "original_chars": len(encoded),
+    }
 
 
 class StepKind(str, Enum):
@@ -157,7 +195,21 @@ class InvestigatorState(BaseModel):
     # ---------- helpers ----------
 
     def log(self, kind: StepKind, agent: str, summary: str, **meta: Any) -> None:
-        self.audit_log.append(AuditEntry(kind=kind, agent=agent, summary=summary, metadata=meta))
+        # Prefer first-class hash/duration fields; keep metadata for readable I/O.
+        input_hash = meta.pop("input_hash", None)
+        output_hash = meta.pop("output_hash", None)
+        duration_ms = int(meta.pop("duration_ms", 0) or 0)
+        self.audit_log.append(
+            AuditEntry(
+                kind=kind,
+                agent=agent,
+                summary=summary,
+                metadata=meta,
+                input_hash=input_hash if isinstance(input_hash, str) else None,
+                output_hash=output_hash if isinstance(output_hash, str) else None,
+                duration_ms=duration_ms,
+            )
+        )
 
     def log_entry(self, entry: AuditEntry) -> None:
         """Append a fully-formed entry (used when caller has computed hashes)."""
