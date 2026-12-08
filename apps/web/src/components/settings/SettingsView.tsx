@@ -86,7 +86,7 @@ interface Preferences {
 }
 
 const DEFAULT_PREFS: Preferences = {
-  theme: 'dark',
+  theme: 'light',
   density: 'comfortable',
   motion: 'full',
   alertSoundsEnabled: true,

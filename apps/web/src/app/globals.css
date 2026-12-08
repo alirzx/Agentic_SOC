@@ -8,8 +8,8 @@
  *
  * Visual language aligned with AssetManagment_Front:
  * navy surfaces (dark-80…dark-10), teal primary (#4FD2C2 / #6AF8E7),
- * Gilroy typography. Console is dark-by-default; light mode remains
- * opt-in via ThemeProvider (`data-theme`).
+ * Gilroy typography. Console defaults to light; dark and system modes
+ * are available via ThemeProvider (`data-theme`).
  *
  * Light palette follows the light dashboard design: page #F6F8FB, white
  * cards with #E5E7EB borders, navy ink #121724, gray text ramp
@@ -127,6 +127,7 @@
   --scrollbar-track: hsla(0, 0%, 100%, 0.09);
 }
 
+:root:not([data-theme]),
 [data-theme="light"] {
   --surface-base: #f6f8fb;
   --surface-raised: #ffffff;
