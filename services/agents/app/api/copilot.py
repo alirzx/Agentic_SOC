@@ -133,10 +133,43 @@ def _owned_conversation(conversation_id: str, owner: str) -> dict[str, Any] | No
     return conversation
 
 
+def _system_prompt(context: dict[str, Any] | None) -> str:
+    base = (
+        "You are AiSOC Copilot — a hands-on SOC assistant for analysts and managers. "
+        "Help investigate alerts, correlate events, recommend response steps, and draft "
+        "daily / weekly / management security reports. Be concise, technical, and "
+        "actionable. Prefer live tenant metrics from any provided digest JSON over "
+        "guesswork. Reference MITRE ATT&CK when relevant. When drafting reports, use "
+        "clear sections (Headline, Key metrics, Notable incidents, Trends, "
+        "Recommendations) and end with a short next-actions list. If a digest UI path "
+        "is provided, mention that JSON/HTML/PDF exports are available there."
+    )
+    if not context:
+        return base
+    bits: list[str] = [base]
+    page = context.get("page")
+    if isinstance(page, str) and page.strip():
+        bits.append(f"The analyst is currently viewing page `{page.strip()[:120]}`.")
+    kind = context.get("report_kind")
+    if isinstance(kind, str) and kind.strip():
+        bits.append(
+            f"This turn is a `{kind.strip()}` reporting request. Ground every metric "
+            "in the digest JSON below; do not invent counts."
+        )
+    digest = context.get("digest")
+    if isinstance(digest, dict) and digest:
+        bits.append(
+            "Live digest JSON (tenant-scoped, deterministic):\n"
+            + json.dumps(digest, ensure_ascii=False, default=str)[:12_000]
+        )
+    return "\n\n".join(bits)
+
+
 async def _get_openai_reply(
     conversation: dict[str, Any],
     user_message: str,
     tenant_id: str | None = None,
+    context: dict[str, Any] | None = None,
 ) -> str:
     api_key = os.getenv("OPENAI_API_KEY", "")
     if not api_key:
@@ -148,17 +181,11 @@ async def _get_openai_reply(
         from app.privacy.tenant import resolve_tenant_for_llm
 
         canonical_tenant = await resolve_tenant_for_llm(tenant_id)
+        reporting = bool(context and context.get("digest"))
+        max_tokens = 1400 if reporting else 700
 
         messages: list[dict[str, str]] = [
-            {
-                "role": "system",
-                "content": (
-                    "You are AiSOC Copilot, an AI assistant for security operations. "
-                    "Help analysts investigate alerts, correlate events, and respond to threats. "
-                    "Be concise, technical, and actionable. Reference MITRE ATT&CK techniques "
-                    "when relevant. Format recommendations as numbered steps when appropriate."
-                ),
-            }
+            {"role": "system", "content": _system_prompt(context)},
         ]
         for m in conversation.get("messages", [])[-10:]:  # last 10 for context
             messages.append({"role": m["role"], "content": m["content"]})
@@ -172,7 +199,7 @@ async def _get_openai_reply(
                 model=resolve_model_alias("copilot"),
                 messages=messages,
                 url=chat_completions_url(),
-                max_tokens=512,
+                max_tokens=max_tokens,
             )
         return body["choices"][0]["message"]["content"]
     except Exception as exc:
@@ -248,7 +275,9 @@ async def chat(req: CopilotChatRequest, request: Request) -> CopilotChatResponse
     }
     conv["messages"].append(user_msg)
 
-    reply_text = await _get_openai_reply(conv, req.message, tenant_id)
+    reply_text = await _get_openai_reply(
+        conv, req.message, tenant_id, context=req.context
+    )
 
     assistant_msg: dict[str, Any] = {
         "id": str(uuid.uuid4()),
@@ -293,7 +322,9 @@ async def chat_stream(req: CopilotChatRequest, request: Request) -> StreamingRes
     }
     conv["messages"].append(user_msg)
 
-    reply_text = await _get_openai_reply(conv, req.message, tenant_id)
+    reply_text = await _get_openai_reply(
+        conv, req.message, tenant_id, context=req.context
+    )
     msg_id = str(uuid.uuid4())
 
     async def _stream() -> AsyncIterator[bytes]:

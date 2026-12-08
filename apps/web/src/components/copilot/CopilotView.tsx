@@ -27,8 +27,23 @@ import { Skeleton } from '@/components/ui/Skeleton';
 
 const SUGGESTED_PROMPTS: Array<{ label: string; prompt: string }> = [
   {
+    label: 'Daily SOC brief',
+    prompt:
+      'Draft today’s daily SOC brief from live metrics: critical/high alerts, open cases, notable incidents, and recommended next actions.',
+  },
+  {
+    label: 'Weekly exec digest',
+    prompt:
+      'Prepare this week’s executive security digest with headline, key metrics, MITRE trends, automation outcomes, and board recommendations. Point me to the PDF export.',
+  },
+  {
+    label: 'Management report',
+    prompt:
+      'Write a management-ready security status report for leadership covering the last 7 days: risk posture, MTTR/MTTD, top tactics, and decisions needed.',
+  },
+  {
     label: 'Top critical alerts',
-    prompt: 'Summarize the top 5 critical alerts in the last 24 hours.',
+    prompt: 'Summarize the top critical alerts in the last 24 hours and what to do first.',
   },
   {
     label: 'Investigate an entity',
@@ -36,22 +51,9 @@ const SUGGESTED_PROMPTS: Array<{ label: string; prompt: string }> = [
       'Investigate host WIN-FIN-DB01: show recent alerts, related users, and ATT&CK techniques observed.',
   },
   {
-    label: 'Explain an ATT&CK technique',
-    prompt: 'Explain MITRE ATT&CK T1078 (Valid Accounts) and how we detect it.',
-  },
-  {
     label: 'Tune a noisy rule',
     prompt:
       'Show me the noisiest detection rules this week and recommend exceptions to reduce false positives.',
-  },
-  {
-    label: 'MTTR by severity',
-    prompt: 'What is our MTTR by severity over the last 30 days, and what is trending?',
-  },
-  {
-    label: 'Threat intel match',
-    prompt:
-      'Has any indicator from the latest threat intel feed matched our telemetry in the last 7 days?',
   },
 ];
 

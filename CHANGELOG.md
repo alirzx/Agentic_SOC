@@ -13,8 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the unified gateway (`OPENAI_BASE_URL=https://<gateway-host>/v1` + Bearer
   `sk-gw-…` key) instead of the retired per-model URL path token. Default
   demo/direct pin example is `GPT-6-Luna`.
+- **Copilot as SOC reporting assistant.** Copilot drafts daily / weekly /
+  management briefs. Report intents are grounded with a live tenant digest
+  before the LLM call. Dock and `/copilot` suggested prompts updated.
 
 ### Added
+
+- **`GET /api/v1/reports/digest/daily`.** Last-24h executive digest in
+  JSON/HTML/PDF (same renderer as weekly).
+
 
 - **Soorin TIP feed → Threat Intel + Case Recon IOC match.** The threatintel
   service polls `SOORIN_TIP_URL` every 24h (`X-Api-Key` via `SOORIN_TIP_API_KEY`,

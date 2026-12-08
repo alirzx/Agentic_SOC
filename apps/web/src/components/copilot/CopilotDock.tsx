@@ -20,9 +20,9 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { copilotApi, type CopilotMessage } from '@/lib/api';
 
 const QUICK_PROMPTS = [
-  'Summarize critical alerts in the last 24h.',
-  'Investigate the host most at risk right now.',
-  'Which detection rules are noisiest this week?',
+  'Draft today’s daily SOC brief from live metrics.',
+  'Prepare this week’s executive security digest for leadership.',
+  'Write a management report for the last 7 days with recommendations.',
 ];
 
 function demoReply(prompt: string, page: string): CopilotMessage {
