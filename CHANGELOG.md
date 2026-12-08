@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Arvan AI Gateway cutover.** Direct-provider docs and `.env.example` now use
+  the unified gateway (`OPENAI_BASE_URL=https://<gateway-host>/v1` + Bearer
+  `sk-gw-…` key) instead of the retired per-model URL path token. Default
+  demo/direct pin example is `GPT-6-Luna`.
+
 ### Added
 
 - **Soorin TIP feed → Threat Intel + Case Recon IOC match.** The threatintel
