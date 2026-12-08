@@ -157,6 +157,27 @@ _TRANSITIONS = {
 Forward-only, enforced by validation rather than convention. The ORM default is
 `"open"`, which is storage, not a state the API accepts.
 
+### Who changes status
+
+| Actor | Responsibility |
+| --- | --- |
+| Analyst (console `CaseWorkspace`) | Primary owner — advances triage → investigate → resolve/close |
+| Responder app | Marks active work `investigating` and resolves when done |
+| Agents / RespondAgent | Propose actions only — **do not** write case status |
+| `case_auto_close` worker | Closes **idle** non-terminal cases after N days (opt-in) |
+
+### Auto-close (idle aging)
+
+`services/api/app/workers/case_auto_close.py` (API lifespan, opt-in):
+
+- Env: `AISOC_CASE_AUTO_CLOSE_ENABLED`, `AISOC_CASE_AUTO_CLOSE_DRY_RUN`,
+  `AISOC_CASE_AUTO_CLOSE_DAYS` (default 7).
+- Idle (`new`/`open`/`triaged`/`pending`): close when `opened_at` older than N days.
+- Active (`investigating`/`in_progress`/`contained`): close when `updated_at`
+  older than N days (recent edits are spared).
+- Writes `closed` directly (PATCH cannot jump `new`→`closed`), stamps tags
+  `auto_closed=true`, and inserts a system comment.
+
 Ticket readiness is a separate, stricter bar (`passes_ready_for_jira_stage`):
 `high`/`critical` severity, or substantive findings text, or `medium` with
 confidence ≥ 0.70 plus MITRE metadata.

@@ -263,6 +263,43 @@ class Settings(BaseSettings):
     WEEKLY_DIGEST_POLL_INTERVAL_SECONDS: int = 3600
 
     # ------------------------------------------------------------------
+    # Case auto-close — age idle open cases so graph campaigns do not stay
+    # ``new``/Open forever. Analysts/responders still own active status
+    # changes; this worker only closes stale work.
+    # ------------------------------------------------------------------
+    CASE_AUTO_CLOSE_ENABLED: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "AISOC_CASE_AUTO_CLOSE_ENABLED", "CASE_AUTO_CLOSE_ENABLED"
+        ),
+    )
+    CASE_AUTO_CLOSE_DRY_RUN: bool = Field(
+        default=True,
+        validation_alias=AliasChoices(
+            "AISOC_CASE_AUTO_CLOSE_DRY_RUN", "CASE_AUTO_CLOSE_DRY_RUN"
+        ),
+    )
+    CASE_AUTO_CLOSE_DAYS: int = Field(
+        default=7,
+        validation_alias=AliasChoices(
+            "AISOC_CASE_AUTO_CLOSE_DAYS", "CASE_AUTO_CLOSE_DAYS"
+        ),
+    )
+    CASE_AUTO_CLOSE_INTERVAL_SECONDS: int = Field(
+        default=3600,
+        validation_alias=AliasChoices(
+            "AISOC_CASE_AUTO_CLOSE_INTERVAL_SECONDS",
+            "CASE_AUTO_CLOSE_INTERVAL_SECONDS",
+        ),
+    )
+    CASE_AUTO_CLOSE_BATCH_SIZE: int = Field(
+        default=100,
+        validation_alias=AliasChoices(
+            "AISOC_CASE_AUTO_CLOSE_BATCH_SIZE", "CASE_AUTO_CLOSE_BATCH_SIZE"
+        ),
+    )
+
+    # ------------------------------------------------------------------
     # T3.4 — Saved-hunt scheduler. The worker scans ``aisoc_saved_hunts``
     # and fires any hunt whose cron schedule says it's due, opening a
     # case per hit. Default off until query execution is wired through to

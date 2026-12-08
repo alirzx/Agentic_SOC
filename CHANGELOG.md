@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   JSON/HTML/PDF (same renderer as weekly).
 - **`AISOC_LEDGER_STORE_LLM_CONTENT`.** Opt-in readable LLM audit for Decision
   Timeline on non-production deployments.
+- **Case auto-close worker.** Opt-in `AISOC_CASE_AUTO_CLOSE_*` ages idle
+  open cases past N days (default 7) into `closed` with a system comment.
+  Analysts/responders still own active status changes.
 
 
 - **Soorin TIP feed → Threat Intel + Case Recon IOC match.** The threatintel

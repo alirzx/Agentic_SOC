@@ -32,6 +32,7 @@ from app.middleware.demo_mode import DemoModeMiddleware
 from app.models import Base
 from app.services.plugin_manager import get_plugin_manager
 from app.workers.calibration_monitor import run_forever as run_calibration_monitor
+from app.workers.case_auto_close import run_forever as run_case_auto_close
 from app.workers.hunt_scheduler import run_forever as run_hunt_scheduler
 from app.workers.oauth_refresh import run_forever as run_oauth_refresh
 from app.workers.rule_evaluator import run_forever as run_rule_evaluator
@@ -61,6 +62,8 @@ _CALIBRATION_MONITOR_LOCK_TTL_SECONDS = 300
 _RULE_EVALUATOR_LOCK_TTL_SECONDS = 60
 # Soorin TIP daily poll can walk many pages on first backfill.
 _SOORIN_TIP_LOCK_TTL_SECONDS = 7200
+# Case auto-close sweeps are short; 10m covers a large tenant batch.
+_CASE_AUTO_CLOSE_LOCK_TTL_SECONDS = 600
 
 
 async def _run_guarded_scheduler_worker(
@@ -391,6 +394,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception as exc:
             logger.warning("weekly_digest worker failed to start", error=str(exc))
 
+    # Auto-close stale open cases (default off; enable per-env).
+    case_auto_close_task: asyncio.Task | None = None
+    if settings.CASE_AUTO_CLOSE_ENABLED:
+        try:
+            case_auto_close_task = asyncio.create_task(
+                _run_guarded_scheduler_worker(
+                    job_name="case_auto_close",
+                    ttl_seconds=_CASE_AUTO_CLOSE_LOCK_TTL_SECONDS,
+                    worker=run_case_auto_close,
+                ),
+                name="case_auto_close_worker",
+            )
+            logger.info("case_auto_close worker started")
+        except Exception as exc:
+            logger.warning("case_auto_close worker failed to start", error=str(exc))
+
     # T3.4: Saved-hunt scheduler. Sweeps aisoc_saved_hunts on a tick and
     # fires any hunt whose cron schedule says it's due. Default off until
     # the executor is wired (see app.workers.hunt_scheduler TODO).
@@ -495,6 +514,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             logger.debug("weekly_digest worker cancelled during shutdown")
         except Exception as exc:
             logger.warning("weekly_digest worker shutdown error", error=type(exc).__name__)
+
+    if case_auto_close_task is not None and not case_auto_close_task.done():
+        case_auto_close_task.cancel()
+        try:
+            await case_auto_close_task
+        except asyncio.CancelledError:
+            logger.debug("case_auto_close worker cancelled during shutdown")
+        except Exception as exc:
+            logger.warning("case_auto_close worker shutdown error", error=type(exc).__name__)
 
     if hunt_scheduler_task is not None and not hunt_scheduler_task.done():
         hunt_scheduler_task.cancel()
