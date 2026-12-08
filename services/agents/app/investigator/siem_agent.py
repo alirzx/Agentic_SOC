@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from typing import Any
 
@@ -59,31 +60,87 @@ def _extract_entities(state: InvestigatorState) -> dict[str, list[str]]:
     entities: dict[str, list[str]] = {"host": [], "user": [], "ip": []}
 
     def _add(kind: str, value: Any) -> None:
-        text = str(value or "").strip()
-        if not text or text.lower() in {"none", "null", "-", "unknown"}:
+        text = str(value or "").strip().strip('"').strip("'")
+        if not text or text.lower() in {"none", "null", "-", "unknown", "n/a"}:
             return
+        # Strip common host\user DOMAIN\user noise for the user bucket.
+        if kind == "user" and "\\" in text:
+            text = text.rsplit("\\", 1)[-1]
         bucket = entities.setdefault(kind, [])
         if text not in bucket:
             bucket.append(text)
 
-    for key, kind in (
-        ("hostname", "host"),
-        ("host", "host"),
-        ("dest", "host"),
-        ("username", "user"),
-        ("user", "user"),
-        ("src_user", "user"),
-        ("src_ip", "ip"),
-        ("dst_ip", "ip"),
-        ("dest_ip", "ip"),
-    ):
-        _add(kind, raw.get(key))
+    def _harvest_mapping(mapping: dict[str, Any] | None) -> None:
+        if not isinstance(mapping, dict):
+            return
+        for key, kind in (
+            ("hostname", "host"),
+            ("host", "host"),
+            ("dest", "host"),
+            ("dest_host", "host"),
+            ("ComputerName", "host"),
+            ("computer_name", "host"),
+            ("dvc", "host"),
+            ("username", "user"),
+            ("user", "user"),
+            ("src_user", "user"),
+            ("User", "user"),
+            ("src_ip", "ip"),
+            ("dst_ip", "ip"),
+            ("dest_ip", "ip"),
+            ("src", "ip"),
+            ("SourceIp", "ip"),
+            ("DestinationIp", "ip"),
+        ):
+            if key in mapping:
+                # ``src``/``dest`` may be host OR IP — classify lightly.
+                val = mapping.get(key)
+                if kind == "ip" and key in {"src", "dest"}:
+                    text = str(val or "")
+                    if any(ch.isalpha() for ch in text):
+                        _add("host", val)
+                        continue
+                _add(kind, val)
+
+    _harvest_mapping(raw)
+    # Splunk notables keep curated columns under llm_payload.alert_fields.
+    llm_payload = raw.get("llm_payload") if isinstance(raw.get("llm_payload"), dict) else {}
+    _harvest_mapping(llm_payload)
+    alert_fields = llm_payload.get("alert_fields") if isinstance(llm_payload, dict) else None
+    if not isinstance(alert_fields, dict):
+        alert_fields = raw.get("alert_fields") if isinstance(raw.get("alert_fields"), dict) else {}
+    _harvest_mapping(alert_fields if isinstance(alert_fields, dict) else None)
+
     for host in raw.get("affected_hosts") or []:
         _add("host", host if isinstance(host, str) else (host or {}).get("value"))
     for ip in raw.get("affected_ips") or []:
         _add("ip", ip if isinstance(ip, str) else (ip or {}).get("value"))
     for user in raw.get("affected_users") or []:
         _add("user", user if isinstance(user, str) else (user or {}).get("value"))
+
+    # Case correlation tags: entity_matches: [{kind, value}, ...]
+    tags = raw.get("tags") if isinstance(raw.get("tags"), dict) else {}
+    for match in tags.get("entity_matches") or []:
+        if not isinstance(match, dict):
+            continue
+        kind = str(match.get("kind") or "").lower()
+        if kind in {"host", "hostname"}:
+            _add("host", match.get("value"))
+        elif kind in {"user", "username"}:
+            _add("user", match.get("value"))
+        elif kind in {"ip", "ipv4", "ipv6"}:
+            _add("ip", match.get("value"))
+
+    # Free-text cues from the case/alert summary ("Primary entity: host:cao01vw148").
+    summary = f"{state.alert_summary or ''}\n{raw.get('title') or ''}\n{raw.get('description') or ''}"
+    for kind, pattern in (
+        ("host", r"(?i)\bhost\s*[:=]\s*([A-Za-z0-9._\-]+)"),
+        ("user", r"(?i)\buser\s*[:=]\s*([A-Za-z0-9._\-\\]+)"),
+        ("ip", r"(?i)\b(?:src_?ip|dst_?ip|ip)\s*[:=]\s*(\d{1,3}(?:\.\d{1,3}){3})"),
+    ):
+        for hit in re.findall(pattern, summary):
+            _add(kind, hit)
+
     for ioc in state.recon.iocs or []:
         if not isinstance(ioc, dict):
             continue
@@ -174,9 +231,11 @@ def _fallback_searches(state: InvestigatorState, inventory: dict[str, Any] | Non
     index = indexes[0] if indexes else "*"
     filters: list[str] = []
     if entities.get("host"):
-        filters.append(f'host="{entities["host"][0]}"')
+        host = entities["host"][0]
+        filters.append(f'(host="{host}" OR dest="{host}" OR dest_host="{host}")')
     if entities.get("user"):
-        filters.append(f'user="{entities["user"][0]}"')
+        user = entities["user"][0]
+        filters.append(f'(user="{user}" OR src_user="{user}" OR User="{user}")')
     if entities.get("ip"):
         ip = entities["ip"][0]
         filters.append(f'(src_ip="{ip}" OR dest_ip="{ip}" OR src="{ip}" OR dest="{ip}")')

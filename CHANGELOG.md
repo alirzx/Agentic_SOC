@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   successful LLM call the agent treated ``CallRecord`` as a dict
   (``.get("total_tokens")``), raised ``AttributeError``, discarded the SPL
   JSON, and logged a false ERROR step. Now reads dataclass fields.
+- **Case Investigate sent empty ``raw_alert`` so SIEM never pivoted.** The API
+  now hydrates linked alert ``alert_fields`` / correlation entity matches into
+  the investigation payload; SiemInvestigateAgent also harvests
+  ``llm_payload.alert_fields`` and ``host:`` / ``user:`` cues from the summary.
 - **Correlation pair-link inspector hid the “why”.** Selecting a CORRELATION
   edge only showed `general:intrusion` + L1/L2/L3 numbers. The inspector now
   explains the catch-all role, prints a Why-linked narrative, attack-path

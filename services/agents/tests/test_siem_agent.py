@@ -10,7 +10,12 @@ import pytest
 
 from app.core.cost_telemetry import CallRecord
 from app.integrations.splunk.models import SplunkSearchResult
-from app.investigator.siem_agent import _propose_searches, run_siem_investigate
+from app.investigator.siem_agent import (
+    _extract_entities,
+    _fallback_searches,
+    _propose_searches,
+    run_siem_investigate,
+)
 from app.investigator.state import InvestigatorState, StepKind
 
 
@@ -131,6 +136,35 @@ def test_orchestrator_graph_includes_siem_investigate() -> None:
     assert "siem_investigate" in nodes
     assert "recon" in nodes
     assert "forensic" in nodes
+
+
+def test_extract_entities_from_alert_fields_and_summary() -> None:
+    state = InvestigatorState(
+        case_id="case-ent",
+        tenant_id="00000000-0000-0000-0000-000000000001",
+        alert_summary="Primary entity: host:cao01vw148\nRoles: execution:powershell",
+        raw_alert={
+            "llm_payload": {
+                "alert_fields": {
+                    "dest": "cao01vw148.cao.ir",
+                    "user": "a-tavana",
+                }
+            },
+            "tags": {
+                "entity_matches": [
+                    {"kind": "host", "value": "cao01vw148"},
+                    {"kind": "user", "value": "a-tavana"},
+                ]
+            },
+        },
+    )
+    entities = _extract_entities(state)
+    assert "cao01vw148.cao.ir" in entities["host"]
+    assert "cao01vw148" in entities["host"]
+    assert "a-tavana" in entities["user"]
+    fallback = _fallback_searches(state, {"indexes": [{"name": "sysmon"}]})
+    assert fallback
+    assert "cao01vw148" in fallback[0]["query"] or "cao01vw148.cao.ir" in fallback[0]["query"]
 
 
 @pytest.mark.asyncio

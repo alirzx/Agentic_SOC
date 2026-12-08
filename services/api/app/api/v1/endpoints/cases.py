@@ -3729,6 +3729,154 @@ async def _agents_proxy(
         ) from exc
 
 
+async def _hydrate_case_investigation_inputs(
+    db: Any,
+    *,
+    case_id: uuid.UUID,
+    tenant_id: uuid.UUID | str,
+    alert_summary: str | None,
+) -> tuple[str, dict[str, Any]]:
+    """Build a rich alert_summary + raw_alert so SIEM/recon can pivot on entities.
+
+    Case Investigate used to forward only ``alert_summary`` with ``raw_alert={}``,
+    so SiemInvestigateAgent saw zero hosts/users/IPs and skipped SPL entirely.
+    """
+    case_row = (
+        await db.execute(
+            text(
+                """
+                SELECT id, title, description, tags, alert_ids, severity, status
+                  FROM aisoc_cases
+                 WHERE id = :id AND tenant_id = :tenant_id
+                """
+            ).bindparams(id=case_id, tenant_id=tenant_id)
+        )
+    ).mappings().first()
+    if case_row is None:
+        return (alert_summary or "").strip(), {}
+
+    tags = case_row.get("tags") if isinstance(case_row.get("tags"), dict) else {}
+    alert_ids = list(case_row.get("alert_ids") or [])
+    summary = (alert_summary or "").strip()
+    if not summary:
+        parts = [
+            str(case_row.get("title") or "").strip(),
+            str(case_row.get("description") or "").strip(),
+        ]
+        summary = "\n\n".join(p for p in parts if p)[:4000]
+
+    raw_alert: dict[str, Any] = {
+        "case_id": str(case_row["id"]),
+        "title": case_row.get("title"),
+        "description": case_row.get("description"),
+        "severity": case_row.get("severity"),
+        "status": case_row.get("status"),
+        "tags": tags,
+        "alert_ids": [str(x) for x in alert_ids],
+        "affected_hosts": [],
+        "affected_users": [],
+        "affected_ips": [],
+        "alert_fields": {},
+    }
+
+    # Promote correlation entity_matches into top-level lists for SIEM.
+    for match in tags.get("entity_matches") or []:
+        if not isinstance(match, dict):
+            continue
+        kind = str(match.get("kind") or "").lower()
+        value = str(match.get("value") or "").strip()
+        if not value:
+            continue
+        if kind in {"host", "hostname"}:
+            raw_alert["affected_hosts"].append(value)
+            raw_alert.setdefault("hostname", value)
+            raw_alert.setdefault("dest", value)
+        elif kind in {"user", "username"}:
+            raw_alert["affected_users"].append(value)
+            raw_alert.setdefault("user", value)
+            raw_alert.setdefault("username", value)
+        elif kind in {"ip", "ipv4", "ipv6"}:
+            raw_alert["affected_ips"].append(value)
+            raw_alert.setdefault("src_ip", value)
+
+    if alert_ids:
+        alert_uuids: list[uuid.UUID] = []
+        for aid in alert_ids:
+            try:
+                alert_uuids.append(aid if isinstance(aid, uuid.UUID) else uuid.UUID(str(aid)))
+            except (ValueError, TypeError):
+                continue
+        rows = (
+            await db.execute(
+                text(
+                    """
+                    SELECT id, title, connector_id, connector_type,
+                           affected_hosts, affected_users, affected_ips,
+                           llm_payload, raw_event
+                      FROM alerts
+                     WHERE tenant_id = :tenant_id
+                       AND id = ANY(:ids)
+                     ORDER BY created_at DESC NULLS LAST
+                     LIMIT 25
+                    """
+                ).bindparams(tenant_id=tenant_id, ids=alert_uuids)
+            )
+        ).mappings().all() if alert_uuids else []
+        linked: list[dict[str, Any]] = []
+        for row in rows:
+            payload = row.get("llm_payload") if isinstance(row.get("llm_payload"), dict) else {}
+            fields = payload.get("alert_fields") if isinstance(payload.get("alert_fields"), dict) else {}
+            entry = {
+                "id": str(row["id"]),
+                "title": row.get("title"),
+                "connector_id": str(row["connector_id"]) if row.get("connector_id") else None,
+                "connector_type": row.get("connector_type"),
+                "affected_hosts": row.get("affected_hosts") or [],
+                "affected_users": row.get("affected_users") or [],
+                "affected_ips": row.get("affected_ips") or [],
+                "alert_fields": fields,
+            }
+            linked.append(entry)
+            if row.get("connector_type") == "splunk" and row.get("connector_id") and not raw_alert.get("connector_id"):
+                raw_alert["connector_id"] = str(row["connector_id"])
+                raw_alert["connector_type"] = "splunk"
+            for host in entry["affected_hosts"] or []:
+                if host and host not in raw_alert["affected_hosts"]:
+                    raw_alert["affected_hosts"].append(host)
+            for user_v in entry["affected_users"] or []:
+                if user_v and user_v not in raw_alert["affected_users"]:
+                    raw_alert["affected_users"].append(user_v)
+            for ip in entry["affected_ips"] or []:
+                if ip and ip not in raw_alert["affected_ips"]:
+                    raw_alert["affected_ips"].append(ip)
+            # Flatten alert_fields onto the investigation raw_alert.
+            for key in ("dest", "host", "hostname", "src", "user", "username", "src_ip", "dest_ip"):
+                val = fields.get(key)
+                if val and key not in raw_alert["alert_fields"]:
+                    raw_alert["alert_fields"][key] = val
+                if key in {"dest", "host", "hostname"} and val:
+                    raw_alert.setdefault("hostname", val)
+                    raw_alert.setdefault("dest", val)
+                    if val not in raw_alert["affected_hosts"]:
+                        raw_alert["affected_hosts"].append(val)
+                if key in {"user", "username"} and val:
+                    raw_alert.setdefault("user", val)
+                    raw_alert.setdefault("username", val)
+                    if val not in raw_alert["affected_users"]:
+                        raw_alert["affected_users"].append(val)
+                if key in {"src_ip", "dest_ip"} and val:
+                    raw_alert.setdefault(key, val)
+                    if val not in raw_alert["affected_ips"]:
+                        raw_alert["affected_ips"].append(val)
+                if key == "src" and val and not any(ch.isalpha() for ch in str(val)):
+                    raw_alert.setdefault("src_ip", val)
+        raw_alert["linked_alerts"] = linked
+        if linked and not raw_alert.get("title"):
+            raw_alert["title"] = linked[0].get("title")
+
+    return summary, raw_alert
+
+
 @router.post("/{case_id}/investigate", summary="Launch investigation for case")
 async def case_investigate(
     case_id: str,
@@ -3748,6 +3896,13 @@ async def case_investigate(
     if not exists:
         raise HTTPException(status_code=404, detail="Case not found.")
 
+    alert_summary, raw_alert = await _hydrate_case_investigation_inputs(
+        db,
+        case_id=cid,
+        tenant_id=user.tenant_id,
+        alert_summary=body.alert_summary,
+    )
+
     # Forward the authenticated tenant so the agents service attributes the run
     # to the real tenant instead of falling back to the "default" placeholder,
     # which the demo seed no longer maps to any tenant (issue #601). The ledger
@@ -3765,7 +3920,12 @@ async def case_investigate(
         f"/api/v1/cases/{cid}/investigate",
         tenant_id=user.tenant_id,
         headers=headers,
-        json={"alert_summary": body.alert_summary or "", "tenant_id": str(user.tenant_id)},
+        json={
+            "alert_summary": alert_summary,
+            "raw_alert": raw_alert,
+            "tenant_id": str(user.tenant_id),
+        },
+        timeout=60.0,
     )
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail=resp.text)
