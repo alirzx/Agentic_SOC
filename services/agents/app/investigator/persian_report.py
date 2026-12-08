@@ -112,11 +112,12 @@ async def write_persian_soc_report(
     if not english:
         return _fallback_persian(case_id, "")
 
-    llm = make_chat_model(
-        "report",
-        temperature=0,
-        max_tokens=max(2048, investigation_settings().report_output_tokens),
-    )
+    token_cap = investigation_settings().report_output_tokens
+    try:
+        token_cap_i = int(token_cap) if token_cap is not None else 4096
+    except (TypeError, ValueError):
+        token_cap_i = 4096
+
     system = _PERSIAN_SYSTEM_PROMPT.format(case_id=case_id)
     user = (
         f"Case ID: {case_id}\n\n"
@@ -126,6 +127,11 @@ async def write_persian_soc_report(
         f"{(context or '')[:4_000]}\n"
     )
     try:
+        llm = make_chat_model(
+            "report",
+            temperature=0,
+            max_tokens=max(2048, token_cap_i),
+        )
         response = await safe_ainvoke(
             llm,
             [SystemMessage(content=system), HumanMessage(content=user)],
