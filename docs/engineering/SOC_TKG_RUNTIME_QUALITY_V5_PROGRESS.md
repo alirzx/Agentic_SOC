@@ -62,3 +62,18 @@ replay. Test selection 32 passed, Kafka skipped on this rerun after separate
 broker qualification. Missing post-verdict Case recovery remains open.
 Fusion 60 passed and connector contracts 33 passed. Historical reuse was
 verified on synthetic data only.
+
+## Recovery across revisions
+
+With TKG 249d17f or later, use the existing bounded
+`python -m app.services.tkg.recovery --workspace UUID --binding UUID --delivery UUID`
+from services/api. Start with --diagnose and then default dry run. For a terminal
+or quarantined materialization, require an identical local receipt, source, KB,
+projection, frozen bytes, current document version and matching event checksum.
+Missing proof or a superseding revision requires individual review. Only after
+review use --apply --verified-preview-incident REF. The atomic update records
+the original error and returns this receipt to polling. No duplicate submission.
+The HTTP 500 workflow retains its separate eligibility checks. HTTP 422 stays
+outside automatic recovery. The new database_pool_timeout response is retriable.
+No historical attribution is possible for the 46, 3 or 116 reported cases
+without scoped record evidence. No production recovery was attempted.

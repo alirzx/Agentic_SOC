@@ -12,6 +12,7 @@ import asyncpg
 import httpx
 
 from .binding import Binding, BindingError, tls_context
+from .projection import PROFILE
 from .worker import DeliveryError, receipt_state, request_json, validate_preview
 
 
@@ -33,11 +34,13 @@ def recovery_action(lookup, local_receipt):
 async def recover(conn, http, workspace, binding_id, delivery, *, apply, evidence):
     # No lock spans HTTP. Recheck the frozen identity and full binding on apply.
     row = await conn.fetchrow("""
-        SELECT b.*,d.id AS delivery,d.payload,d.payload_hash,d.alert_row_id,d.receipt_id,d.updated_at AS last_change
+        SELECT b.*,d.id AS delivery,d.payload,d.payload_hash,d.alert_row_id,d.receipt_id,d.updated_at AS last_change,
+               d.error_code,d.producer_projection_version,d.profile
         FROM workspace_tkg_bindings b JOIN tkg_alert_deliveries d
           ON (d.tenant_id,d.binding_id,d.kb_id,d.source_id)=(b.tenant_id,b.id,b.kb_id,b.source_id)
         WHERE b.tenant_id=$1 AND b.id=$2 AND d.id=$3 AND b.enabled
-          AND d.state='quarantined' AND d.error_code='http_500'""", workspace, binding_id, delivery)
+          AND d.state='quarantined' AND d.error_code IN
+              ('http_500','materialization_quarantined','materialization_terminal_failure')""", workspace, binding_id, delivery)
     if row is None:
         return "skipped"
     if not row["payload"] or hashlib.sha256(row["payload"]).hexdigest() != row["payload_hash"]:
@@ -50,6 +53,22 @@ async def recover(conn, http, workspace, binding_id, delivery, *, apply, evidenc
     action = recovery_action(preview.get("receipt_lookup"), row["receipt_id"])
     if action is None:
         return "conflicting"
+    previous_error = row["error_code"]
+    if previous_error != "http_500":
+        # A failed receipt is eligible only after the receiver proves that
+        # this exact historical revision has recovered. Never submit it again.
+        lookup = preview["receipt_lookup"]
+        version = lookup.get("current_bound_document_version")
+        checksum = lookup.get("content_checksum")
+        if (row["receipt_id"] is None or action[1] != row["receipt_id"]
+                or row["producer_projection_version"] not in (1, 2, 3)
+                or row["profile"] != PROFILE
+                or preview.get("knowledge_base_id") != str(binding.kb_id)
+                or preview.get("source_id") != str(binding.source_id)
+                or type(version) is not int or version < 1
+                or not isinstance(checksum, str) or not re.fullmatch("[0-9a-f]{64}", checksum)
+                or preview["canonical_event"].get("content_checksum") != checksum):
+            return "conflicting"
     if not apply:
         return "eligible"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", evidence or ""):
@@ -68,16 +87,18 @@ async def recover(conn, http, workspace, binding_id, delivery, *, apply, evidenc
             UPDATE tkg_alert_deliveries SET state=$4,receipt_id=$5,normalizer_deferrals=attempts,
                 error_code=NULL,next_attempt=now(),reconcile_after=now(),updated_at=now(),
                 receipt_accepted_at=CASE WHEN $5::uuid IS NULL THEN receipt_accepted_at ELSE COALESCE(receipt_accepted_at,now()) END
-            WHERE tenant_id=$1 AND binding_id=$2 AND id=$3 AND state='quarantined' AND error_code='http_500'
+            WHERE tenant_id=$1 AND binding_id=$2 AND id=$3 AND state='quarantined' AND error_code=$11
               AND payload_hash=$6 AND updated_at=$7 AND receipt_id IS NOT DISTINCT FROM $8::uuid
-              AND kb_id=$9 AND source_id=$10""",
-            workspace, binding_id, delivery, state, receipt, row["payload_hash"], row["last_change"], row["receipt_id"], binding.kb_id, binding.source_id)
+              AND kb_id=$9 AND source_id=$10 AND producer_projection_version IS NOT DISTINCT FROM $12::smallint
+              AND alert_row_id=$13 AND payload=$14 AND profile=$15""",
+            workspace, binding_id, delivery, state, receipt, row["payload_hash"], row["last_change"], row["receipt_id"], binding.kb_id, binding.source_id,
+            previous_error, row["producer_projection_version"], row["alert_row_id"], row["payload"], row["profile"])
         if result != "UPDATE 1":
             return "conflicting"
         await conn.execute("""
             INSERT INTO tkg_delivery_recovery_audit
             (operation_id,tenant_id,binding_id,delivery_id,evidence_ref,previous_error,action)
-            VALUES($1,$2,$3,$4,$5,'http_500',$6)""", uuid4(), workspace, binding_id, delivery, evidence, state)
+            VALUES($1,$2,$3,$4,$5,$7,$6)""", uuid4(), workspace, binding_id, delivery, evidence, state, previous_error)
     return "recovered"
 
 
