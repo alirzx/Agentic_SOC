@@ -505,6 +505,7 @@ async def persist_auto_triage(
     alert_summary: str,
     raw_alert: dict[str, Any] | None,
     tier: str,
+    coordinate: bool = False,
     verdict: str,
     confidence: float,
     rationale: str,
@@ -551,7 +552,11 @@ async def persist_auto_triage(
                 logger.debug("ledger.auto_triage_skip", reason="unknown_tenant", tenant_ref=tenant_ref)
                 return False
             async with conn.transaction():
-                await _set_rls_context(conn, tenant_id)
+                if coordinate:
+                    from app.coordinator.intents import scope
+                    await scope(conn, tenant_id)
+                else:
+                    await _set_rls_context(conn, tenant_id)
                 owner = triage_owner.get()
                 if owner is not None:
                     # Use the same lock order as replay so verdict lookup
@@ -659,6 +664,10 @@ async def persist_auto_triage(
                         auto_closed,
                         funnel_stage,
                     )
+                if coordinate and alert_uuid is not None:
+                    from app.coordinator.intents import Policy, from_verdict
+
+                    await from_verdict(conn, tenant_id, run_id, alert_uuid, Policy())
         logger.info(
             "ledger.auto_triage_persisted",
             run_id=str(run_id),

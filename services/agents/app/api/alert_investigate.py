@@ -254,6 +254,11 @@ async def investigate_alert(req: AlertInvestigateRequest, request: Request) -> A
     except PrivacyConfigurationError as exc:
         raise HTTPException(status_code=503, detail="Tenant resolution unavailable") from exc
 
+    from app.coordinator import manual
+
+    winner = await manual.launch(request, tenant_id, "alert", alert_id)
+    if winner:
+        return await get_alert_investigation(winner, request)
     gateway = validate_gateway_config()
     model_name = gateway.get("model_investigation")
     run_id = str(uuid4())
@@ -327,6 +332,13 @@ async def investigate_alert(req: AlertInvestigateRequest, request: Request) -> A
 @router.get("/investigations/{run_id}", response_model=AgentInvestigationOut)
 async def get_alert_investigation(run_id: str, request: Request) -> AgentInvestigationOut:
     """Poll run status only for the authenticated tenant owner."""
+    from app.coordinator import manual
+
+    durable = await manual.get(request, run_id)
+    if durable:
+        if "alertId" not in durable:
+            raise HTTPException(404, "Alert investigation not found")
+        return AgentInvestigationOut.model_validate(durable)
     run = await run_store.get_run(run_id)
     if run:
         await require_run_owner(request, run.get("_tenant_owner"))

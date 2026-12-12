@@ -212,6 +212,7 @@ class InvestigatorOrchestrator:
         raw_alert: dict[str, Any] | None = None,
         tenant_id: str = "default",
         run_id: uuid.UUID | None = None,
+        *, coordinated: bool = False,
     ) -> InvestigatorState:
         """Execute the full investigation pipeline and return the final state.
 
@@ -251,7 +252,8 @@ class InvestigatorOrchestrator:
                 context_bundle=bundle,
             )
 
-            tenant_uuid = await ledger.start_run(
+            # The coordinator publishes all results with the live lease after inference.
+            tenant_uuid = None if coordinated else await ledger.start_run(
                 run_id=run_uuid,
                 case_id=case_id,
                 tenant_ref=tenant_id,

@@ -52,7 +52,7 @@ from app.api.v1.deps import AuthUser, CurrentUser, DBSession, require_correlatio
 from app.core.config import settings
 from app.core.logging import safe_log_value
 from app.models.case import CaseCandidateDismissal
-from app.services.agents_tenant_auth import AgentsTenantAuthError, signed_tenant_headers, tkg_grant
+from app.services.agents_tenant_auth import AgentsTenantAuthError, investigation_approval, signed_tenant_headers, tkg_grant
 from app.services.alert_scope import (
     ScopeError,
     ScopeResult,
@@ -3916,6 +3916,7 @@ async def case_investigate(
     db: DBSession,
     user: AuthUser,
     idempotency_key: Annotated[uuid.UUID | None, Header(alias="X-Idempotency-Key")] = None,
+    immediate: Annotated[bool, Header(alias="X-Investigation-Immediate")] = False,
 ) -> dict[str, Any]:
     if user.explicit_workspace:
         user.require_permission("cases:read")
@@ -3939,7 +3940,7 @@ async def case_investigate(
     # to the real tenant instead of falling back to the "default" placeholder,
     # which the demo seed no longer maps to any tenant (issue #601). The ledger
     # is scoped by tenant_id, so without this the whole run is never persisted.
-    headers = {}
+    headers = investigation_approval(user, "case", cid, idempotency_key, immediate)
     if idempotency_key is not None:
         headers["X-Idempotency-Key"] = str(idempotency_key)
     if user.explicit_workspace:
