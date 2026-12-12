@@ -54,6 +54,7 @@ _CLONED_TABLES = (
     "correlation_observations",
     "value_frequency",
     "correlation_rule_roles",
+    "correlation_rule_identity_maps",  # Isolate generic extraction from deployment-wide mappings.
     "correlation_rule_resolution_audits",
 )
 
@@ -527,3 +528,43 @@ async def test_claim_never_resurrects_consumed_or_terminal_alerts(db):
     # And the two it accepted are stamped as claimed/owned.
     assert states[stale_in_flight][2] == "claimed"
     assert states[untouched][1:] == ("graph_engine", "claimed")
+
+
+@pytest.mark.asyncio
+async def test_canonical_verdict_reclaim_and_stale_handoff(db):
+    from app.services.case_client import CaseClientError
+
+    engine = CorrelationEngine(db["pool"])
+    tenant, alert, first, second = db["tenant"], uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    pool = db["pool"]
+    await pool.execute(
+        """INSERT INTO alerts(id,tenant_id,title,severity,status,funnel_stage,llm_payload,
+           canonical_content_version,disposition,correlation_owner,correlation_state,correlation_claimed_at)
+           VALUES ($1,$2,'synthetic','high','new','triaged','{}','splunk-content-v1',
+                   'true_positive','graph_engine','claimed',now()-interval '1 day')""",
+        alert, tenant,
+    )
+    assert await engine._claim(tenant, 10) == [alert]
+    assert not await engine._claim(tenant, 10)
+    for target in (first, second):
+        await pool.execute(
+            "INSERT INTO aisoc_cases(id,tenant_id,title,status,alert_ids) VALUES ($1,$2,'test','new','{}')",
+            target, tenant,
+        )
+
+    async def link(target, loser=False):
+        await engine._link_case(tenant, case_id=str(target), canonical=[] if loser else [alert],
+                                deduplicated=[alert] if loser else [])
+
+    await link(first)
+    await link(first)
+    for loser in (True, False):
+        with pytest.raises(CaseClientError):
+            await link(second, loser)
+    await pool.execute("UPDATE aisoc_cases SET status='closed' WHERE id=$1", first)
+    with pytest.raises(CaseClientError):
+        await link(first)
+    assert await pool.fetchval("SELECT case_id FROM alerts WHERE id=$1", alert) == first
+    assert await pool.fetchval("SELECT alert_ids FROM aisoc_cases WHERE id=$1", first) == [alert]
+    assert await pool.fetchval("SELECT alert_ids FROM aisoc_cases WHERE id=$1", second) == []
+    assert not await engine._claim(tenant, 10)
