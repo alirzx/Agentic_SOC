@@ -13,7 +13,7 @@ BEGIN
         RAISE EXCEPTION 'Select a dedicated non-owner Agents writer';
     END IF;
     EXECUTE format('GRANT SELECT,INSERT,UPDATE(execution,knowledge,owner,generation,lease_until,
-        next_attempt,attempts,checks,failures,context_digest,observed_at,dispatched_at,
+        next_attempt,case_roots,attempts,checks,failures,context_digest,observed_at,dispatched_at,
         execution_deadline,finished_at,reason) ON public.investigation_intents TO %I',worker);
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.investigation_due_tenant() TO %I',worker);
 END $$;

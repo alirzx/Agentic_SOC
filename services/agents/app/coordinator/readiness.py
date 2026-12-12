@@ -44,6 +44,13 @@ async def subjects(conn, row):
     if row["subject_kind"] == "case":
         members = await conn.fetch(CASE_SEEDS, tenant, subject, min(2, Limits().max_case_seeds))
         seeds = [m["id"] for m in members if m["id"]]
+        if row["execution"] == "checking":
+            from .queue import FENCE, keys
+
+            # Register before reading deliveries. A concurrent signal either
+            # becomes visible below or increments wake after this transaction.
+            if not await conn.fetchval("UPDATE investigation_intents SET case_roots=$5" + FENCE + " RETURNING id", *keys(row), seeds):
+                raise Denied
     else:
         seeds = [subject]
     # Do not place the full connector payload or a user's arbitrary request in the queue.

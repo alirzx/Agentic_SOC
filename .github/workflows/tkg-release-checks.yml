@@ -77,7 +77,7 @@ jobs:
         working-directory: services/agents
         run: |
           poetry install --no-root
-          poetry run pytest -q tests/test_triage_lease.py
+          poetry run pytest -q tests/test_triage_lease.py tests/test_coordinator.py
       - name: Validate native Fusion alert identity and outbox concurrency
         working-directory: services/fusion
         run: |
@@ -159,7 +159,7 @@ jobs:
       - run: bash -n scripts/server55_soc_build.sh
       - run: python -m py_compile scripts/qualify_tkg_compose.py
       - run: docker compose version
-      - run: python -m pytest -q tests/test_server55_production_arguments.py -k 'not cross_repository'
+      - run: python -m pytest -q tests/test_server55_production_arguments.py tests/test_tkg_receipt_latency.py -k 'not cross_repository'
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

@@ -492,3 +492,52 @@ def test_coordinator_configuration():
         Policy(coordinator_enabled=True, reassessment_enabled=True)
     with pytest.raises(ValueError):
         Policy(lease_seconds=30, heartbeat_seconds=15)
+
+
+@pytest.mark.asyncio
+async def test_case_root_wakes_only_once_for_duplicate_receipt(fixture, monkeypatch):
+    pool, tenant, alert, _ = fixture
+    actor, case, binding, kb, source, connector, receipt = [uuid4() for _ in range(7)]
+    await pool.execute(
+        """INSERT INTO users(id,tenant_id,email,username,hashed_password)
+        VALUES($1,$2,$3,$4,'disabled')""",
+        actor,
+        tenant,
+        str(actor) + "@fixture.invalid",
+        str(actor),
+    )
+    await pool.execute("INSERT INTO workspace_memberships(user_id,tenant_id) VALUES($1,$2)", actor, tenant)
+    await pool.execute("INSERT INTO connectors(id,tenant_id,name,connector_type) VALUES($1,$2,'fixture','splunk')", connector, tenant)
+    await pool.execute("INSERT INTO aisoc_cases(id,tenant_id,title) VALUES($1,$2,'fixture')", case, tenant)
+    await pool.execute("UPDATE alerts SET connector_id=$1,case_id=$2 WHERE id=$3", connector, case, alert)
+    await pool.execute(
+        """INSERT INTO workspace_tkg_bindings
+       (id,tenant_id,instance,kb_id,source_id,tkg_tenant,source_system,source_instance,connector_id,enabled)
+       VALUES($1,$2,'test',$3,$4,'blue','splunk',$5,$6,true)""",
+        binding,
+        tenant,
+        kb,
+        source,
+        str(tenant),
+        connector,
+    )
+    req = signed(monkeypatch, tenant, actor, "case", case)
+    await manual.launch(req, str(tenant), "case", str(case))
+    policy = Policy()
+    row = await queue.claim(pool, policy, tenant)
+    _, _, roots = await runtime.snapshot(pool, row)
+    assert roots[0]["alert_id"] == alert
+    await pool.execute(
+        """INSERT INTO tkg_alert_deliveries
+       (tenant_id,alert_row_id,binding_id,kb_id,source_id,state,receipt_id)
+       VALUES($1,$2,$3,$4,$5,'bound',$6)""",
+        tenant,
+        alert,
+        binding,
+        kb,
+        source,
+        receipt,
+    )
+    await pool.execute("UPDATE tkg_alert_deliveries SET state='bound' WHERE tenant_id=$1", tenant)
+    await queue.release(pool, row, "waiting", "pending", "pending", policy)
+    assert (await queue.claim(pool, policy, tenant))["wake"] == 1

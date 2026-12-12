@@ -243,7 +243,8 @@ async def start():
          AND has_table_privilege('investigation_intents','SELECT')
          AND has_table_privilege('investigation_intents','INSERT')
          AND has_column_privilege('investigation_intents','execution','UPDATE')
+         AND has_column_privilege('investigation_intents','case_roots','UPDATE')
          AND NOT has_column_privilege('investigation_intents','actor_id','UPDATE')
          AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls))"""):
-        raise ValueError("Coordinator requires migrations 106 and 107 and writer grants")
+        raise ValueError("Coordinator requires migrations 106–108 and writer grants")
     return [asyncio.create_task(loop(pool, policy)) for _ in range(policy.workers)]

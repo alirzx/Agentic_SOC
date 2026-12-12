@@ -28,3 +28,13 @@ def test_invalid_or_incomplete_waves_fail_closed():
                  [row, dict(trace(), captured_at=float("nan"))]):
         with pytest.raises(ValueError):
             summarize(rows, 2)
+
+
+def test_coordinator_stages_overlap_and_missing_measurements():
+    row = dict(trace(), requested_at=102, observed_at=106, dispatched_at=107, finished_at=112)
+    result = summarize([row], 1)
+    assert result["knowledge_wait"]["p99"] == 4
+    assert result["queue"]["p99"] == result["execution"]["p99"] == 5
+    assert result["end_to_end"]["p99"] == 12
+    assert result["reconciliation_lag"]["p99"] == 1
+    assert result["triage"]["status"] == "UNKNOWN"

@@ -17,6 +17,12 @@ STAGES = {
     "semantic": ("admitted_at", "semantic_ready_at"),
     "receiver_binding": ("admitted_at", "receipt_bound_at"),
     "binding": ("captured_at", "receipt_bound_at"),
+    "reconciliation_lag": ("receipt_bound_at", "soc_reconciled_at"),
+    "triage": ("captured_at", "verdict_at"),
+    "knowledge_wait": ("requested_at", "observed_at"),
+    "queue": ("requested_at", "dispatched_at"),
+    "execution": ("dispatched_at", "finished_at"),
+    "end_to_end": ("captured_at", "finished_at"),
     "convergence": ("captured_at", "soc_reconciled_at"),
 }
 
