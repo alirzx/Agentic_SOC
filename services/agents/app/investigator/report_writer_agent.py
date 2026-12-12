@@ -33,7 +33,7 @@ from .prompt_sanitizer import (
     sanitize_iterable_of_strings,
     sanitize_text,
 )
-from .state import AuditEntry, InvestigatorState, StepKind
+from .state import AuditEntry, InvestigatorState, StepKind, _may_store_plaintext_llm_audit
 from .tools import sha256_of
 
 logger = structlog.get_logger()
@@ -178,7 +178,6 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
     logger.info("report_writer.start", case_id=state.case_id)
 
     model = resolve_model_alias("report")
-    llm = make_chat_model("report", temperature=0, max_tokens=investigation_settings().report_output_tokens)
 
     context = _build_context(state)
     from app.integrations.tkg.recon import history_prompt
@@ -207,6 +206,7 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
 
     t_llm = time.monotonic()
     try:
+        llm = make_chat_model("report", temperature=0, max_tokens=investigation_settings().report_output_tokens)
         response = await safe_ainvoke(llm, messages)
         if (getattr(response, "response_metadata", None) or {}).get("finish_reason") in {"length", "max_tokens"}:
             state.log(StepKind.ERROR, "ReportWriterAgent", "report_completion_limit")
@@ -219,7 +219,7 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
 
         latency_ms = int((time.monotonic() - t_llm) * 1000)
         tokens = 0
-        if hasattr(response, "response_metadata"):
+        if getattr(response, "response_metadata", None):
             tokens = response.response_metadata.get("token_usage", {}).get("total_tokens", 0) or 0
         # The shared safe LLM boundary records the provider call exactly once.
         call_record = last_llm_call_record()
@@ -261,6 +261,13 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
         )
         state.report_md_fa = ""
 
+    if not (state.report_md_fa or "").strip():
+        from .persian_report import _fallback_persian
+
+        state.report_md_fa = _fallback_persian(state.case_id, state.report_md)
+    # Apply the same citation filter and deterministic confidence matrix after translation.
+    state.report_md_fa = validate_and_repair_report(state.report_md_fa, state).report_md
+
     state.report_html = combine_bilingual_html(
         case_id=state.case_id,
         english_md=state.report_md,
@@ -295,8 +302,8 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
                 "report_hash_fa": report_hash_fa or None,
                 "report_chars": len(state.report_md or ""),
                 "report_chars_fa": len(state.report_md_fa or ""),
-                "report_preview": preview,
-                "report_preview_fa": preview_fa or None,
+                **({"report_preview": preview, "report_preview_fa": preview_fa or None}
+                   if _may_store_plaintext_llm_audit() else {}),
                 "report_format": "markdown",
                 "report_languages": ["en", "fa"] if state.report_md_fa else ["en"],
                 "claim_validation": {

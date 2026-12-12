@@ -83,3 +83,16 @@ allowances after reserving the assessment. Only three recent rejection codes
 from eight observations can enter the extra memory field. The model boundary
 still enforces limits. Local planner, prompt lock and four synthetic benchmark
 selections passed 51 tests. No live model accuracy measurement.
+
+## Investigator output
+
+Report generation now handles provider construction failure and validates
+both artifacts against the same evidence inventory, including the fallback.
+The deterministic confidence matrix remains in English in both artifacts.
+Readable ledger prompts, responses and previews require explicit non-production
+opt-in. The production guard overrides that opt-in. Full reports remain in
+their access-controlled artifact path. Synthetic Agents selection 199 passed,
+one broker skip. Use TKG_TEST_CHAIN_DSN for lease fixtures and leave DATABASE_URL
+unset for unit tests. Setting the global URL also enabled persistence for a
+fictional unresolved tenant, which correctly failed its foreign key. This is
+not evidence of recovery for unresolved real tenants.

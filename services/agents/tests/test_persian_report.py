@@ -39,3 +39,31 @@ def test_write_persian_soc_report_tolerates_none_token_cap(monkeypatch) -> None:
     )
     assert "گزارش رخداد امنیتی SOC" in md
     assert "case-1" in md
+
+
+def test_report_preserves_evidence_filters_and_private_ledger(monkeypatch):
+    from app.investigator import report_writer_agent as writer
+    from app.investigator.state import InvestigatorState
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    bogus = "00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002"
+
+    async def translation(**kwargs):
+        return "مورد آزمایشی " + bogus
+
+    monkeypatch.setenv("AISOC_LEDGER_STORE_LLM_CONTENT", "0")
+    monkeypatch.setenv("AISOC_LLM_PRIVACY_REQUIRED", "0")
+    monkeypatch.setattr(writer, "make_chat_model", unavailable)
+    monkeypatch.setattr(writer, "write_persian_soc_report", translation)
+    result = asyncio.run(writer.run_report_writer(InvestigatorState(case_id="synthetic").to_dict()))
+    en, fa = result["report_md"], result["report_md_fa"]
+    marker = "## Evidence-to-Claim Validation"
+    assert marker in en and en.split(marker)[1] == fa.split(marker)[1]
+    assert bogus not in fa and "مورد آزمایشی" in fa
+    entry = result["audit_log"][-1]["metadata"]
+    assert entry["report_hash_fa"] and "report_preview_fa" not in entry and "report_preview" not in entry
+    payloads = [step["metadata"]["payload_logged"] for step in result["audit_log"]
+                if "payload_logged" in step["metadata"]]
+    assert payloads == [False]
