@@ -166,3 +166,55 @@ async def test_concurrent_posts_share_alert_and_one_outbox_then_preserve_next_oc
                 for table in ("alert_occurrences", "tkg_alert_deliveries", "alerts", "workspace_tkg_bindings", "connectors"):
                     await conn.execute(f"DELETE FROM {table} WHERE tenant_id=$1", tid)
                 await conn.execute("DELETE FROM tenants WHERE id=$1", tid)
+
+
+@pytest.mark.asyncio
+async def test_reviewed_pre104_row_keeps_its_id_and_suppresses_duplicate_work(monkeypatch):
+    import asyncio
+    import os
+
+    import asyncpg
+
+    from app.core.config import settings
+    from app.models.alert import FusedAlert, FusionDecision
+    from app.services.alert_sink import AlertSink
+    from app.services.legacy_content import review
+    from app.services.promoter import promote_normalized_event
+
+    dsn = os.getenv("TKG_TEST_CHAIN_DSN")
+    if not dsn:
+        pytest.skip("requires migrated disposable database")
+    source = synthetic_alert()
+    tid, cid = source.tenant_id, source.connector_id
+    raw = source.raw_event
+    raw["finding"].update(rule_id="fixture", desc="Synthetic observation")
+    raw["metadata"]["product"] = {"name": "Splunk"}
+    alert = promote_normalized_event({"connector_type": "splunk", "ocsf_event": raw})
+    identity = canonical_content(alert)
+    old_id = uuid4()
+    sink = AlertSink(dsn)
+    async with asyncpg.create_pool(dsn, min_size=1, max_size=3) as pool:
+        sink._pool = pool
+        await pool.execute("INSERT INTO tenants(id,name,slug) VALUES($1,'Legacy fixture',$2)", tid, str(tid))
+        await pool.execute("INSERT INTO connectors(id,tenant_id,name,connector_type) VALUES($1,$2,'Fixture','splunk')", cid, tid)
+        monkeypatch.setattr(settings, "alert_content_dedup_mode", "off")
+        fused = FusedAlert(id=old_id, tenant_id=tid, fusion_decision=FusionDecision.NEW_ALERT, alert=alert)
+        assert (await sink.persist(fused)).persisted
+        async with pool.acquire() as conn:
+            assert await review(conn, tid, uuid4(), old_id) is None
+            assert await review(conn, tid, cid, old_id) == identity
+            assert await conn.fetchval("SELECT canonical_content_version FROM alerts WHERE id=$1", old_id) is None
+            with pytest.raises(ValueError):
+                await review(conn, tid, cid, old_id, "stale")
+            await review(conn, tid, cid, old_id, identity.digest)
+        monkeypatch.setattr(settings, "alert_content_dedup_mode", "enforce")
+        fused.id = identity.alert_id
+        replay = await sink.persist(fused, content=identity)
+        assert replay.alert_id == str(old_id) and replay.triage_eligible is False
+        alert.raw_event["raw_data"]["raw_event"]["notable_id"] = "later"
+        later = canonical_content(alert)
+        assert later.digest == identity.digest and later.occurrence_key != identity.occurrence_key
+        results = await asyncio.gather(*(sink.persist(fused, content=later) for _ in range(5)))
+        assert all(r.alert_id == str(old_id) and r.triage_eligible is False for r in results)
+        assert await pool.fetchval("SELECT count(*) FROM alerts WHERE tenant_id=$1", tid) == 1
+        assert await pool.fetchval("SELECT occurrence_count FROM alerts WHERE id=$1", old_id) == 2

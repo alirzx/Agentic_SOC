@@ -26,3 +26,23 @@ the skipped fixture, 164 Agents tests passed including real single-node
 Kafka 7.5.0 malformed input → durable DLQ → partition offset 1, SIEM, Persian
 fallback, privacy, ledger, prompt integrity and stage ordering. This covers
 neither provider translation fidelity nor a broker cluster failover.
+
+## WP-38–46 historical compatibility
+
+Only connector-normalized Splunk envelopes are eligible. Manual API submissions,
+windowed detections and unreviewed sources retain their separate identities.
+From services/fusion against a disposable migrated fixture, run
+`python -m app.services.legacy_content --tenant UUID --connector UUID --alert UUID`.
+The default transaction is read-only. Require reconstructed promotion, matching
+source fingerprint, prior processing and operator review of the returned digest
+before considering the same command with `--approve-digest DIGEST`. Scope by
+tenant and connector. Pause rollout on missing proof, multiple candidates,
+changed evidence, incomplete historical triage or unresolved deliveries. The
+command verifies identity only. It cannot certify prior downstream success.
+Index approved rows before enabling enforcement. Keep production off.
+Revert to off to ignore mapping metadata without losing occurrences.
+No historical ID, dedup hash, frozen payload or Case membership is rewritten.
+The first historical occurrence is counted already. New occurrences stay in
+SOC. A later TKG propagation contract must page by durable occurrence ID,
+bind tenant, connector and canonical receipt, and append event time and source
+references without replacing the original document. That contract is pending.

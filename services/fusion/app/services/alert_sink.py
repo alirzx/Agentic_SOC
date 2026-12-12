@@ -33,6 +33,7 @@ import structlog
 from app.core.config import settings
 from app.models.alert import FusedAlert
 from app.services.content_identity import VERSION, ContentIdentity
+from app.services.legacy_content import lock_digest
 
 logger = structlog.get_logger()
 
@@ -317,19 +318,35 @@ class AlertSink:
             # The existing unique alert row ID and tenant/dedup hash arbitrate
             # competing inserts. The caller publishes only after this commits.
             await conn.execute("SELECT set_config('app.current_tenant_id',$1,true)", str(alert.tenant_id))
-            row = await conn.fetchrow(_INSERT_SQL, *params)
-            if row is not None:
+            # Reviewed pre-104 identities retain the original UUID, source hash,
+            # verdict and outbox. Shadow candidates alone never authorize reuse.
+            await lock_digest(conn, identity.digest)
+            legacy = await conn.fetch(
+                """SELECT id,canonical_origin_occurrence FROM alerts
+                   WHERE tenant_id=$1 AND connector_id=$2 AND canonical_content_candidate=$3
+                     AND canonical_content_version=$4 AND canonical_origin_occurrence IS NOT NULL
+                     AND connector_type='splunk' AND NOT is_merged
+                   LIMIT 2 FOR UPDATE""",
+                alert.tenant_id, alert.connector_id, identity.digest, VERSION,
+            )
+            if len(legacy) > 1:
+                return PersistResult(PersistOutcome.FAILED)
+            target = legacy[0]["id"] if legacy else fused.id
+            row = None if legacy else await conn.fetchrow(_INSERT_SQL, *params)
+            if legacy:
+                primary = legacy[0]["canonical_origin_occurrence"]
+            elif row is not None:
                 await conn.execute(
                     """UPDATE alerts SET canonical_content_version=$3,canonical_origin_occurrence=$4
                        WHERE tenant_id=$1 AND id=$2""",
-                    alert.tenant_id, fused.id, VERSION, identity.occurrence_key,
+                    alert.tenant_id, target, VERSION, identity.occurrence_key,
                 )
                 primary = identity.occurrence_key
             else:
                 primary = await conn.fetchval(
                     """SELECT canonical_origin_occurrence FROM alerts
                        WHERE tenant_id=$1 AND id=$2 AND dedup_hash=$3 AND canonical_content_version=$4""",
-                    alert.tenant_id, fused.id, identity.digest, VERSION,
+                    alert.tenant_id, target, identity.digest, VERSION,
                 )
                 if primary is None:
                     return PersistResult(PersistOutcome.FAILED)
@@ -338,7 +355,7 @@ class AlertSink:
                    tenant_id,alert_id,occurrence_key,source_event_ids,event_time,seen_at,occurrence_meta)
                    VALUES ($1,$2,$3,$4::jsonb,$5,COALESCE($5,now()),$6::jsonb)
                    ON CONFLICT (tenant_id,alert_id,occurrence_key) WHERE occurrence_key IS NOT NULL DO NOTHING""",
-                alert.tenant_id, fused.id, identity.occurrence_key,
+                alert.tenant_id, target, identity.occurrence_key,
                 json.dumps(alert.source_event_ids), identity.event_time,
                 json.dumps({"fingerprint_version": VERSION}),
             )
@@ -348,10 +365,10 @@ class AlertSink:
                        last_seen=GREATEST(last_seen,$3::timestamptz),
                        occurrence_count=occurrence_count+$4::integer
                        WHERE tenant_id=$1 AND id=$2""",
-                    alert.tenant_id, fused.id, identity.event_time, int(row is None),
+                    alert.tenant_id, target, identity.event_time, int(row is None and identity.occurrence_key != primary),
                 )
         outcome = PersistOutcome.INSERTED if row is not None else PersistOutcome.DUPLICATE
-        return PersistResult(outcome, str(fused.id), identity.occurrence_key == primary)
+        return PersistResult(outcome, str(target), not legacy and identity.occurrence_key == primary)
 
     async def _bump_persist_failed(self, connector_id, tenant_id) -> None:
         """Increment fusion_persist_failed on the connector row — fail-soft."""
