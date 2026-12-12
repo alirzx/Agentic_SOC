@@ -505,6 +505,7 @@ async def persist_auto_triage(
     alert_summary: str,
     raw_alert: dict[str, Any] | None,
     tier: str,
+    coordinate: bool = False,
     verdict: str,
     confidence: float,
     rationale: str,
@@ -659,6 +660,10 @@ async def persist_auto_triage(
                         auto_closed,
                         funnel_stage,
                     )
+                if coordinate and alert_uuid is not None:
+                    from app.coordinator.intents import Policy, from_verdict
+
+                    await from_verdict(conn, tenant_id, run_id, alert_uuid, Policy())
         logger.info(
             "ledger.auto_triage_persisted",
             run_id=str(run_id),

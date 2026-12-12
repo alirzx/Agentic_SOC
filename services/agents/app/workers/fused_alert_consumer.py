@@ -707,9 +707,13 @@ class FusedAlertTriageWorker:
         # Phase 2 — unified provisional risk (does not authorize Case/response).
         self._attach_unified_risk(state, message=message, confidence=float(confidence or 0.0))
 
+        from app.coordinator.intents import Policy
+
+        coordinated = Policy().coordinator_enabled
         _METRICS["triaged"] += 1
         await self._record(
             state,
+            coordinate=coordinated and _escalation_enabled() and tenant_resolution_error is None,
             tier=tier,
             verdict=verdict,
             confidence=confidence,
@@ -763,7 +767,8 @@ class FusedAlertTriageWorker:
                 else:
                     await self._set_funnel_stage(state, INVESTIGATING)
                     if tenant_resolution_error is None:
-                        await self._maybe_escalate(state)
+                        if not coordinated:
+                            await self._maybe_escalate(state)
                     else:
                         logger.warning(
                             "auto_triage_worker.escalation_skipped",
@@ -1084,6 +1089,7 @@ class FusedAlertTriageWorker:
         *,
         tier: str,
         verdict: Any,
+        coordinate: bool = False,
         confidence: float,
         tokens: int = 0,
         cost_usd: float = 0.0,
@@ -1110,6 +1116,7 @@ class FusedAlertTriageWorker:
             for a in state.proposed_actions
         ]
         persisted = await ledger_module.persist_auto_triage(
+            coordinate=coordinate,
             run_id=state.run_id,
             alert_id=(state.raw_alert or {}).get("id"),
             tenant_ref=str(state.tenant_id),
@@ -1128,7 +1135,7 @@ class FusedAlertTriageWorker:
             model_version=model_version,
         )
 
-        if ledger_module.triage_owner.get() is not None and not persisted:
+        if (coordinate or ledger_module.triage_owner.get() is not None) and not persisted:
             raise CanonicalTriagePending("canonical_verdict_not_persisted")
 
         # === Phase 2: Create Runbook Task for needs_review ===
