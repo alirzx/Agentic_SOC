@@ -260,6 +260,7 @@ class Session:
         self.examined = self.memory.examined
         self.candidates = self.memory.candidates
         self.objectives = self.memory.objectives
+        self.exploration_deadline: float | None = None
         self.model_budget = ModelBudget(limits)
         self.calls = self.requests = self.used_bytes = 0
         self.depth = self.memory.depth

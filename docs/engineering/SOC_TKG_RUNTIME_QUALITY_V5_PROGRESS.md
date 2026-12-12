@@ -77,3 +77,9 @@ The HTTP 500 workflow retains its separate eligibility checks. HTTP 422 stays
 outside automatic recovery. The new database_pool_timeout response is retriable.
 No historical attribution is possible for the 46, 3 or 116 reported cases
 without scoped record evidence. No production recovery was attempted.
+
+Planner prompt v5 carries the remaining exploration time, token and call
+allowances after reserving the assessment. Only three recent rejection codes
+from eight observations can enter the extra memory field. The model boundary
+still enforces limits. Local planner, prompt lock and four synthetic benchmark
+selections passed 51 tests. No live model accuracy measurement.

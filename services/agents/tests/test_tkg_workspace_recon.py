@@ -575,3 +575,18 @@ def test_rule_anchor_is_available_without_iocs_and_case_authority_is_in_prompt()
     )
     assert '"authorized_case_root":true' in packed
     assert "Omit surrounding prose" in packed
+
+
+def test_planner_capacity_reserves_assessment_and_excludes_rejected_payload():
+    limits = Limits()
+    session = Session(None, None, uid(1), uid(2), uid(3), [], limits)
+    session.exploration_deadline = 2.5
+    session.model_budget.provider_calls = limits.max_llm_calls - 1
+    session.model_budget.tokens = limits.max_model_tokens
+    session.evidence.extend([{"status": "unauthorized_seed", "data": "private"}] * 5)
+    session.evidence.append({"status": "private"})
+    assert recon.planner_state(session, 2.0) == {
+        "planner_budget": {"calls": 0, "tokens": 0, "milliseconds": 500},
+        "recent_rejections": ["unauthorized_seed"] * 3,
+    }
+    assert recon.planner_state(session, 3.0)["planner_budget"]["milliseconds"] == 0

@@ -228,7 +228,7 @@ def pack_context(metadata, observations, budget, *, selected=None):
     state = {key: sanitize_value(metadata[key]) for key in core if key in metadata}
     packed = {"state": state, "evidence": [], "omitted": len(observations), "omitted_state_fields": 0}
     # Reserve the structural fields; add optional metadata one field at a time.
-    for key in ("objectives", "seeds", "alert", "queries_completed", "retryable_queries"):
+    for key in ("planner_budget", "recent_rejections", "objectives", "seeds", "alert", "queries_completed", "retryable_queries"):
         if key in metadata:
             state[key] = sanitize_value(metadata[key], max_field_len=1000)
             if len(render(packed).encode()) > budget:
@@ -326,6 +326,22 @@ def validate_historical_claims(value, history):
     return accepted
 
 
+def planner_state(session, now):
+    """Expose conservative capacity without including query text or provider data."""
+    limits = session.limits
+    remaining = {
+        "calls": max(0, limits.max_llm_calls - session.model_budget.provider_calls - 1),
+        "tokens": max(0, limits.max_model_tokens - session.model_budget.tokens
+                      - limits.assessment_reserved_input - limits.assessment_tokens),
+    }
+    if session.exploration_deadline is not None:
+        remaining["milliseconds"] = max(0, int((session.exploration_deadline - now) * 1000))
+    rejected = [item["status"] for item in session.evidence[-8:]
+                if item.get("status") in ("visited_or_depth_limit", "unverified_entity",
+                                          "unauthorized_seed", "no_source_binding")]
+    return {"planner_budget": remaining, "recent_rejections": rejected[-3:]}
+
+
 async def choose(state, session):
     limits = session.limits
     schemas = {name: schema.model_json_schema() for name, schema in SCHEMAS.items()}
@@ -340,7 +356,8 @@ async def choose(state, session):
         "system", "planner", "tool_guide", "evidence_policy", "case_investigation"
     )) + "\nTool argument schemas:\n" + json.dumps(schemas, separators=(",", ":"))
     content = pack_context(
-        {"alert": state.alert_summary[:1000], "seeds": session.seed_metadata or list(session.seeds),
+        {**planner_state(session, asyncio.get_running_loop().time()),
+         "alert": state.alert_summary[:1000], "seeds": session.seed_metadata or list(session.seeds),
          "examined": sorted(session.examined), "authorized_case_root": bool(session.case_bindings), "tool_calls_left": limits.max_tool_calls - session.calls,
          "requests_left": limits.max_transport_requests - session.requests, "objectives": session.objectives,
          "last_planner_error": repair,
@@ -613,6 +630,7 @@ async def reason(state, session, registry, assess, planner=choose):
                 try:
                     async with asyncio.timeout(min(limits.planner_timeout_seconds, max(0, deadline - clock.time() - reserve))):
                         await activity("planner_started")
+                        session.exploration_deadline = deadline - reserve
                         step = parse_planner_step(await planner(state, session))
                         await activity("planner_completed")
                     if step.action != "call_tool":
