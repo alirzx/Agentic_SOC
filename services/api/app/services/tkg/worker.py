@@ -97,6 +97,8 @@ async def request_json(http, method, url, token, data=None, *, timeout=15, recei
                 if isinstance(conflict, dict):
                     if reply.status_code == 503:
                         marker = conflict.get("code")
+                        if marker == "database_pool_timeout":
+                            raise DeliveryError(marker, transient=True)
                         if isinstance(marker, str) and marker in NORMALIZER_SYSTEM_CODES | NORMALIZER_DATA_CODES:
                             raise DeliveryError(marker, transient=marker in NORMALIZER_SYSTEM_CODES)
                         raise DeliveryError("http_503", transient=True)

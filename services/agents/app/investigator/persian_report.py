@@ -68,7 +68,7 @@ _PERSIAN_SYSTEM_PROMPT = """تو ReportWriterAgent فارسی مرکز عملی�
 
 def _fallback_persian(case_id: str, english_md: str) -> str:
     """Deterministic FA shell when the LLM is unavailable."""
-    snippet = (english_md or "").strip()
+    snippet = (english_md or "").partition("\n## Evidence-to-Claim Validation")[0].strip()
     if len(snippet) > 1800:
         snippet = snippet[:1800] + "\n…"
     return f"""# گزارش رخداد امنیتی SOC

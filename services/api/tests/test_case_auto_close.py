@@ -55,3 +55,9 @@ def test_eligible_stale_cases_closes_old_new_and_spares_fresh_active() -> None:
     ]
     got = {r["id"] for r in eligible_stale_cases(rows, now=now, days=7)}
     assert got == {"1", "4", "6", "7"}
+
+
+def test_recent_analyst_update_protects_new_case():
+    now = datetime.now(UTC)
+    row = dict(status="new", opened_at=now - timedelta(days=30), updated_at=now)
+    assert not eligible_stale_cases([row], now=now, days=7)

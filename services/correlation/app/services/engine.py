@@ -859,8 +859,17 @@ class CorrelationEngine:
     ) -> None:
         """Write case membership back onto the alerts (single transaction)."""
         async def _transaction_body(conn) -> None:
+            # The API may have returned before a competing assignment or closure.
+            # Serialize membership changes and fail the whole stale handoff.
+            target = await conn.fetchval(
+                """SELECT id FROM aisoc_cases WHERE tenant_id=$1 AND id=$2
+                   AND status NOT IN ('closed','resolved') FOR UPDATE""",
+                tenant_id, uuid.UUID(str(case_id)),
+            )
+            if target is None or set(canonical).intersection(deduplicated):
+                raise CaseClientError("inactive Case or conflicting membership")
             if canonical:
-                await conn.execute(
+                linked = await conn.execute(
                     """
                     UPDATE alerts
                        SET case_id = $3,
@@ -879,24 +888,30 @@ class CorrelationEngine:
                            status = CASE WHEN status IN ('new', 'triaging') THEN 'in_progress' ELSE status END,
                            updated_at = now()
                      WHERE tenant_id = $1 AND id = ANY($2::uuid[])
+                       AND (case_id IS NULL OR case_id = $3)
+                       AND correlation_state IS DISTINCT FROM 'deduplicated_into_case'
                     """,
                     tenant_id,
                     list(canonical),
                     uuid.UUID(str(case_id)),
                 )
+                if linked != f"UPDATE {len(set(canonical))}":
+                    raise CaseClientError("canonical ownership changed")
             if deduplicated:
                 # Dedup losers stay out of case membership but are marked as
                 # consumed by this campaign so they are never re-processed.
-                await conn.execute(
+                consumed = await conn.execute(
                     """
                     UPDATE alerts
                        SET correlation_state = 'deduplicated_into_case',
                            updated_at = now()
-                     WHERE tenant_id = $1 AND id = ANY($2::uuid[])
+                     WHERE tenant_id = $1 AND id = ANY($2::uuid[]) AND case_id IS NULL
                     """,
                     tenant_id,
                     list(deduplicated),
                 )
+                if consumed != f"UPDATE {len(set(deduplicated))}":
+                    raise CaseClientError("duplicate ownership changed")
 
             # ``aisoc_cases.alert_ids`` is the console's fast list; ownership
             # lives on ``alerts.case_id``. The API can only stamp the ids it
@@ -931,6 +946,7 @@ class CorrelationEngine:
                 canonical_count=len(canonical),
                 dedup_count=len(deduplicated),
             )
+            raise CaseClientError("Case membership transaction failed")
 
     # ── main entry point ──────────────────────────────────────────────────
     async def run_once(self, tenant_id: uuid.UUID | str) -> CycleResult:

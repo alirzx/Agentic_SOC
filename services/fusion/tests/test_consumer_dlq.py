@@ -4,7 +4,7 @@ Before Phase 5 the consumer logged a warning and dropped a malformed message —
 silent data loss. These tests drive ``FusionWorker._process_message`` directly
 (no Kafka) with an in-memory DLQ and prove: a valid event is processed and the
 DLQ stays empty; every poison shape is captured in the DLQ with a reason; and a
-DLQ that itself fails does not crash the consumer.
+failed DLQ write leaves the source record unacknowledged.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import pytest
 from app.core.config import settings
 from app.models.alert import FusionDecision
 from app.services.dlq import InMemoryDLQ
-from app.workers.consumer import FusionWorker
+from app.workers.consumer import FusionDeliveryError, FusionWorker
 
 pytestmark = pytest.mark.asyncio
 
@@ -59,7 +59,7 @@ async def test_valid_event_is_processed_and_not_dead_lettered():
     await worker._process_message(_valid_raw_event(), topic=RAW_EVENTS)  # noqa: SLF001
     assert dlq.records == []
     worker._engine.process.assert_awaited_once()  # noqa: SLF001
-    worker._producer.send.assert_awaited_once()  # noqa: SLF001
+    worker._producer.send_and_wait.assert_awaited_once()  # noqa: SLF001
 
 
 async def test_missing_ocsf_event_is_dead_lettered_not_dropped():
@@ -98,7 +98,7 @@ async def test_invalid_raw_alert_is_dead_lettered_not_silently_dropped():
     worker._engine.process.assert_not_awaited()  # noqa: SLF001
 
 
-async def test_dead_letter_never_crashes_the_consumer_when_sink_fails():
+async def test_dead_letter_sink_failure_leaves_the_message_unacknowledged():
     class ExplodingDLQ:
         async def record(self, dead_letter):  # noqa: ANN001, ARG002
             raise RuntimeError("dlq sink down")
@@ -106,5 +106,26 @@ async def test_dead_letter_never_crashes_the_consumer_when_sink_fails():
     engine = SimpleNamespace(process=AsyncMock())
     worker = FusionWorker(engine=engine, sink=None, dlq=ExplodingDLQ())
     worker._producer = AsyncMock()  # noqa: SLF001
-    # Poison message + failing DLQ: must return cleanly, not raise.
-    await worker._process_message({"tenant_id": TENANT}, topic=RAW_EVENTS)  # noqa: SLF001
+    with pytest.raises(FusionDeliveryError, match="dead_letter_unavailable"):
+        await worker._process_message({"tenant_id": TENANT}, topic=RAW_EVENTS)  # noqa: SLF001
+
+
+async def test_offset_is_not_committed_past_incomplete_delivery():
+    from aiokafka import TopicPartition
+
+    worker, _ = _worker_with_dlq()
+
+    class Batch:
+        commit = AsyncMock()
+
+        async def __aiter__(self):
+            for offset in range(3):
+                yield SimpleNamespace(value={"offset": offset}, topic="raw", partition=1, offset=offset)
+
+    worker._consumer = Batch()
+    worker._running = True
+    worker._process_message = AsyncMock(side_effect=[None, RuntimeError("interrupted")])
+    with pytest.raises(FusionDeliveryError):
+        await worker._consume_loop()
+    worker._consumer.commit.assert_awaited_once_with({TopicPartition("raw", 1): 1})
+    assert worker._process_message.await_count == 2

@@ -153,7 +153,9 @@ async def test_real_kafka_acknowledges_poison_before_committing(monkeypatch):
     worker = FusedAlertTriageWorker(bootstrap_servers=bootstrap, topic=topic, group_id=group)
     worker._dlq_topic = dlq
 
-    async with AIOKafkaAdminClient(bootstrap_servers=bootstrap) as admin:
+    admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap)
+    try:
+        await admin.start()
         await admin.create_topics([NewTopic(name, 1, 1) for name in (topic, dlq)])
         try:
             async with AIOKafkaProducer(bootstrap_servers=bootstrap, acks="all") as producer:
@@ -173,6 +175,8 @@ async def test_real_kafka_acknowledges_poison_before_committing(monkeypatch):
                     await task
         finally:
             await admin.delete_topics([topic, dlq])
+    finally:
+        await admin.close()
 
 
 # ── state mapping ─────────────────────────────────────────────────────────────
@@ -436,3 +440,25 @@ class _FakeGovernor:
 
     def check(self, tenant_id, fingerprint):  # noqa: ANN001, ARG002
         return self._decision
+
+
+@pytest.mark.asyncio
+async def test_canonical_replay_reuses_durable_verdict_without_provider(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    worker = _worker()
+    conn = SimpleNamespace(transaction=MagicMock(return_value=AsyncMock()))
+    pool = SimpleNamespace(acquire=MagicMock(return_value=AsyncMock()))
+    pool.acquire.return_value.__aenter__.return_value = conn
+    monkeypatch.setattr(worker_mod.ledger_module, "get_pool", AsyncMock(return_value=pool))
+    lock = AsyncMock(return_value=True)
+    monkeypatch.setattr(worker_mod.ledger_module, "lock_canonical_triage", lock)
+    provider = AsyncMock(side_effect=AssertionError("provider must not run"))
+    monkeypatch.setattr(worker, "_triage", provider)
+    result = await worker.triage({"canonical_content_version": "splunk-content-v1",
+                                  "alert_row_id": "00000000-0000-0000-0000-000000000001",
+                                  "tenant_id": "00000000-0000-0000-0000-000000000002"})
+    assert result["reason"] == "canonical_verdict_already_persisted"
+    lock.assert_awaited_once()
+    provider.assert_not_awaited()

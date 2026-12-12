@@ -553,3 +553,40 @@ async def test_case_root_rechecks_revision_before_remote_lookup(binding):
     result = await session.execute("resolve_entity", {"case_root": True})
     assert result[0]["status"] == "case_revision_incomplete"
     session.post.assert_not_awaited()
+
+
+def test_planner_accepts_provider_text_blocks_and_single_json_fence():
+    step = recon.parse_planner_step([
+        {"type": "text", "text": "```json\n"},
+        {"type": "text", "text": '{"action":"call_tool","tool":"get_timeline","arguments":{}}\n```'},
+    ])
+    assert step.action == "call_tool" and step.tool == "get_timeline"
+    with pytest.raises(ValueError):
+        recon.parse_planner_step([{"type": "tool_call", "text": '{"action":"conclude"}'}])
+
+
+def test_rule_anchor_is_available_without_iocs_and_case_authority_is_in_prompt():
+    from types import SimpleNamespace
+    state = SimpleNamespace(alert_summary="Synthetic telemetry gap", raw_alert={"rule_name": "Delayed heartbeat detector"})
+    assert recon.history_search_anchor(state) == "Delayed heartbeat detector"
+    packed = recon.pack_context(
+        {"authorized_case_root": True, "last_planner_error": recon.REPAIR_HINTS["malformed_json"]},
+        [], 1500,
+    )
+    assert '"authorized_case_root":true' in packed
+    assert "Omit surrounding prose" in packed
+
+
+def test_planner_capacity_reserves_assessment_and_excludes_rejected_payload():
+    limits = Limits()
+    session = Session(None, None, uid(1), uid(2), uid(3), [], limits)
+    session.exploration_deadline = 2.5
+    session.model_budget.provider_calls = limits.max_llm_calls - 1
+    session.model_budget.tokens = limits.max_model_tokens
+    session.evidence.extend([{"status": "unauthorized_seed", "data": "private"}] * 5)
+    session.evidence.append({"status": "private"})
+    assert recon.planner_state(session, 2.0) == {
+        "planner_budget": {"calls": 0, "tokens": 0, "milliseconds": 500},
+        "recent_rejections": ["unauthorized_seed"] * 3,
+    }
+    assert recon.planner_state(session, 3.0)["planner_budget"]["milliseconds"] == 0

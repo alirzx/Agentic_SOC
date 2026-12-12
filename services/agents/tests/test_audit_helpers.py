@@ -61,7 +61,8 @@ def test_stable_hash_is_deterministic_across_dict_orderings() -> None:
     assert _stable_hash(a) != _stable_hash({"alpha": 2})
 
 
-def test_log_llm_prompt_records_hash_and_metadata() -> None:
+def test_log_llm_prompt_records_hash_and_metadata(monkeypatch) -> None:
+    monkeypatch.setenv("AISOC_LEDGER_STORE_LLM_CONTENT", "1")
     state = _make_state()
     prompt = "Classify this alert: brute-force on user@example.com"
     h = state.log_llm_prompt(agent="recon", prompt=prompt, model="gpt-4o-mini", purpose="recon-extract")
@@ -76,7 +77,8 @@ def test_log_llm_prompt_records_hash_and_metadata() -> None:
     assert entry.metadata["prompt"].startswith("Classify this alert")
 
 
-def test_log_llm_prompt_handles_message_lists() -> None:
+def test_log_llm_prompt_handles_message_lists(monkeypatch) -> None:
+    monkeypatch.setenv("AISOC_LEDGER_STORE_LLM_CONTENT", "1")
     state = _make_state()
     messages = [
         {"role": "system", "content": "you are a SOC analyst"},

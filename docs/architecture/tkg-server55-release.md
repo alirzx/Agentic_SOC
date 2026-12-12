@@ -65,3 +65,30 @@ Exercise SOC sign-in and workspace switching, binding rotation or revocation in 
 ## G. Rollback
 
 If an acceptance gate fails, disable affected feature flags and pause writers. Keep receipts, queued snapshots and frozen payloads intact. Check prior image compatibility with migrations 099 and 100 before reverting any worker. For example, an older worker would apply the legacy projection to a versioned pending snapshot that has no frozen payload yet. A compatible runtime must drain those rows, or the coordinated restore procedure must account for them. Reconciliation must keep polling existing accepted receipts. Restore matched backups only under the approved recovery plan and verify the recovery point, both KBs and all selected scopes before reopening ingestion.
+
+### Projection V3 upgrade
+
+Migration 103 selects V3 for newly enqueued automatic alerts. V3 retains the original reviewed source fields ahead of the curated mirror and keeps observed, source and destination host roles separate. Generic host and risk object columns do not establish an endpoint role. Explicit backfill retains its historical behavior. Previously frozen bytes, receipt identities and checksums are preserved.
+
+Pause submission while migrating and replacing workers. A retained worker understands versions 1 and 2 only. Before rolling a worker back, stop the new producer and drain or hold every unfrozen V3 row. Preserve the migration ledger and data.
+
+### Historical 500 and 422 delivery diagnostics
+
+Run the existing recovery CLI with explicit workspace, binding and delivery IDs. Add `--diagnose` for read-only correlation. The report records SOC delivery state, projection version, frozen hash and allowlisted TKG receipt status. It checks the receipt with the diagnostics credential. When there is no local receipt, the immutable bytes are sent to the authenticated read-only Preview with receipt lookup. The response is scoped to the bound source. An absent receipt only describes the current receiver. For a confirmed receipt, the TKG administrator can use the existing receipt diagnostics endpoint to check document version, readiness and job failure code.
+
+```bash
+python -m app.services.tkg.recovery --diagnose --workspace "$WORKSPACE_ID" \
+  --binding "$BINDING_ID" --delivery "$DELIVERY_ID"
+```
+
+Retain the diagnosis per delivery. For confirmed historical Preview outages, use the existing dry-run and then explicitly approved apply workflow. For an existing accepted receipt, confirm reconciliation. For 422, inspect the sanitized class and route and reproduce with a fixture before considering a corrected, separately versioned revision. Preserve the original frozen bytes and exclude 422 from the HTTP 500 recovery selection. Preserve 382 historical bound deliveries. The 49 reported failures are a historical inventory and each cause still needs evidence.
+
+### Content identity rollout
+
+Migration 104 adds prospective observation metadata. Apply it before enabling `AISOC_ALERT_CONTENT_DEDUP_MODE` on Fusion. The default `off` retains legacy behavior. In `shadow`, new eligible legacy alert rows keep a candidate digest. Run `scripts/ops/audit_alert_content_shadow.sql` with an explicitly authorized workspace and connector, then examine representative duplicate and false-merge candidates. The audit covers the last 30 days of captured candidate rows and does not infer a fingerprint for older rows.
+
+`enforce` applies to eligible connector-normalized Splunk observations with an authoritative connector, schema, detection rule, attributable evidence and a source event identifier or source clock. The versioned digest retains directional entities, content, schema and nested evidence timestamps and hashes. Known transport fields are ignored at their explicit paths. A different digest creates a separate alert. Independent observations of the same digest are kept as occurrences in the canonical row's transaction. Replays of the same occurrence do not increment its count. The first occurrence is eligible for Auto-triage publication again after interrupted Kafka delivery. Agents serializes the run and checks the existing durable verdict before any repeat model invocation. The TKG alert insert trigger runs once per canonical row. The TKG source receipt preserves its pending, bound or quarantined state on exact replay.
+
+Roll out Fusion and Agents together once 104 has been applied. Observe the legacy comparison in shadow before separately approving enforce mode. The fused topic is keyed by canonical alert ID. Fusion waits for the broker acknowledgement and commits only the successful source partition offset. In enforce mode this path leaves legacy inline correlation to the downstream correlation service. Provider outcomes lost before verdict persistence remain ambiguous. The Case handoff after completed verdict persistence and TKG propagation of later occurrence detail still require separate qualification.
+
+Return Fusion to shadow or off to disable enforcement. Preserve rows, occurrences and frozen deliveries already emitted. During a mixed-mode rollback, the historical fingerprint may differ from the enforced content fingerprint. Avoid replaying an unverified historical Kafka range across that boundary.

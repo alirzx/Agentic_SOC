@@ -115,7 +115,7 @@ def reviewed_observations(original):
     return observations
 
 
-def curated_alert_field_observations(payload):
+def curated_alert_field_observations(payload, *, role_aware=False):
     """Fill gaps from Splunk notable result columns kept under llm_payload.alert_fields.
 
     OCSF wrapping often drops result-row ``src`` / ``dest_ip`` from the vendor
@@ -132,6 +132,16 @@ def curated_alert_field_observations(payload):
     dst = reviewed_values((fields.get("dest_ip"), fields.get("dst_ip")), source_address)
     if dst is not None:
         observations["dst_ip"] = dst
+    if role_aware:
+        for role, aliases in (
+            ("host", ("observed_host",)),
+            ("src_host", ("src_host", "src")),
+            ("dst_host", ("dst_host", "dest_nt_host", "dest")),
+        ):
+            value = reviewed_values((fields.get(key) for key in aliases), source_host)
+            if value is not None:
+                observations[role] = value
+        return observations
     host = reviewed_values(
         (fields.get("dest_nt_host"), fields.get("observed_host"), fields.get("host"), fields.get("dest")),
         source_host,
@@ -188,7 +198,8 @@ def freeze(snapshot, binding):
     ids = [v for v in event_ids if isinstance(v, str) and v.strip()]
     if not any(isinstance(v, str) and v.strip() for v in [notable, finding.get("uid"), *ids]):
         raise RecordError("missing_source_identity")
-    reviewed = snapshot.get('producer_projection_version') == 2
+    version_number = snapshot.get('producer_projection_version')
+    reviewed = version_number in (2, 3)
     occurrence = payload.get("event_time") or payload.get("alert_time") or original.get("_time") or original.get("event_time")
     version = original.get("source_updated_at") or original.get("updated_at") or payload.get("source_updated_at")
     times = {}
@@ -213,7 +224,7 @@ def freeze(snapshot, binding):
         payload["alert_time"] = first_source_time(payload["alert_time"]) if reviewed else source_time(payload["alert_time"])
     rule = snapshot.get("rule_id") or original.get("detection_id")
     observations = reviewed_observations(original) if reviewed else {"src_ip": original.get("src_ip")}
-    for field, value in curated_alert_field_observations(payload).items():
+    for field, value in curated_alert_field_observations(payload, role_aware=version_number == 3).items():
         if observations.get(field) is None:
             observations[field] = value
     if not any(

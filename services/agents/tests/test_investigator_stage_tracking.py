@@ -12,7 +12,7 @@ import pytest
 from app.api import investigation_run_store as store
 from app.core.cost_telemetry import CostTracker, current_cost_tracker
 from app.core.investigation_settings import InvestigationSettings
-from app.investigator import orchestrator
+from app.investigator import orchestrator, siem_agent
 from app.investigator.state import InvestigatorState
 
 
@@ -53,6 +53,16 @@ def install_stages(monkeypatch, document_key, observed, *, error=None):
 
         return execute
 
+    async def propose(state, _catalogue):
+        assert str(state.run_id) == document_key
+        document = await store.get_run(document_key)
+        observed.append(("siem_investigate", document["stage"]))
+        return {"searches": [], "summary": "Synthetic SIEM result"}
+
+    monkeypatch.setattr("app.integrations.splunk.inventory.load_inventory", AsyncMock(return_value=None))
+    monkeypatch.setattr(siem_agent, "_propose_searches", propose)
+    monkeypatch.setattr(siem_agent, "_fallback_searches", lambda *_: [])
+    monkeypatch.setattr(siem_agent, "_execute_search", AsyncMock(side_effect=AssertionError("Unexpected search")))
     for name in ("recon", "forensic", "responder", "report"):
         method = "run_report_writer" if name == "report" else "run_" + name
         monkeypatch.setattr(orchestrator, method, fake_stage(name))
@@ -60,7 +70,7 @@ def install_stages(monkeypatch, document_key, observed, *, error=None):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_four_stages_once_and_ledger_finalizes_once(graph_fixture, monkeypatch, streaming):
+async def test_investigation_stages_once_and_ledger_finalizes_once(graph_fixture, monkeypatch, streaming):
     tenant, run_id = graph_fixture
     observed = []
     install_stages(monkeypatch, str(run_id), observed)
@@ -78,13 +88,17 @@ async def test_four_stages_once_and_ledger_finalizes_once(graph_fixture, monkeyp
     else:
         final = await runner.run(**kwargs)
         assert final.status == "completed"
-    assert observed == [(stage, stage) for stage in ("recon", "forensic", "responder", "report")]
+    assert observed == [(stage, stage) for stage in ("recon", "siem_investigate", "forensic", "responder", "report")]
     orchestrator.ledger.complete_run.assert_awaited_once()
     result = orchestrator.ledger.complete_run.await_args.kwargs
     assert result["run_id"] == run_id and result["tenant_id"] == tenant
     assert (result["total_tokens"], result["model_used"], result["status"]) == (600, "fixture", "completed")
     assert result["total_cost_usd"] > 0
-    assert (await store.get_run(str(run_id)))["pivot"] == {"related_count": 2}
+    run = await store.get_run(str(run_id))
+    assert run["pivot"] == {"related_count": 2}
+    assert [e["event_type"] for e in run["activity"] if e["stage"] == "siem_investigate"] == [
+        "stage_started", "stage_completed",
+    ]
 
 
 @pytest.mark.asyncio
@@ -112,7 +126,7 @@ async def test_stage_failure_deadlines_and_cancellation_do_not_skip_finalization
     ))
     if mode == "cancel":
         async with asyncio.timeout(2):
-            while len(observed) < 2:
+            while len(observed) < 3:
                 await asyncio.sleep(0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -126,7 +140,7 @@ async def test_stage_failure_deadlines_and_cancellation_do_not_skip_finalization
     orchestrator.ledger.complete_run.assert_awaited_once()
     assert (result["status"], result["error"]) == (outcome, error)
     if mode != "run_deadline":
-        assert observed == [("recon", "recon"), ("forensic", "forensic")]
+        assert observed == [(stage, stage) for stage in ("recon", "siem_investigate", "forensic")]
         assert result["total_tokens"] == 300
     assert not orchestrator._active_runs
 

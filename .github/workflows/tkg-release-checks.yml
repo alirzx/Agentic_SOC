@@ -2,7 +2,7 @@ name: SOC TKG release checks
 
 on:
   push:
-    branches: [main, feat/soc-derived-knowledge-v1, feat/unified-tkg-access-v1, fix/tkg-release-polish-v1, fix/server55-soc-integration-hardening]
+    branches: [main, feat/soc-derived-knowledge-v1, feat/unified-tkg-access-v1, fix/tkg-release-polish-v1, fix/server55-soc-integration-hardening, fix/soc-tkg-runtime-quality-v1]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -69,9 +69,20 @@ jobs:
           poetry run pytest -q
           tests/api/v1/test_tkg_graph.py tests/api/v1/test_tkg_knowledge.py tests/api/v1/test_tkg_polishing.py tests/api/v1/test_tkg_derived.py
           tests/api/v1/test_tkg_outbox.py tests/api/v1/test_tkg_sync.py tests/api/v1/test_tkg_recovery.py
+          tests/test_case_auto_close.py tests/test_case_auto_close_postgres.py tests/test_copilot_digest_context.py
           tests/test_investigation_run_summary.py tests/test_cases_tenant_isolation.py
           tests/test_investigation_cost_scope.py tests/test_agents_investigation_proxy_contract.py
           tests/test_run_migrations_retry.py
+      - name: Verify canonical triage ownership on a single connection
+        working-directory: services/agents
+        run: |
+          poetry install --no-root
+          poetry run pytest -q tests/test_triage_lease.py
+      - name: Validate native Fusion alert identity and outbox concurrency
+        working-directory: services/fusion
+        run: |
+          poetry install --no-root
+          poetry run pytest -q tests/test_content_identity.py tests/test_consumer_dlq.py
 
   python-services:
     runs-on: ubuntu-latest

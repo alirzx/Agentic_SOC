@@ -44,20 +44,9 @@ def _may_store_plaintext_llm_audit() -> bool:
     )
     if prod:
         return False
-    if os.getenv("AISOC_LEDGER_STORE_LLM_CONTENT", "0").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }:
-        return True
-    required = os.getenv("AISOC_LLM_PRIVACY_REQUIRED", "0").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.getenv("AISOC_LEDGER_STORE_LLM_CONTENT", "0").strip().lower() in {
+        "1", "true", "yes", "on",
     }
-    return not required
 
 
 def _clip_ledger_value(value: Any, *, max_chars: int = 16_000) -> Any:

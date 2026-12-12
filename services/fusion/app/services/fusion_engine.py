@@ -150,7 +150,7 @@ class FusionEngine:
         # chain. The scorer is pure / stateless so we instantiate a default.
         self._confidence_scorer = confidence_scorer or ConfidenceScorer()
 
-    async def process(self, alert: RawAlert) -> FusedAlert:
+    async def process(self, alert: RawAlert, *, durable_content: bool = False) -> FusedAlert:
         """
         Process a raw alert through the full fusion pipeline.
 
@@ -159,30 +159,12 @@ class FusionEngine:
           2. Correlation: group into an existing or new incident
           3. ML scoring: anomaly_score (Isolation Forest) + priority_score (LightGBM)
         """
-        # --- Step 1: Deduplication ---
-        is_dup, original_id = await self._dedup.is_duplicate(alert)
-        if is_dup:
-            logger.info(
-                "Alert suppressed as duplicate",
-                alert_id=str(alert.id),
-                original_id=original_id,
-            )
-            return FusedAlert(
-                id=alert.id,
-                tenant_id=alert.tenant_id,
-                incident_id=None,
-                fusion_decision=FusionDecision.DUPLICATE,
-                duplicate_of=UUID(original_id) if original_id else None,
-                alert=alert,
-            )
-
-        # SET NX race: if another worker registered first, treat as duplicate.
-        won = await self._dedup.register(alert)
-        if not won:
+        if not durable_content:
+            # --- Step 1: Deduplication ---
             is_dup, original_id = await self._dedup.is_duplicate(alert)
-            if is_dup and original_id:
+            if is_dup:
                 logger.info(
-                    "Alert suppressed as duplicate after NX race",
+                    "Alert suppressed as duplicate",
                     alert_id=str(alert.id),
                     original_id=original_id,
                 )
@@ -191,12 +173,31 @@ class FusionEngine:
                     tenant_id=alert.tenant_id,
                     incident_id=None,
                     fusion_decision=FusionDecision.DUPLICATE,
-                    duplicate_of=UUID(original_id),
+                    duplicate_of=UUID(original_id) if original_id else None,
                     alert=alert,
                 )
 
+            # SET NX race: if another worker registered first, treat as duplicate.
+            won = await self._dedup.register(alert)
+            if not won:
+                is_dup, original_id = await self._dedup.is_duplicate(alert)
+                if is_dup and original_id:
+                    logger.info(
+                        "Alert suppressed as duplicate after NX race",
+                        alert_id=str(alert.id),
+                        original_id=original_id,
+                    )
+                    return FusedAlert(
+                        id=alert.id,
+                        tenant_id=alert.tenant_id,
+                        incident_id=None,
+                        fusion_decision=FusionDecision.DUPLICATE,
+                        duplicate_of=UUID(original_id),
+                        alert=alert,
+                    )
+
         # --- Step 2: Legacy incident correlation (feature-gated) ---
-        if settings.legacy_fusion_correlator_enabled:
+        if settings.legacy_fusion_correlator_enabled and not durable_content:
             correlated, incident = await self._correlator.correlate(alert)
             decision = FusionDecision.CORRELATED if correlated else FusionDecision.NEW_INCIDENT
             incident_id = incident.id
@@ -278,7 +279,7 @@ class FusionEngine:
         # Form/extend the entity's attack chain so related alerts collapse into
         # one ordered incident narrative as they arrive. Additive: a failure
         # never blocks the alert.
-        if self._chain_grouper is not None:
+        if self._chain_grouper is not None and not durable_content:
             try:
                 assignment = await self._chain_grouper.assign(alert)
                 if assignment is not None:
@@ -292,7 +293,7 @@ class FusionEngine:
         # never block the alert pipeline — RBA is additive signal, not
         # the primary correlation path.
         top_promotion: EntityRiskRecord | None = None
-        if self._entity_risk is not None and self._entity_risk.enabled:
+        if self._entity_risk is not None and self._entity_risk.enabled and not durable_content:
             try:
                 promotions = await self._entity_risk.observe(alert)
                 if promotions:

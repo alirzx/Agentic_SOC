@@ -32,6 +32,8 @@ import structlog
 
 from app.core.config import settings
 from app.models.alert import FusedAlert
+from app.services.content_identity import VERSION, ContentIdentity
+from app.services.legacy_content import lock_digest
 
 logger = structlog.get_logger()
 
@@ -55,6 +57,7 @@ class PersistResult:
 
     outcome: PersistOutcome
     alert_id: str | None = None
+    triage_eligible: bool | None = None
 
     @property
     def persisted(self) -> bool:
@@ -98,14 +101,14 @@ WHERE NOT EXISTS (
         dedup_hash = $11::text OR (dedup_hash = $26::text AND connector_id = $18)
     )
 )
-ON CONFLICT (id) DO NOTHING
+ON CONFLICT DO NOTHING
 RETURNING id
 """
 # Two idempotency guards, complementary (issue #568):
 #   * WHERE NOT EXISTS (tenant_id, dedup_hash) — content dedup; also protects
 #     legacy rows written before ids were deterministic (random id, same hash).
-#   * ON CONFLICT (id) DO NOTHING — exact-replay idempotency on the canonical
-#     deterministic UUID (RawAlert.deterministic_id()).
+#   * ON CONFLICT DO NOTHING — concurrent attempts can hit either the UUID
+#     or the tenant/digest unique index. Verify the scoped row before reuse.
 # NB: $11 (dedup_hash) is cast ::text in BOTH the INSERT target and the WHERE.
 # `dedup_hash` is VARCHAR(64); a varchar/text mismatch makes asyncpg's prepare
 # fail to unify parameter $11 ("inconsistent types deduced"), silently dropping
@@ -174,7 +177,7 @@ class AlertSink:
             await self.start()
         return self._pool
 
-    async def persist(self, fused: FusedAlert) -> PersistResult:
+    async def persist(self, fused: FusedAlert, *, content: ContentIdentity | None = None) -> PersistResult:
         """Insert one fused alert, returning a structured :class:`PersistResult`.
 
         The canonical alert id is ``fused.id`` (deterministic — issue #568), so
@@ -199,7 +202,9 @@ class AlertSink:
         # groups by title in the UI, and this gate hid brand-new Splunk
         # notables behind "Events ingested" while /alerts stayed stale.
         scoped_splunk = alert.connector_type == "splunk" and alert.connector_id is not None
-        legacy_fingerprint = alert.fingerprint(legacy=True) if scoped_splunk else None
+        enforce = content is not None and settings.alert_content_dedup_mode == "enforce"
+        fingerprint = content.digest if enforce else alert.fingerprint()
+        legacy_fingerprint = alert.fingerprint(legacy=True) if scoped_splunk and not enforce else None
         if settings.alert_display_dedup_enabled and not scoped_splunk:
             display_hit = await self.lookup_display_duplicate(
                 alert.tenant_id,
@@ -223,42 +228,55 @@ class AlertSink:
                     title=alert.title[:120],
                 )
                 return PersistResult(PersistOutcome.DUPLICATE, display_hit)
+        params = (
+            fused.id,
+            alert.tenant_id,
+            alert.title[:500],
+            alert.description or None,
+            alert.severity.value,
+            json.dumps(alert.mitre_tactics),
+            json.dumps(alert.mitre_techniques),
+            json.dumps(_iocs(fused)),
+            json.dumps(_entities(fused)),
+            json.dumps(alert.raw_event, default=str),
+            fingerprint,
+            int(round(fused.confidence_score * 100)),
+            fused.confidence_label.value,
+            json.dumps([f.model_dump() for f in fused.confidence_rationale]),
+            fused.narrative,
+            fused.anomaly_score,
+            alert.event_time,
+            alert.connector_id,
+            alert.connector_type,
+            json.dumps(alert.source_event_ids),
+            alert.ocsf_class_uid,
+            alert.rule_id,
+            alert.rule_name,
+            json.dumps(hosts),
+            # Curated LLM evidence payload (migration 061). NULL for
+            # connectors that do not emit one — never an empty JSON
+            # object, which would lie about "payload present".
+            json.dumps(alert.llm_payload, default=str)
+            if alert.llm_payload
+            else None,
+            legacy_fingerprint,
+        )
         try:
             async with pool.acquire() as conn:
-                row = await conn.fetchrow(
-                    _INSERT_SQL,
-                    fused.id,
-                    alert.tenant_id,
-                    alert.title[:500],
-                    alert.description or None,
-                    alert.severity.value,
-                    json.dumps(alert.mitre_tactics),
-                    json.dumps(alert.mitre_techniques),
-                    json.dumps(_iocs(fused)),
-                    json.dumps(_entities(fused)),
-                    json.dumps(alert.raw_event, default=str),
-                    alert.fingerprint(),
-                    int(round(fused.confidence_score * 100)),
-                    fused.confidence_label.value,
-                    json.dumps([f.model_dump() for f in fused.confidence_rationale]),
-                    fused.narrative,
-                    fused.anomaly_score,
-                    alert.event_time,
-                    alert.connector_id,
-                    alert.connector_type,
-                    json.dumps(alert.source_event_ids),
-                    alert.ocsf_class_uid,
-                    alert.rule_id,
-                    alert.rule_name,
-                    json.dumps(hosts),
-                    # Curated LLM evidence payload (migration 061). NULL for
-                    # connectors that do not emit one — never an empty JSON
-                    # object, which would lie about "payload present".
-                    json.dumps(alert.llm_payload, default=str)
-                    if alert.llm_payload
-                    else None,
-                    legacy_fingerprint,
-                )
+                if enforce:
+                    result = await self._persist_content(conn, fused, content, params)
+                else:
+                    row = await conn.fetchrow(_INSERT_SQL, *params)
+                    if content and row:
+                        await conn.execute(
+                            """UPDATE alerts SET canonical_content_candidate=$3
+                               WHERE tenant_id=$1 AND id=$2""",
+                            alert.tenant_id, row["id"], content.digest,
+                        )
+            if enforce:
+                if result.durable:
+                    await self._clear_persist_failed(alert.connector_id, alert.tenant_id)
+                return result
             if row is None:
                 logger.debug("alert_sink.dedup_skip", fingerprint=alert.fingerprint())
                 existing = await self.lookup_dedup(alert.tenant_id, alert.fingerprint())
@@ -293,6 +311,64 @@ class AlertSink:
             )
             await self._bump_persist_failed(alert.connector_id, alert.tenant_id)
             return PersistResult(PersistOutcome.FAILED, None)
+
+    async def _persist_content(self, conn, fused, identity, params):
+        alert = fused.alert
+        async with conn.transaction():
+            # The existing unique alert row ID and tenant/dedup hash arbitrate
+            # competing inserts. The caller publishes only after this commits.
+            await conn.execute("SELECT set_config('app.current_tenant_id',$1,true)", str(alert.tenant_id))
+            # Reviewed pre-104 identities retain the original UUID, source hash,
+            # verdict and outbox. Shadow candidates alone never authorize reuse.
+            await lock_digest(conn, identity.digest)
+            legacy = await conn.fetch(
+                """SELECT id,canonical_origin_occurrence FROM alerts
+                   WHERE tenant_id=$1 AND connector_id=$2 AND canonical_content_candidate=$3
+                     AND canonical_content_version=$4 AND canonical_origin_occurrence IS NOT NULL
+                     AND connector_type='splunk' AND NOT is_merged
+                   LIMIT 2 FOR UPDATE""",
+                alert.tenant_id, alert.connector_id, identity.digest, VERSION,
+            )
+            if len(legacy) > 1:
+                return PersistResult(PersistOutcome.FAILED)
+            target = legacy[0]["id"] if legacy else fused.id
+            row = None if legacy else await conn.fetchrow(_INSERT_SQL, *params)
+            if legacy:
+                primary = legacy[0]["canonical_origin_occurrence"]
+            elif row is not None:
+                await conn.execute(
+                    """UPDATE alerts SET canonical_content_version=$3,canonical_origin_occurrence=$4
+                       WHERE tenant_id=$1 AND id=$2""",
+                    alert.tenant_id, target, VERSION, identity.occurrence_key,
+                )
+                primary = identity.occurrence_key
+            else:
+                primary = await conn.fetchval(
+                    """SELECT canonical_origin_occurrence FROM alerts
+                       WHERE tenant_id=$1 AND id=$2 AND dedup_hash=$3 AND canonical_content_version=$4""",
+                    alert.tenant_id, target, identity.digest, VERSION,
+                )
+                if primary is None:
+                    return PersistResult(PersistOutcome.FAILED)
+            written = await conn.execute(
+                """INSERT INTO alert_occurrences (
+                   tenant_id,alert_id,occurrence_key,source_event_ids,event_time,seen_at,occurrence_meta)
+                   VALUES ($1,$2,$3,$4::jsonb,$5,COALESCE($5,now()),$6::jsonb)
+                   ON CONFLICT (tenant_id,alert_id,occurrence_key) WHERE occurrence_key IS NOT NULL DO NOTHING""",
+                alert.tenant_id, target, identity.occurrence_key,
+                json.dumps(alert.source_event_ids), identity.event_time,
+                json.dumps({"fingerprint_version": VERSION}),
+            )
+            if written == "INSERT 0 1":
+                await conn.execute(
+                    """UPDATE alerts SET first_seen=LEAST(first_seen,$3::timestamptz),
+                       last_seen=GREATEST(last_seen,$3::timestamptz),
+                       occurrence_count=occurrence_count+$4::integer
+                       WHERE tenant_id=$1 AND id=$2""",
+                    alert.tenant_id, target, identity.event_time, int(row is None and identity.occurrence_key != primary),
+                )
+        outcome = PersistOutcome.INSERTED if row is not None else PersistOutcome.DUPLICATE
+        return PersistResult(outcome, str(target), not legacy and identity.occurrence_key == primary)
 
     async def _bump_persist_failed(self, connector_id, tenant_id) -> None:
         """Increment fusion_persist_failed on the connector row — fail-soft."""

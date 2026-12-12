@@ -6,7 +6,7 @@ comment so the console does not accumulate week-old graph campaigns.
 
 Policy
 ------
-* ``new`` / ``triaged`` — close when ``opened_at`` is older than N days.
+* ``new`` / ``triaged`` — close when the latest activity is older than N days.
 * ``investigating`` / ``contained`` — close when ``updated_at`` is older than
   N days (active work is spared while someone is still touching the case).
 * Terminal ``resolved`` / ``closed`` — never touched.
@@ -63,9 +63,8 @@ def eligible_stale_cases(
             continue
         opened = row.get("opened_at")
         updated = row.get("updated_at") or opened
-        if status in _OPEN_IDLE and isinstance(opened, datetime) and opened < cutoff:
-            out.append(row)
-        elif status in _ACTIVE_IDLE and isinstance(updated, datetime) and updated < cutoff:
+        if (status in _OPEN_IDLE + _ACTIVE_IDLE and isinstance(opened, datetime)
+                and isinstance(updated, datetime) and max(opened, updated) < cutoff):
             out.append(row)
     return out
 
@@ -77,13 +76,10 @@ async def _fetch_batch(db: AsyncSession, *, days: int, limit: int) -> list[dict[
             """
             SELECT id, tenant_id, status, title, opened_at, updated_at, tags
               FROM aisoc_cases
-             WHERE status NOT IN ('resolved', 'closed')
-               AND (
-                    (status IN ('new', 'open', 'triaged', 'pending')
-                     AND opened_at < :cutoff)
-                 OR (status IN ('investigating', 'in_progress', 'contained')
-                     AND updated_at < :cutoff)
-               )
+             WHERE tenant_id IS NOT NULL
+               AND status IN ('new','open','triaged','pending','investigating','in_progress','contained')
+               AND greatest(opened_at, updated_at) < :cutoff
+               AND (tags IS NULL OR jsonb_typeof(tags) IN ('object','null'))
              ORDER BY opened_at ASC
              LIMIT :lim
             """
@@ -108,40 +104,47 @@ async def _close_case(
             case_id=str(case_id),
             tenant_id=str(tenant_id),
             status=row.get("status"),
-            title=str(row.get("title") or "")[:120],
             days=days,
         )
         return False
 
-    tags = row.get("tags") if isinstance(row.get("tags"), dict) else {}
     tags = {
-        **tags,
         "auto_closed": True,
         "auto_closed_at": now.isoformat(),
         "auto_closed_reason": f"idle_gt_{days}d",
         "auto_closed_by": "case_auto_close_worker",
     }
 
-    await db.execute(
+    changed = await db.execute(
         text(
             """
             UPDATE aisoc_cases
                SET status = 'closed',
-                   resolved_at = COALESCE(resolved_at, :now),
                    closed_at = :now,
                    updated_at = :now,
-                   tags = CAST(:tags AS jsonb)
+                   tags = COALESCE(NULLIF(tags, 'null'::jsonb), '{}'::jsonb) || CAST(:tags AS jsonb)
              WHERE id = :id
                AND tenant_id = :tenant_id
-               AND status NOT IN ('resolved', 'closed')
+               AND status = :previous
+               AND status IN ('new','open','triaged','pending','investigating','in_progress','contained')
+               AND updated_at = :observed
+               AND greatest(opened_at, updated_at) < :cutoff
+               AND (tags IS NULL OR jsonb_typeof(tags) IN ('object','null'))
+             RETURNING id
             """
         ).bindparams(
             id=case_id,
             tenant_id=tenant_id,
             now=now,
+            previous=row["status"],
+            observed=row["updated_at"],
+            cutoff=now - timedelta(days=max(days, 1)),
             tags=json.dumps(tags),
         )
     )
+    if changed.scalar_one_or_none() is None:
+        await db.rollback()
+        return False
     await db.execute(
         text(
             """
@@ -157,7 +160,7 @@ async def _close_case(
             body=(
                 f"Case auto-closed after {days} day(s) of inactivity "
                 f"(previous status={row.get('status')}). "
-                "Re-open manually if investigation should continue."
+                "Administrative closure only. Security resolution has not been verified."
             ),
             now=now,
         )
