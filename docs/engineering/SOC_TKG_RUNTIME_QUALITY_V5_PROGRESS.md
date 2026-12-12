@@ -1,0 +1,21 @@
+# V5 coordinated release checkpoint • 2026-12-12
+
+The V1 register (WP-01–37, TKG-01–16, INV-01–26) and V3 report (WP-38–61)
+remain the evidence baseline. Only changes below supersede those results.
+All local inputs are synthetic. Production activation and replay remain prohibited.
+
+| Package | Result | Evidence |
+|---|---|---|
+| WP-62 | FIXED_AND_VERIFIED | SOC main cfc1a5a2 → b54484d9 fast-forward locally and on personal. Merge 8cb92587 contains 20b1f395 and all 17 team commits. List with git log --oneline cfc1a5a2..b54484d9. Only test_tkg_outbox.py conflicted. Verify both curated destination and missing destination. TKG main 1f93db78 unchanged, feature 1d1774f8 already contains main. Both safety/runtime-v5-20261212 refs retained locally. |
+| WP-63 | IMPLEMENTED_NOT_FULLY_QUALIFIED | Merged Agents CI selection 141 passed, one real broker test skipped initially. Stage fixtures retain SIEM. |
+| WP-64 | FIXED_AND_VERIFIED | API selection 166 passed on migrations through 104. Concurrent administrative close, renewed activity, late tag merge, dry run, one comment, no fabricated resolution and new → closed derived snapshots verified in test_case_auto_close_postgres.py. |
+| WP-65–67 | IMPLEMENTED_NOT_FULLY_QUALIFIED | Team features retained. Digest and API tests included above. |
+| WP-68–72 | BLOCKED | Runtime, images and paired exact-head CI pending. Retain both branches. |
+
+Demo Compose now defaults AISOC_CASE_AUTO_CLOSE_ENABLED from 1 to 0 and
+AISOC_CASE_AUTO_CLOSE_DRY_RUN from 0 to 1. Explicit environment values still
+override defaults. Check resolved values before recreating API. Keep disabled
+and dry-run for rollout and rollback. Days, interval seconds and batch size
+remain 7, 3600 and 100. Only JSON object or empty tags are eligible.
+AISOC_LEDGER_STORE_LLM_CONTENT defaults from 1 to 0 in Compose. Recreate
+Agents after verifying privacy settings. Preserve independent DLP and TKG paths.

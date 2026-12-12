@@ -280,20 +280,20 @@ class Settings(BaseSettings):
         ),
     )
     CASE_AUTO_CLOSE_DAYS: int = Field(
-        default=7,
+        default=7, ge=1,
         validation_alias=AliasChoices(
             "AISOC_CASE_AUTO_CLOSE_DAYS", "CASE_AUTO_CLOSE_DAYS"
         ),
     )
     CASE_AUTO_CLOSE_INTERVAL_SECONDS: int = Field(
-        default=3600,
+        default=3600, ge=1,
         validation_alias=AliasChoices(
             "AISOC_CASE_AUTO_CLOSE_INTERVAL_SECONDS",
             "CASE_AUTO_CLOSE_INTERVAL_SECONDS",
         ),
     )
     CASE_AUTO_CLOSE_BATCH_SIZE: int = Field(
-        default=100,
+        default=100, ge=1,
         validation_alias=AliasChoices(
             "AISOC_CASE_AUTO_CLOSE_BATCH_SIZE", "CASE_AUTO_CLOSE_BATCH_SIZE"
         ),
