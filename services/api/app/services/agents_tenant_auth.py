@@ -44,3 +44,22 @@ def tkg_grant(tenant_id: uuid.UUID, resource_id: uuid.UUID, *, case: bool = Fals
 
 
 __all__ = ["AgentsTenantAuthError", "signed_tenant_headers"]
+
+
+def investigation_approval(user, kind, subject, nonce=None, immediate=False):
+    """Short-lived delegation for a workspace user already authorized by the endpoint."""
+    import time
+    from fastapi import HTTPException
+
+    if os.getenv("AISOC_INVESTIGATION_COORDINATOR_ENABLED", "").strip().lower() not in ("1", "true", "on", "yes"):
+        return {}
+    if not user.explicit_workspace or user.scopes is not None:
+        raise HTTPException(403, "Select an authenticated user workspace")
+    key = os.environ.get(TENANT_SIGNING_KEY_ENV, "").encode()
+    if len(key) < 32:
+        raise HTTPException(503, "Agents tenant authentication is not configured")
+    mode = "immediate" if immediate else "wait"
+    approval = f"{user.user_id}/{nonce or uuid.uuid4()}/{mode}/{int(time.time())}"
+    message = f"investigation-v1/{user.tenant_id}/{kind}/{subject}/{approval}"
+    signature = hmac.digest(key, message.encode(), "sha256").hex()
+    return {"X-Investigation-Approval": approval + "/" + signature}

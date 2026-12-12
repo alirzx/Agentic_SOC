@@ -275,6 +275,12 @@ async def launch_investigation(
     """Launch a Pillar-1 autonomous investigation for a case."""
     trusted_tenant = trusted_workflow_tenant(request, body.tenant_id)
     tenant_owner = await resolve_tenant_for_llm(trusted_tenant, allow_default=True)
+    from app.coordinator import manual
+
+    winner = await manual.launch(request, tenant_owner, "case", case_id)
+    if winner:
+        stored = await manual.get(request, winner)
+        return InvestigateResponse(run_id=winner, case_id=case_id, status=stored["status"], message="Investigation accepted")
     run_id = str(uuid4())
     document = {
         "run_id": run_id,
@@ -313,7 +319,20 @@ async def launch_investigation(
     )
 
 
-async def _load_run_or_404(run_id: str) -> dict[str, Any]:
+@router.post("/investigations/{run_id}/cancel")
+async def cancel_investigation(run_id: str, request: Request):
+    from app.coordinator.manual import cancel_requested
+
+    return await cancel_requested(request, run_id)
+
+
+async def _load_run_or_404(run_id: str, request=None) -> dict[str, Any]:
+    if request is not None:
+        from app.coordinator import manual
+
+        durable = await manual.get(request, run_id)
+        if durable:
+            return durable
     run = await run_store.get_run(run_id)
     if run and run.get("status") in run_store.TERMINAL_STATES:
         return run
@@ -354,7 +373,7 @@ async def _load_run_or_404(run_id: str) -> dict[str, Any]:
 @router.get("/investigations/{run_id}")
 async def get_investigation(run_id: str, request: Request):
     """Poll investigation status and results."""
-    run = await _load_run_or_404(run_id)
+    run = await _load_run_or_404(run_id, request)
     await require_run_owner(request, run.get("_tenant_owner"))
     slim = {k: v for k, v in run.items() if k not in ("report_md", "report_html", "_tenant_owner")}
     if isinstance(slim.get("recon"), dict):
@@ -365,7 +384,7 @@ async def get_investigation(run_id: str, request: Request):
 @router.get("/investigations/{run_id}/report.md", response_class=PlainTextResponse)
 async def get_report_md(run_id: str, request: Request, lang: str = "en"):
     """Download the Markdown incident report (``lang=en|fa|both``)."""
-    run = await _load_run_or_404(run_id)
+    run = await _load_run_or_404(run_id, request)
     await require_run_owner(request, run.get("_tenant_owner"))
     if run["status"] != "completed":
         raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
@@ -395,7 +414,7 @@ async def generate_report_fa(run_id: str, request: Request):
     from app.investigator.persian_report import write_persian_soc_report
     from app.privacy.context import PrivacyConfigurationError, async_privacy_context
 
-    run = await _load_run_or_404(run_id)
+    run = await _load_run_or_404(run_id, request)
     await require_run_owner(request, run.get("_tenant_owner"))
     if run["status"] != "completed":
         raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
@@ -472,7 +491,7 @@ async def generate_report_fa(run_id: str, request: Request):
 @router.get("/investigations/{run_id}/report.html", response_class=HTMLResponse)
 async def get_report_html(run_id: str, request: Request):
     """Download the HTML incident report."""
-    run = await _load_run_or_404(run_id)
+    run = await _load_run_or_404(run_id, request)
     await require_run_owner(request, run.get("_tenant_owner"))
     if run["status"] != "completed":
         raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
@@ -484,7 +503,7 @@ async def get_report_pdf(run_id: str, request: Request):
     """Download the PDF incident report (rendered from HTML via weasyprint)."""
     from fastapi.responses import Response as FastAPIResponse
 
-    run = await _load_run_or_404(run_id)
+    run = await _load_run_or_404(run_id, request)
     await require_run_owner(request, run.get("_tenant_owner"))
     if run["status"] != "completed":
         raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
@@ -528,7 +547,9 @@ async def stream_investigation(ws: WebSocket, run_id: str):
         await ws.close(code=1008)
         return
     owner = await resolve_tenant_for_llm(authenticated, allow_default=True)
-    run = await run_store.get_run(run_id)
+    from app.coordinator import manual
+
+    run = await manual.get(ws, run_id) or await run_store.get_run(run_id)
     if run is not None:
         if run.get("_tenant_owner") != owner:
             await ws.close(code=1008)
@@ -546,14 +567,14 @@ async def stream_investigation(ws: WebSocket, run_id: str):
         if run is not None:
             seen = 0
             while True:
-                current = await run_store.get_run(run_id) or {}
+                current = await manual.get(ws, run_id) or await run_store.get_run(run_id) or {}
                 audit = current.get("audit_log", [])
                 for entry in audit[seen:]:
                     await ws.send_text(json.dumps({"type": "step", **entry}))
                 seen = len(audit)
 
                 status = current.get("status", "running")
-                if status in ("completed", "failed"):
+                if status in ("completed", "failed", "cancelled"):
                     await ws.send_text(
                         json.dumps(
                             {

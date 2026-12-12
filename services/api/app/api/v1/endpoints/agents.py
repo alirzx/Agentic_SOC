@@ -25,7 +25,7 @@ from app.api.v1.deps import AuthUser, DBSession, require_permission
 from app.api.v1.endpoints.connectors import _fetch_catalog, _safe_log_val
 from app.models.alert import Alert
 from app.models.connector import Connector
-from app.services.agents_tenant_auth import AgentsTenantAuthError, signed_tenant_headers, tkg_grant
+from app.services.agents_tenant_auth import AgentsTenantAuthError, investigation_approval, signed_tenant_headers, tkg_grant
 from app.services.alert_contextual_explanation import (
     build_explanation_record,
     explanation_for_agents,
@@ -45,6 +45,7 @@ _EXPLAIN_TIMEOUT_SECONDS = float(os.getenv("AISOC_ALERT_EXPLAIN_TIMEOUT", "90"))
 
 def _tenant_headers(
     tenant_id: UUID, *, tkg_alert: UUID | None = None, idempotency_key: UUID | None = None,
+    approval: dict[str, str] | None = None,
 ) -> dict[str, str]:
     try:
         headers = signed_tenant_headers(tenant_id)
@@ -52,6 +53,8 @@ def _tenant_headers(
             headers["X-AiSOC-TKG-Grant"] = tkg_grant(tenant_id, tkg_alert)
         if idempotency_key is not None:
             headers["X-Idempotency-Key"] = str(idempotency_key)
+        if approval:
+            headers["X-Investigation-Approval"] = approval["X-Investigation-Approval"]
         return headers
     except AgentsTenantAuthError as exc:
         raise HTTPException(status_code=503, detail="Agents tenant authentication is not configured") from exc
@@ -408,6 +411,7 @@ async def investigate_alert(
     current_user: Annotated[AuthUser, Depends(require_permission("alerts:read"))],
     db: DBSession,
     idempotency_key: Annotated[UUID | None, Header(alias="X-Idempotency-Key")] = None,
+    immediate: Annotated[bool, Header(alias="X-Investigation-Immediate")] = False,
 ) -> AgentInvestigationOut:
     """Run AI Investigation on an alert (Alert Detail → Start AI Investigation)."""
     try:
@@ -426,6 +430,7 @@ async def investigate_alert(
     if alert is None:
         raise HTTPException(status_code=404, detail="Alert not found")
 
+    approval = investigation_approval(current_user, "alert", alert.id, idempotency_key, immediate)
     await db.execute(
         update(Alert)
         .where(Alert.id == alert.id, Alert.tenant_id == current_user.tenant_id)
@@ -436,9 +441,10 @@ async def investigate_alert(
 
     # Ground Investigate in the same Ambient Copilot explanation the operator
     # sees on "Explain this alert" (generate once if missing).
-    alert = await _ensure_contextual_explanation(
-        db, alert, tenant_id=current_user.tenant_id
-    )
+    if not approval:
+        alert = await _ensure_contextual_explanation(
+            db, alert, tenant_id=current_user.tenant_id
+        )
 
     # Tier-2 Runbook step: resolve src/dest IP → 24h related alerts → one Case.
     from app.services.tier2_ip_pivot import run_tier2_investigate_preflight
@@ -482,7 +488,7 @@ async def investigate_alert(
             resp = await client.post(url, json=payload, headers=_tenant_headers(
                 current_user.tenant_id,
                 tkg_alert=alert.id if current_user.explicit_workspace else None,
-                idempotency_key=idempotency_key,
+                idempotency_key=idempotency_key, approval=approval,
             ))
     except httpx.HTTPError as exc:
         logger.exception("agents.investigate.proxy_failed alert_id=%s", alert.id)
@@ -520,7 +526,7 @@ async def get_alert_investigation(
         raise HTTPException(status_code=resp.status_code, detail="Agents investigation status unavailable")
     out = AgentInvestigationOut.model_validate(resp.json())
     # Advance funnel stage once the background run finishes.
-    if out.status in {"completed", "failed"} and out.alertId:
+    if out.status in {"completed", "failed", "cancelled"} and out.alertId:
         from sqlalchemy import update
 
         from app.services.funnel_stages import INVESTIGATING, READY_FOR_JIRA, TRIAGED
@@ -539,7 +545,7 @@ async def get_alert_investigation(
             READY_FOR_JIRA
             if out.status == "completed"
             and (alert.case_id or (alert.disposition or "") in {"true_positive", "escalate", "likely_tp"})
-            else (TRIAGED if out.status == "failed" else INVESTIGATING)
+            else (TRIAGED if out.status in ("failed", "cancelled") else INVESTIGATING)
         )
         await db.execute(
             update(Alert)
@@ -548,3 +554,27 @@ async def get_alert_investigation(
         )
         await db.commit()
     return out
+
+
+@router.post("/investigations/{run_id}/cancel")
+async def cancel_investigation(
+    run_id: UUID,
+    current_user: Annotated[AuthUser, Depends(require_permission("alerts:write"))],
+    db: DBSession,
+) -> dict[str, str]:
+    """Cancel a coordinated workspace run. Require write access to both launch surfaces."""
+    await current_user.require_permission_db("cases:write", db)
+    proof = investigation_approval(current_user, "cancel", run_id)
+    if not proof:
+        raise HTTPException(404, "Coordinator disabled")
+    path = _validate_agents_path(f"/api/v1/investigations/{run_id}/cancel")
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.post(
+                f"{_AGENTS_URL}{path}", headers=_tenant_headers(current_user.tenant_id) | proof
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, "Agents service unavailable") from exc
+    if response.status_code != 200:
+        raise HTTPException(response.status_code, "Cancellation unavailable")
+    return {"run_id": str(run_id), "status": "cancelled"}

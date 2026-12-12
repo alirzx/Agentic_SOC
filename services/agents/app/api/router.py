@@ -92,7 +92,9 @@ async def start_investigation(
 @router.get("/investigations/{run_id}")
 async def get_investigation(run_id: str, request: Request):
     """Get the status and results of an investigation run."""
-    run = _runs.get(run_id)
+    from app.coordinator import manual
+
+    run = await manual.get(request, run_id) or _runs.get(run_id)
     if not run:
         # ``app.main`` historically registered this legacy route before the
         # newer investigator route at the same path. Serve the durable store
