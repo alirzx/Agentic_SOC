@@ -35,6 +35,10 @@ import { buildEntityTimeline } from '@/lib/entityTimeline';
 
 import { MAX_EXPAND_LAYERS } from '@/lib/graphBudget';
 
+import {
+  CorrelationAttackChainTab,
+  buildTimelineChain,
+} from './CorrelationAttackChainTab';
 import { AttackCoverageStrip, ScopeBar } from './CorrelationPanels';
 import { EdgeInspector } from './EdgeInspector';
 
@@ -76,7 +80,7 @@ export interface CorrelationInspectModalProps {
   onToggleObservationMode?: (mode: 'node' | 'edge') => void;
 }
 
-type Tab = 'graph' | 'timeline' | 'observations' | 'alerts' | 'rules';
+type Tab = 'graph' | 'attack-chain' | 'timeline' | 'observations' | 'alerts' | 'rules';
 
 const ENTITY_KINDS: Array<{ key: keyof CandidateDetail['entities']; kind: string }> = [
   { key: 'hosts', kind: 'host' },
@@ -686,8 +690,14 @@ export function CorrelationInspectModal({
     setFocusId(`${kind}:${value}`);
   };
 
+  const attackChainCount = useMemo(
+    () => buildTimelineChain(timeline, observations).length,
+    [timeline, observations],
+  );
+
   const tabs: Array<{ id: Tab; label: string; count?: number }> = [
     { id: 'graph', label: 'Graph', count: displayGraph?.nodes.length },
+    { id: 'attack-chain', label: 'Attack chain', count: attackChainCount },
     { id: 'timeline', label: 'Timeline', count: timeline.length },
     { id: 'observations', label: 'Observations', count: observations.length },
     { id: 'alerts', label: 'Alerts', count: candidate?.alert_count },
@@ -1392,6 +1402,14 @@ export function CorrelationInspectModal({
             ) : (
               <div className="min-h-0 flex-1 overflow-hidden">
                 {activeTab === 'graph' && graphPanel}
+
+                {activeTab === 'attack-chain' && (
+                  <CorrelationAttackChainTab
+                    caseId={caseId}
+                    timeline={timeline}
+                    observations={observations}
+                  />
+                )}
 
                 {activeTab === 'timeline' && (
                   <div className="h-full overflow-y-auto px-5 py-4">

@@ -37,6 +37,7 @@ def test_boundary_audit_has_no_payload(monkeypatch):
 
 def test_production_ledger_never_retains_prompt_or_response(monkeypatch):
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("AISOC_LEDGER_STORE_LLM_CONTENT", "1")
     state = InvestigatorState(case_id="synthetic")
     sample = "EXAMPLE\\alice at dc01.corp.example"
     digest = state.log_llm_prompt("ReconAgent", [{"role": "user", "content": sample}])
@@ -46,3 +47,19 @@ def test_production_ledger_never_retains_prompt_or_response(monkeypatch):
     assert second.metadata["payload_logged"] is False
     assert sample not in str(first.metadata)
     assert sample not in str(second.metadata)
+
+
+def test_ledger_content_opt_in_stores_prompt_when_privacy_required(monkeypatch):
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("AISOC_ENV", raising=False)
+    monkeypatch.setenv("AISOC_LLM_PRIVACY_REQUIRED", "1")
+    monkeypatch.setenv("AISOC_LEDGER_STORE_LLM_CONTENT", "1")
+    state = InvestigatorState(case_id="synthetic")
+    sample = "user alice@corp.example failed MFA"
+    digest = state.log_llm_prompt("ReconAgent", sample, purpose="recon")
+    state.log_llm_response("ReconAgent", "IOC ip:1.2.3.4", prompt_hash=digest)
+    first, second = state.audit_log
+    assert first.metadata.get("prompt") == sample
+    assert second.metadata.get("response") == "IOC ip:1.2.3.4"
+    assert first.input_hash
+    assert second.output_hash

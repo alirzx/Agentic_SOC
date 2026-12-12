@@ -7,7 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Arvan AI Gateway cutover.** Direct-provider docs and `.env.example` now use
+  the unified gateway (`OPENAI_BASE_URL=https://<gateway-host>/v1` + Bearer
+  `sk-gw-…` key) instead of the retired per-model URL path token. Default
+  demo/direct pin example is `GPT-6-Luna`.
+- **Copilot as SOC reporting assistant.** Copilot drafts daily / weekly /
+  management briefs. Report intents are grounded with a live tenant digest
+  before the LLM call. Dock and `/copilot` suggested prompts updated.
+- **Decision Timeline readable I/O.** Stage steps now persist `input` /
+  `output` alongside hashes. Non-prod can set `AISOC_LEDGER_STORE_LLM_CONTENT=1`
+  so LLM prompt/response plaintext appears in the ledger UI (production still
+  hash-only).
+- **Copilot Recent chat hydrate.** Clicking a conversation in `/copilot`
+  Recent loads its messages via `GET /conversations/{id}` instead of only
+  switching the selected id.
+- **Copilot monthly SOC reports + RTL.** Persian/Arabic bubbles render RTL.
+  Report intents recognize `ریپورت` / `ماه گذشته` and ground on a 30-day
+  digest + agentic funnel so Copilot writes a real performance report.
+
 ### Added
+
+- **`GET /api/v1/reports/digest/daily`.** Last-24h executive digest in
+  JSON/HTML/PDF (same renderer as weekly).
+- **`AISOC_LEDGER_STORE_LLM_CONTENT`.** Opt-in readable LLM audit for Decision
+  Timeline on non-production deployments.
+- **Case auto-close worker.** Opt-in `AISOC_CASE_AUTO_CLOSE_*` ages idle
+  open cases past N days (default 7) into `closed` with a system comment.
+  Analysts/responders still own active status changes.
+- **Bilingual investigation reports (EN + FA).** ReportWriterAgent writes a
+  structured Persian SOC report (`report_md_fa` artifact) alongside English.
+  Decision Timeline has an EN / فارسی toggle; existing runs can
+  `POST …/report.fa` without re-investigating.
+
 
 - **Soorin TIP feed → Threat Intel + Case Recon IOC match.** The threatintel
   service polls `SOORIN_TIP_URL` every 24h (`X-Api-Key` via `SOORIN_TIP_API_KEY`,
@@ -29,6 +62,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **SiemInvestigateAgent AttributeError on every SPL proposal.** After a
+  successful LLM call the agent treated ``CallRecord`` as a dict
+  (``.get("total_tokens")``), raised ``AttributeError``, discarded the SPL
+  JSON, and logged a false ERROR step. Now reads dataclass fields.
+- **Case Investigate sent empty ``raw_alert`` so SIEM never pivoted.** The API
+  now hydrates linked alert ``alert_fields`` / correlation entity matches into
+  the investigation payload; SiemInvestigateAgent also harvests
+  ``llm_payload.alert_fields`` and ``host:`` / ``user:`` cues from the summary.
 - **Correlation pair-link inspector hid the “why”.** Selecting a CORRELATION
   edge only showed `general:intrusion` + L1/L2/L3 numbers. The inspector now
   explains the catch-all role, prints a Why-linked narrative, attack-path

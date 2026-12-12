@@ -424,6 +424,18 @@ async def fetch_run(run_id: uuid.UUID) -> dict[str, Any] | None:
             )
             if isinstance(report, str) and report.strip():
                 data["report_md"] = report
+            report_fa = await conn.fetchval(
+                """
+                SELECT content
+                  FROM investigation_artifacts
+                 WHERE run_id = $1 AND kind = 'report_md_fa'
+                 ORDER BY created_at DESC
+                 LIMIT 1
+                """,
+                run_id,
+            )
+            if isinstance(report_fa, str) and report_fa.strip():
+                data["report_md_fa"] = report_fa
             return data
     except Exception as exc:  # noqa: BLE001
         logger.warning("ledger.fetch_run_failed", run_id=str(run_id), error=str(exc))

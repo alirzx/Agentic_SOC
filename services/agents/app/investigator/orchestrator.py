@@ -130,7 +130,12 @@ def _safe_node(fn, stage, timeout_field):
                 state.error = category
                 state.completed_at = datetime.now(UTC)
                 state.log(StepKind.ERROR, fn.__name__, category)
-                logger.error("investigation.stage_failed", agent=fn.__name__, error_type=type(exc).__name__)
+                logger.error(
+                    "investigation.stage_failed",
+                    agent=fn.__name__,
+                    error_type=type(exc).__name__,
+                    error=str(exc)[:400],
+                )
                 return state.to_dict()
 
     return wrapper
@@ -296,6 +301,14 @@ class InvestigatorOrchestrator:
                             tenant_id=tenant_uuid,
                             kind="report_md",
                             content=final.report_md,
+                            event_id=report_event_id,
+                        )
+                    if final.report_md_fa:
+                        await ledger.record_artifact(
+                            run_id=run_uuid,
+                            tenant_id=tenant_uuid,
+                            kind="report_md_fa",
+                            content=final.report_md_fa,
                             event_id=report_event_id,
                         )
 
@@ -467,6 +480,14 @@ class InvestigatorOrchestrator:
                         content=last_state.report_md,
                         event_id=report_event_id,
                     )
+                    if last_state.report_md_fa:
+                        await ledger.record_artifact(
+                            run_id=run_uuid,
+                            tenant_id=tenant_uuid,
+                            kind="report_md_fa",
+                            content=last_state.report_md_fa,
+                            event_id=report_event_id,
+                        )
                 if tenant_uuid is not None:
                     await ledger.complete_run(
                         run_id=run_uuid,
@@ -484,6 +505,7 @@ class InvestigatorOrchestrator:
                     "state": {
                         "status": last_state.status,
                         "report_md": last_state.report_md,
+                        "report_md_fa": last_state.report_md_fa,
                         "report_html": last_state.report_html,
                         "recon": last_state.recon.model_dump(mode="json"),
                         "forensic": last_state.forensic.model_dump(mode="json"),

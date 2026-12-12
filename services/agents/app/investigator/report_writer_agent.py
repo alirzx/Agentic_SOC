@@ -28,6 +28,7 @@ from .claim_validation import (
     report_writer_guardrails,
     validate_and_repair_report,
 )
+from .persian_report import combine_bilingual_html, write_persian_soc_report
 from .prompt_sanitizer import (
     sanitize_iterable_of_strings,
     sanitize_text,
@@ -244,27 +245,60 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
     # Deterministic evidence gate between investigation agents and final report.
     validation = validate_and_repair_report(state.report_md or "", state)
     state.report_md = validation.report_md
-    state.report_html = _md_to_html(state.report_md, state.case_id)
+
+    # Second pass: structured Persian SOC report (same evidence, FA layout).
+    try:
+        state.report_md_fa = await write_persian_soc_report(
+            case_id=state.case_id,
+            english_md=state.report_md,
+            context=context,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "report_writer.persian_failed",
+            case_id=state.case_id,
+            error_type=type(exc).__name__,
+        )
+        state.report_md_fa = ""
+
+    state.report_html = combine_bilingual_html(
+        case_id=state.case_id,
+        english_md=state.report_md,
+        persian_md=state.report_md_fa,
+        md_to_html=_md_to_html,
+    )
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     report_hash = sha256_of(state.report_md)
+    report_hash_fa = sha256_of(state.report_md_fa) if state.report_md_fa else ""
     # Keep a short readable preview in the ledger payload so the UI does not
     # show only an opaque hash. Full markdown lives in the report_md artifact
     # (and investigation run report endpoint); report_hash verifies integrity.
     preview = (state.report_md or "").strip()
     if len(preview) > 4000:
         preview = preview[:4000] + "\n\n…(truncated; open full report artifact)…"
+    preview_fa = (state.report_md_fa or "").strip()
+    if len(preview_fa) > 4000:
+        preview_fa = preview_fa[:4000] + "\n\n…(truncated; open full report artifact)…"
     state.log_entry(
         AuditEntry(
             kind=StepKind.REPORT,
             agent="ReportWriterAgent",
-            summary=f"Report written ({len(state.report_md)} chars, hash={report_hash[:12]})",
+            summary=(
+                f"Report written ({len(state.report_md)} chars EN"
+                + (f", {len(state.report_md_fa)} chars FA" if state.report_md_fa else "")
+                + f", hash={report_hash[:12]})"
+            ),
             metadata={
                 "duration_ms": elapsed_ms,
                 "report_hash": report_hash,
+                "report_hash_fa": report_hash_fa or None,
                 "report_chars": len(state.report_md or ""),
+                "report_chars_fa": len(state.report_md_fa or ""),
                 "report_preview": preview,
+                "report_preview_fa": preview_fa or None,
                 "report_format": "markdown",
+                "report_languages": ["en", "fa"] if state.report_md_fa else ["en"],
                 "claim_validation": {
                     "case_model": validation.inventory.case_model,
                     "linked_alert_count": validation.inventory.linked_alert_count,

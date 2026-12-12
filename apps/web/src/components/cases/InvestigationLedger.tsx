@@ -32,6 +32,7 @@ import { clsx } from 'clsx';
 import { format, formatDistanceToNow } from 'date-fns';
 import toast from 'react-hot-toast';
 import {
+  casesApi,
   ledgerApi,
   type LedgerArtifactDetail,
   type LedgerEvent,
@@ -492,7 +493,7 @@ export function InvestigationLedger({
               />
             </Panel>
           ) : (
-            <ExplainPanel runId={resolvedRunId} step={selectedSeq} />
+            <ExplainPanel caseId={caseId} runId={resolvedRunId} step={selectedSeq} />
           )}
         </div>
       </div>
@@ -725,7 +726,15 @@ function TimelineRow({
 
 // ─── Explain panel ────────────────────────────────────────────────────────────
 
-function ExplainPanel({ runId, step }: { runId: string; step: number }) {
+function ExplainPanel({
+  caseId,
+  runId,
+  step,
+}: {
+  caseId: string;
+  runId: string;
+  step: number;
+}) {
   const { data, error, isLoading } = useSWR<LedgerExplain>(
     ['ledger.explain', runId, step],
     () => ledgerApi.explain(runId, step),
@@ -796,7 +805,15 @@ function ExplainPanel({ runId, step }: { runId: string; step: number }) {
         )}
 
         {/* Readable investigation report (resolved from hash / artifact) */}
-        <ReportReadableBlock runId={runId} focus={focus} artifacts={artifacts} />
+        <ReportReadableBlock
+          caseId={caseId}
+          runId={runId}
+          focus={focus}
+          artifacts={artifacts}
+        />
+
+        {/* Operator-readable I/O (prompt/response or stage input/output) */}
+        <ReadableIOBlock payload={focus.payload} />
 
         {/* Cryptographic hashes for replay verification */}
         {(focus.input_hash || focus.output_hash || reportHashOf(focus)) && (
@@ -810,7 +827,7 @@ function ExplainPanel({ runId, step }: { runId: string; step: number }) {
               )}
               {(focus.output_hash || reportHashOf(focus)) && (
                 <HashRow
-                  label="report"
+                  label="output"
                   value={focus.output_hash || reportHashOf(focus) || ''}
                 />
               )}
@@ -821,9 +838,10 @@ function ExplainPanel({ runId, step }: { runId: string; step: number }) {
         {/* Payload — hide opaque hash-only blobs when we already show the report */}
         {focus.payload &&
           Object.keys(focus.payload).length > 0 &&
-          !isHashOnlyReportPayload(focus.payload) && (
+          !isHashOnlyReportPayload(focus.payload) &&
+          !isReadableIOOnlyPayload(focus.payload) && (
           <CollapsibleBlock title="Payload" defaultOpen={false}>
-            <JsonView value={stripReportPreview(focus.payload)} />
+            <JsonView value={stripReadableIOFields(stripReportPreview(focus.payload))} />
           </CollapsibleBlock>
         )}
 
@@ -881,11 +899,117 @@ function stripReportPreview(payload: Record<string, unknown>): Record<string, un
   return rest;
 }
 
+const READABLE_IO_KEYS = [
+  'prompt',
+  'response',
+  'messages',
+  'input',
+  'output',
+] as const;
+
+function isReadableIOOnlyPayload(payload: Record<string, unknown>): boolean {
+  const keys = Object.keys(payload).filter((k) => payload[k] !== undefined && payload[k] !== null);
+  const meta = new Set([
+    'duration_ms',
+    'model',
+    'purpose',
+    'tokens_used',
+    'cost_usd',
+    'prompt_hash',
+    'payload_logged',
+    'message_count',
+    'input_hash',
+    'output_hash',
+    'report_hash',
+    'report_chars',
+    'report_format',
+    'report_preview',
+  ]);
+  const interesting = keys.filter((k) => !meta.has(k));
+  return (
+    interesting.length > 0 &&
+    interesting.every((k) => (READABLE_IO_KEYS as readonly string[]).includes(k))
+  );
+}
+
+function stripReadableIOFields(payload: Record<string, unknown>): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...payload };
+  for (const key of READABLE_IO_KEYS) delete next[key];
+  delete next.input_hash;
+  delete next.output_hash;
+  return next;
+}
+
+function formatReadableValue(value: unknown): string {
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function ReadableIOBlock({ payload }: { payload: Record<string, unknown> | null | undefined }) {
+  if (!payload) return null;
+  const sections: Array<{ title: string; body: string }> = [];
+  if (typeof payload.prompt === 'string' && payload.prompt.trim()) {
+    sections.push({ title: 'LLM prompt', body: payload.prompt });
+  }
+  if (Array.isArray(payload.messages) && payload.messages.length > 0) {
+    sections.push({ title: 'LLM messages', body: formatReadableValue(payload.messages) });
+  }
+  if (typeof payload.response === 'string' && payload.response.trim()) {
+    sections.push({ title: 'LLM response', body: payload.response });
+  }
+  if (payload.input !== undefined && payload.input !== null) {
+    sections.push({ title: 'Step input', body: formatReadableValue(payload.input) });
+  }
+  if (payload.output !== undefined && payload.output !== null) {
+    sections.push({ title: 'Step output', body: formatReadableValue(payload.output) });
+  }
+  if (payload.payload_logged === false && sections.length === 0) {
+    return (
+      <div className="rounded-lg border border-amber-900/40 bg-amber-950/20 p-3 text-[11px] text-amber-200/90">
+        Prompt/response plaintext was not stored for this run (privacy ledger mode).
+        Re-run investigation after enabling <code className="font-mono">AISOC_LEDGER_STORE_LLM_CONTENT=1</code>.
+      </div>
+    );
+  }
+  if (sections.length === 0) return null;
+  return (
+    <div className="space-y-2">
+      {sections.map((section) => (
+        <CollapsibleBlock key={section.title} title={section.title} defaultOpen>
+          <pre className="max-h-[400px] overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-slate-200">
+            {section.body}
+          </pre>
+        </CollapsibleBlock>
+      ))}
+    </div>
+  );
+}
+
 function resolveReportMarkdown(
   focus: LedgerEvent,
   artifacts: LedgerArtifactDetail[],
+  lang: 'en' | 'fa',
 ): { markdown: string; source: 'artifact' | 'preview'; sha256?: string } | null {
   const wantHash = (reportHashOf(focus) || focus.output_hash || '').toLowerCase();
+  if (lang === 'fa') {
+    const faReports = artifacts.filter((a) => a.kind === 'report_md_fa' && !!a.content);
+    if (faReports[0]?.content) {
+      return {
+        markdown: faReports[0].content,
+        source: 'artifact',
+        sha256: faReports[0].sha256,
+      };
+    }
+    const previewFa = focus.payload?.report_preview_fa;
+    if (typeof previewFa === 'string' && previewFa.trim()) {
+      return { markdown: previewFa, source: 'preview' };
+    }
+    return null;
+  }
   const reports = artifacts.filter((a) => a.kind === 'report_md' && !!a.content);
   if (wantHash) {
     const match = reports.find((a) => a.sha256.toLowerCase() === wantHash);
@@ -908,19 +1032,29 @@ function resolveReportMarkdown(
 }
 
 function ReportReadableBlock({
+  caseId,
   runId,
   focus,
   artifacts,
 }: {
+  caseId: string;
   runId: string;
   focus: LedgerEvent;
   artifacts: LedgerArtifactDetail[];
 }) {
   const kind = (focus.kind || '').toLowerCase();
   const wantHash = (reportHashOf(focus) || focus.output_hash || '').toLowerCase();
-  const local = resolveReportMarkdown(focus, artifacts);
+  const [lang, setLang] = useState<'en' | 'fa'>('en');
+  const [faOverride, setFaOverride] = useState<string | null>(null);
+  const [generatingFa, setGeneratingFa] = useState(false);
+  const localEn = resolveReportMarkdown(focus, artifacts, 'en');
+  const localFa = faOverride
+    ? { markdown: faOverride, source: 'artifact' as const }
+    : resolveReportMarkdown(focus, artifacts, 'fa');
+  const local = lang === 'fa' ? localFa : localEn;
   const needsFetch =
-    !local &&
+    lang === 'en' &&
+    !localEn &&
     !!wantHash &&
     (kind === 'report' || kind === 'reporter' || !!reportHashOf(focus));
 
@@ -939,8 +1073,19 @@ function ReportReadableBlock({
     { revalidateOnFocus: false, shouldRetryOnError: false },
   );
 
-  const resolved =
-    local ||
+  const { data: fetchedFa } = useSWR<LedgerArtifactDetail | null>(
+    lang === 'fa' && !localFa ? ['ledger.report_fa', runId] : null,
+    async () => {
+      const list = await ledgerApi.listArtifacts(runId);
+      const hit = list.find((a) => a.kind === 'report_md_fa');
+      if (!hit) return null;
+      return ledgerApi.getArtifact(runId, hit.id);
+    },
+    { revalidateOnFocus: false, shouldRetryOnError: false },
+  );
+
+  const resolvedEn =
+    localEn ||
     (fetched?.content
       ? {
           markdown: fetched.content,
@@ -948,12 +1093,39 @@ function ReportReadableBlock({
           sha256: fetched.sha256,
         }
       : null);
+  const resolvedFa =
+    localFa ||
+    (fetchedFa?.content
+      ? {
+          markdown: fetchedFa.content,
+          source: 'artifact' as const,
+          sha256: fetchedFa.sha256,
+        }
+      : null);
+  const resolved = lang === 'fa' ? resolvedFa : resolvedEn;
 
   const isReportStep =
-    kind === 'report' || kind === 'reporter' || !!reportHashOf(focus) || !!resolved;
+    kind === 'report' || kind === 'reporter' || !!reportHashOf(focus) || !!resolvedEn;
   if (!isReportStep) return null;
 
-  if (isLoading && !resolved) {
+  const handleGenerateFa = async () => {
+    if (!caseId || generatingFa) return;
+    setGeneratingFa(true);
+    try {
+      const result = await casesApi.generateInvestigationReportFa(caseId, runId);
+      if (result.report_md_fa) {
+        setFaOverride(result.report_md_fa);
+        setLang('fa');
+        toast.success('Persian report ready');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Persian report failed');
+    } finally {
+      setGeneratingFa(false);
+    }
+  };
+
+  if (isLoading && !resolvedEn) {
     return (
       <div className="rounded-lg border border-slate-800/60 bg-slate-950/40 p-3">
         <Skeleton className="mb-2 h-4 w-1/4 rounded" />
@@ -962,7 +1134,7 @@ function ReportReadableBlock({
     );
   }
 
-  if (!resolved) {
+  if (!resolvedEn) {
     return (
       <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
         <p className="text-[10px] font-semibold uppercase tracking-wide text-amber-300/90">
@@ -989,18 +1161,65 @@ function ReportReadableBlock({
         <p className="text-[10px] font-semibold uppercase tracking-wide text-teal-300/90">
           Report content
         </p>
+        <div className="flex items-center gap-1 rounded-md border border-slate-700/70 bg-slate-900/60 p-0.5">
+          <button
+            type="button"
+            onClick={() => setLang('en')}
+            className={clsx(
+              'rounded px-2 py-0.5 text-[10px] font-semibold transition-colors',
+              lang === 'en' ? 'bg-teal-500/20 text-teal-200' : 'text-slate-400 hover:text-slate-200',
+            )}
+          >
+            EN
+          </button>
+          <button
+            type="button"
+            onClick={() => setLang('fa')}
+            className={clsx(
+              'rounded px-2 py-0.5 text-[10px] font-semibold transition-colors',
+              lang === 'fa' ? 'bg-teal-500/20 text-teal-200' : 'text-slate-400 hover:text-slate-200',
+            )}
+          >
+            فارسی
+          </button>
+        </div>
         <span className="text-[10px] text-slate-500">
-          {resolved.source === 'preview' ? 'preview from step payload' : 'resolved from artifact'}
+          {resolved?.source === 'preview' ? 'preview from step payload' : 'resolved from artifact'}
         </span>
-        {resolved.sha256 && (
+        {resolved?.sha256 && (
           <code className="ml-auto truncate font-mono text-[10px] text-slate-500">
             sha256:{resolved.sha256.slice(0, 12)}…
           </code>
         )}
       </div>
-      <pre className="max-h-[520px] overflow-auto whitespace-pre-wrap p-3 font-mono text-[11px] leading-relaxed text-slate-200">
-        {resolved.markdown}
-      </pre>
+      {lang === 'fa' && !resolvedFa ? (
+        <div className="space-y-3 p-3">
+          <p className="text-xs leading-relaxed text-slate-400" dir="rtl">
+            نسخهٔ فارسی برای این تحقیق هنوز ذخیره نشده. می‌توانید همین الان از روی گزارش انگلیسی
+            تولیدش کنید (بدون اجرای دوبارهٔ تحقیق).
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleGenerateFa()}
+            disabled={generatingFa}
+            className={clsx(
+              'rounded px-3 py-1.5 text-[11px] font-medium transition-colors',
+              generatingFa
+                ? 'cursor-not-allowed bg-slate-800 text-slate-500'
+                : 'bg-teal-500/20 text-teal-200 hover:bg-teal-500/30',
+            )}
+          >
+            {generatingFa ? 'Generating فارسی…' : 'Generate فارسی report'}
+          </button>
+        </div>
+      ) : (
+        <pre
+          dir={lang === 'fa' ? 'rtl' : 'ltr'}
+          className="max-h-[520px] overflow-auto whitespace-pre-wrap p-3 font-mono text-[11px] leading-relaxed text-slate-200"
+        >
+          {resolved?.markdown}
+        </pre>
+      )}
     </div>
   );
 }

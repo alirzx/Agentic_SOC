@@ -3729,6 +3729,186 @@ async def _agents_proxy(
         ) from exc
 
 
+async def _hydrate_case_investigation_inputs(
+    db: Any,
+    *,
+    case_id: uuid.UUID,
+    tenant_id: uuid.UUID | str,
+    alert_summary: str | None,
+) -> tuple[str, dict[str, Any]]:
+    """Build a rich alert_summary + raw_alert so SIEM/recon can pivot on entities.
+
+    Case Investigate used to forward only ``alert_summary`` with ``raw_alert={}``,
+    so SiemInvestigateAgent saw zero hosts/users/IPs and skipped SPL entirely.
+    """
+    case_row = (
+        await db.execute(
+            text(
+                """
+                SELECT id, title, description, tags, alert_ids, severity, status
+                  FROM aisoc_cases
+                 WHERE id = :id AND tenant_id = :tenant_id
+                """
+            ).bindparams(id=case_id, tenant_id=tenant_id)
+        )
+    ).mappings().first()
+    if case_row is None:
+        return (alert_summary or "").strip(), {}
+
+    tags = case_row.get("tags") if isinstance(case_row.get("tags"), dict) else {}
+    alert_ids = list(case_row.get("alert_ids") or [])
+    summary = (alert_summary or "").strip()
+    if not summary:
+        parts = [
+            str(case_row.get("title") or "").strip(),
+            str(case_row.get("description") or "").strip(),
+        ]
+        summary = "\n\n".join(p for p in parts if p)[:4000]
+
+    raw_alert: dict[str, Any] = {
+        "case_id": str(case_row["id"]),
+        "title": case_row.get("title"),
+        "description": case_row.get("description"),
+        "severity": case_row.get("severity"),
+        "status": case_row.get("status"),
+        "tags": tags,
+        "alert_ids": [str(x) for x in alert_ids],
+        "affected_hosts": [],
+        "affected_users": [],
+        "affected_ips": [],
+        "alert_fields": {},
+    }
+
+    # Promote correlation entity_matches into top-level lists for SIEM.
+    for match in tags.get("entity_matches") or []:
+        if not isinstance(match, dict):
+            continue
+        kind = str(match.get("kind") or "").lower()
+        value = str(match.get("value") or "").strip()
+        if not value:
+            continue
+        if kind in {"host", "hostname"}:
+            raw_alert["affected_hosts"].append(value)
+            raw_alert.setdefault("hostname", value)
+            raw_alert.setdefault("dest", value)
+        elif kind in {"user", "username"}:
+            raw_alert["affected_users"].append(value)
+            raw_alert.setdefault("user", value)
+            raw_alert.setdefault("username", value)
+        elif kind in {"ip", "ipv4", "ipv6"}:
+            raw_alert["affected_ips"].append(value)
+            raw_alert.setdefault("src_ip", value)
+
+    if alert_ids:
+        alert_uuids: list[uuid.UUID] = []
+        for aid in alert_ids:
+            try:
+                alert_uuids.append(aid if isinstance(aid, uuid.UUID) else uuid.UUID(str(aid)))
+            except (ValueError, TypeError):
+                continue
+        rows = (
+            await db.execute(
+                text(
+                    """
+                    SELECT id, title, connector_id, connector_type,
+                           affected_hosts, affected_users, affected_ips,
+                           llm_payload, raw_event
+                      FROM alerts
+                     WHERE tenant_id = :tenant_id
+                       AND id = ANY(:ids)
+                     ORDER BY created_at DESC NULLS LAST
+                     LIMIT 25
+                    """
+                ).bindparams(tenant_id=tenant_id, ids=alert_uuids)
+            )
+        ).mappings().all() if alert_uuids else []
+        def _field_scalars(value: Any) -> list[str]:
+            """Expand Splunk multi-value JSON arrays into scalar strings."""
+            if value is None or value is False:
+                return []
+            if isinstance(value, (list, tuple, set)):
+                out: list[str] = []
+                for item in value:
+                    out.extend(_field_scalars(item))
+                return out
+            if isinstance(value, dict):
+                return _field_scalars(value.get("value"))
+            text = str(value).strip()
+            if not text or text.lower() in {"none", "null", "-", "unknown", "n/a"}:
+                return []
+            return [text]
+
+        linked: list[dict[str, Any]] = []
+        for row in rows:
+            payload = row.get("llm_payload") if isinstance(row.get("llm_payload"), dict) else {}
+            fields = payload.get("alert_fields") if isinstance(payload.get("alert_fields"), dict) else {}
+            entry = {
+                "id": str(row["id"]),
+                "title": row.get("title"),
+                "connector_id": str(row["connector_id"]) if row.get("connector_id") else None,
+                "connector_type": row.get("connector_type"),
+                "affected_hosts": _field_scalars(row.get("affected_hosts")),
+                "affected_users": _field_scalars(row.get("affected_users")),
+                "affected_ips": _field_scalars(row.get("affected_ips")),
+                "alert_fields": fields,
+            }
+            linked.append(entry)
+            if row.get("connector_type") == "splunk" and row.get("connector_id") and not raw_alert.get("connector_id"):
+                raw_alert["connector_id"] = str(row["connector_id"])
+                raw_alert["connector_type"] = "splunk"
+            for host in entry["affected_hosts"]:
+                if host not in raw_alert["affected_hosts"]:
+                    raw_alert["affected_hosts"].append(host)
+            for user_v in entry["affected_users"]:
+                if user_v not in raw_alert["affected_users"]:
+                    raw_alert["affected_users"].append(user_v)
+            for ip in entry["affected_ips"]:
+                if ip not in raw_alert["affected_ips"]:
+                    raw_alert["affected_ips"].append(ip)
+            # Flatten alert_fields onto the investigation raw_alert.
+            # Splunk multi-value columns (dest_ip/dest_asset/…) arrive as JSON
+            # arrays — expand them to scalars so SIEM entity harvest never sees
+            # a nested list in affected_* (that previously AttributeError'd).
+            for key in ("dest", "host", "hostname", "src", "user", "username", "src_ip", "dest_ip"):
+                scalars = _field_scalars(fields.get(key))
+                if not scalars:
+                    continue
+                if key not in raw_alert["alert_fields"]:
+                    # Keep a scalar for single-value consumers; store the list
+                    # when Splunk emitted multi-value so nothing is dropped.
+                    raw_alert["alert_fields"][key] = (
+                        scalars[0] if len(scalars) == 1 else scalars
+                    )
+                if key in {"dest", "host", "hostname"}:
+                    raw_alert.setdefault("hostname", scalars[0])
+                    raw_alert.setdefault("dest", scalars[0])
+                    for host in scalars:
+                        if host not in raw_alert["affected_hosts"]:
+                            raw_alert["affected_hosts"].append(host)
+                if key in {"user", "username"}:
+                    raw_alert.setdefault("user", scalars[0])
+                    raw_alert.setdefault("username", scalars[0])
+                    for user_v in scalars:
+                        if user_v not in raw_alert["affected_users"]:
+                            raw_alert["affected_users"].append(user_v)
+                if key in {"src_ip", "dest_ip"}:
+                    raw_alert.setdefault(key, scalars[0])
+                    for ip in scalars:
+                        if ip not in raw_alert["affected_ips"]:
+                            raw_alert["affected_ips"].append(ip)
+                if key == "src":
+                    for ip in scalars:
+                        if not any(ch.isalpha() for ch in ip):
+                            raw_alert.setdefault("src_ip", ip)
+                            if ip not in raw_alert["affected_ips"]:
+                                raw_alert["affected_ips"].append(ip)
+        raw_alert["linked_alerts"] = linked
+        if linked and not raw_alert.get("title"):
+            raw_alert["title"] = linked[0].get("title")
+
+    return summary, raw_alert
+
+
 @router.post("/{case_id}/investigate", summary="Launch investigation for case")
 async def case_investigate(
     case_id: str,
@@ -3748,6 +3928,13 @@ async def case_investigate(
     if not exists:
         raise HTTPException(status_code=404, detail="Case not found.")
 
+    alert_summary, raw_alert = await _hydrate_case_investigation_inputs(
+        db,
+        case_id=cid,
+        tenant_id=user.tenant_id,
+        alert_summary=body.alert_summary,
+    )
+
     # Forward the authenticated tenant so the agents service attributes the run
     # to the real tenant instead of falling back to the "default" placeholder,
     # which the demo seed no longer maps to any tenant (issue #601). The ledger
@@ -3765,7 +3952,12 @@ async def case_investigate(
         f"/api/v1/cases/{cid}/investigate",
         tenant_id=user.tenant_id,
         headers=headers,
-        json={"alert_summary": body.alert_summary or "", "tenant_id": str(user.tenant_id)},
+        json={
+            "alert_summary": alert_summary,
+            "raw_alert": raw_alert,
+            "tenant_id": str(user.tenant_id),
+        },
+        timeout=60.0,
     )
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail=resp.text)
@@ -4077,6 +4269,7 @@ async def _proxy_investigation_report(
     suffix: str,
     default_media_type: str,
     disposition: str,
+    lang: str | None = None,
 ) -> Response:
     """Proxy an agents investigation report artifact (``.md`` / ``.html`` / ``.pdf``).
 
@@ -4089,10 +4282,15 @@ async def _proxy_investigation_report(
     if suffix not in {"md", "html", "pdf"}:
         raise HTTPException(status_code=400, detail="unsupported_report_format")
     safe_run_id = quote(run_id, safe="")
+    path = f"/api/v1/investigations/{safe_run_id}/report.{suffix}"
+    proxy_kwargs: dict[str, Any] = {}
+    if lang and suffix == "md":
+        proxy_kwargs["params"] = {"lang": lang}
     resp = await _agents_proxy(
         "GET",
-        f"/api/v1/investigations/{safe_run_id}/report.{suffix}",
+        path,
         tenant_id=tenant_id,
+        **proxy_kwargs,
     )
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail=resp.text)
@@ -4120,6 +4318,7 @@ async def case_investigation_markdown(
     case_id: str,
     run_id: str,
     user: AuthUser,
+    lang: str = "en",
 ) -> Response:
     return await _proxy_investigation_report(
         case_id=case_id,
@@ -4128,6 +4327,34 @@ async def case_investigation_markdown(
         suffix="md",
         default_media_type="text/markdown; charset=utf-8",
         disposition="inline",
+        lang=lang,
+    )
+
+
+@router.post(
+    "/{case_id}/investigations/{run_id}/report.fa",
+    summary="Generate Persian SOC report from English investigation report",
+)
+async def case_investigation_generate_fa(
+    case_id: str,
+    run_id: str,
+    user: AuthUser,
+) -> Response:
+    """Proxy ``POST /investigations/{run_id}/report.fa`` on agents."""
+    del case_id  # path segment for console routing only
+    safe_run_id = quote(run_id, safe="")
+    resp = await _agents_proxy(
+        "POST",
+        f"/api/v1/investigations/{safe_run_id}/report.fa",
+        tenant_id=user.tenant_id,
+        timeout=180.0,
+    )
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+    return Response(
+        content=resp.content,
+        media_type=resp.headers.get("content-type", "application/json"),
+        status_code=resp.status_code,
     )
 
 

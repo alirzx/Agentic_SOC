@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from typing import Any
 
@@ -54,36 +55,118 @@ Respond ONLY with JSON:
 """
 
 
+def _iter_entity_values(value: Any) -> list[Any]:
+    """Flatten Splunk multi-value fields (lists) and {value:…} wrappers.
+
+    Notable ``alert_fields.dest_ip`` is often a JSON array. Hydration used to
+    append that array wholesale into ``affected_ips``, and a naive
+    ``(value or {}).get("value")`` then raised ``AttributeError`` on list —
+    aborting the whole SIEM stage. Always walk scalars / dicts / lists here.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        out: list[Any] = []
+        for item in value:
+            out.extend(_iter_entity_values(item))
+        return out
+    if isinstance(value, dict):
+        if "value" in value:
+            return _iter_entity_values(value.get("value"))
+        return []
+    return [value]
+
+
 def _extract_entities(state: InvestigatorState) -> dict[str, list[str]]:
     raw = state.raw_alert if isinstance(state.raw_alert, dict) else {}
     entities: dict[str, list[str]] = {"host": [], "user": [], "ip": []}
 
     def _add(kind: str, value: Any) -> None:
-        text = str(value or "").strip()
-        if not text or text.lower() in {"none", "null", "-", "unknown"}:
-            return
-        bucket = entities.setdefault(kind, [])
-        if text not in bucket:
-            bucket.append(text)
+        for item in _iter_entity_values(value):
+            text = str(item or "").strip().strip('"').strip("'")
+            if not text or text.lower() in {"none", "null", "-", "unknown", "n/a"}:
+                continue
+            # Strip common host\user DOMAIN\user noise for the user bucket.
+            if kind == "user" and "\\" in text:
+                text = text.rsplit("\\", 1)[-1]
+            bucket = entities.setdefault(kind, [])
+            if text not in bucket:
+                bucket.append(text)
 
-    for key, kind in (
-        ("hostname", "host"),
-        ("host", "host"),
-        ("dest", "host"),
-        ("username", "user"),
-        ("user", "user"),
-        ("src_user", "user"),
-        ("src_ip", "ip"),
-        ("dst_ip", "ip"),
-        ("dest_ip", "ip"),
+    def _harvest_mapping(mapping: dict[str, Any] | None) -> None:
+        if not isinstance(mapping, dict):
+            return
+        for key, kind in (
+            ("hostname", "host"),
+            ("host", "host"),
+            ("dest", "host"),
+            ("dest_host", "host"),
+            ("ComputerName", "host"),
+            ("computer_name", "host"),
+            ("dvc", "host"),
+            ("username", "user"),
+            ("user", "user"),
+            ("src_user", "user"),
+            ("User", "user"),
+            ("src_ip", "ip"),
+            ("dst_ip", "ip"),
+            ("dest_ip", "ip"),
+            ("src", "ip"),
+            ("SourceIp", "ip"),
+            ("DestinationIp", "ip"),
+        ):
+            if key in mapping:
+                # ``src``/``dest`` may be host OR IP — classify lightly.
+                val = mapping.get(key)
+                if kind == "ip" and key in {"src", "dest"}:
+                    for item in _iter_entity_values(val):
+                        text = str(item or "")
+                        if any(ch.isalpha() for ch in text):
+                            _add("host", item)
+                        else:
+                            _add("ip", item)
+                    continue
+                _add(kind, val)
+
+    _harvest_mapping(raw)
+    # Splunk notables keep curated columns under llm_payload.alert_fields.
+    llm_payload = raw.get("llm_payload") if isinstance(raw.get("llm_payload"), dict) else {}
+    _harvest_mapping(llm_payload)
+    alert_fields = llm_payload.get("alert_fields") if isinstance(llm_payload, dict) else None
+    if not isinstance(alert_fields, dict):
+        alert_fields = raw.get("alert_fields") if isinstance(raw.get("alert_fields"), dict) else {}
+    _harvest_mapping(alert_fields if isinstance(alert_fields, dict) else None)
+
+    for host in _iter_entity_values(raw.get("affected_hosts")):
+        _add("host", host)
+    for ip in _iter_entity_values(raw.get("affected_ips")):
+        _add("ip", ip)
+    for user in _iter_entity_values(raw.get("affected_users")):
+        _add("user", user)
+
+    # Case correlation tags: entity_matches: [{kind, value}, ...]
+    tags = raw.get("tags") if isinstance(raw.get("tags"), dict) else {}
+    for match in tags.get("entity_matches") or []:
+        if not isinstance(match, dict):
+            continue
+        kind = str(match.get("kind") or "").lower()
+        if kind in {"host", "hostname"}:
+            _add("host", match.get("value"))
+        elif kind in {"user", "username"}:
+            _add("user", match.get("value"))
+        elif kind in {"ip", "ipv4", "ipv6"}:
+            _add("ip", match.get("value"))
+
+    # Free-text cues from the case/alert summary ("Primary entity: host:cao01vw148").
+    summary = f"{state.alert_summary or ''}\n{raw.get('title') or ''}\n{raw.get('description') or ''}"
+    for kind, pattern in (
+        ("host", r"(?i)\bhost\s*[:=]\s*([A-Za-z0-9._\-]+)"),
+        ("user", r"(?i)\buser\s*[:=]\s*([A-Za-z0-9._\-\\]+)"),
+        ("ip", r"(?i)\b(?:src_?ip|dst_?ip|ip)\s*[:=]\s*(\d{1,3}(?:\.\d{1,3}){3})"),
     ):
-        _add(kind, raw.get(key))
-    for host in raw.get("affected_hosts") or []:
-        _add("host", host if isinstance(host, str) else (host or {}).get("value"))
-    for ip in raw.get("affected_ips") or []:
-        _add("ip", ip if isinstance(ip, str) else (ip or {}).get("value"))
-    for user in raw.get("affected_users") or []:
-        _add("user", user if isinstance(user, str) else (user or {}).get("value"))
+        for hit in re.findall(pattern, summary):
+            _add(kind, hit)
+
     for ioc in state.recon.iocs or []:
         if not isinstance(ioc, dict):
             continue
@@ -125,14 +208,28 @@ async def _propose_searches(state: InvestigatorState, catalogue: str) -> dict[st
         response = await safe_ainvoke(llm, messages)
         content = response.content if hasattr(response, "content") else str(response)
         latency_ms = int((time.monotonic() - t0) * 1000)
+        # ``last_llm_call_record()`` returns a ``CallRecord`` dataclass, not a
+        # dict — ``.get(...)`` here caused AttributeError on every successful
+        # LLM proposal and discarded the SPL JSON.
         record = last_llm_call_record()
-        tokens = int((record or {}).get("total_tokens") or 0)
+        if record is not None:
+            tokens = int(record.prompt_tokens or 0) + int(record.completion_tokens or 0) + int(
+                getattr(record, "unsplit_tokens", 0) or 0
+            )
+            cost_usd = float(record.cost_usd or 0.0)
+            model_name = str(record.model or model)
+        else:
+            tokens = 0
+            cost_usd = 0.0
+            model_name = model
         state.log_llm_response(
             agent="SiemInvestigateAgent",
             response=content if isinstance(content, str) else str(content),
             prompt_hash=prompt_hash,
+            model=model_name,
             tokens_used=tokens,
             latency_ms=latency_ms,
+            cost_usd=cost_usd,
         )
         text = content if isinstance(content, str) else str(content)
         start = text.find("{")
@@ -140,7 +237,11 @@ async def _propose_searches(state: InvestigatorState, catalogue: str) -> dict[st
         if start >= 0 and end > start:
             return json.loads(text[start : end + 1])
     except Exception as exc:  # noqa: BLE001
-        logger.warning("siem_agent.llm_failed", error=type(exc).__name__)
+        logger.warning(
+            "siem_agent.llm_failed",
+            error=type(exc).__name__,
+            detail=str(exc)[:240],
+        )
         state.log(
             StepKind.ERROR,
             "SiemInvestigateAgent",
@@ -156,9 +257,11 @@ def _fallback_searches(state: InvestigatorState, inventory: dict[str, Any] | Non
     index = indexes[0] if indexes else "*"
     filters: list[str] = []
     if entities.get("host"):
-        filters.append(f'host="{entities["host"][0]}"')
+        host = entities["host"][0]
+        filters.append(f'(host="{host}" OR dest="{host}" OR dest_host="{host}")')
     if entities.get("user"):
-        filters.append(f'user="{entities["user"][0]}"')
+        user = entities["user"][0]
+        filters.append(f'(user="{user}" OR src_user="{user}" OR User="{user}")')
     if entities.get("ip"):
         ip = entities["ip"][0]
         filters.append(f'(src_ip="{ip}" OR dest_ip="{ip}" OR src="{ip}" OR dest="{ip}")')
@@ -467,12 +570,15 @@ async def run_siem_investigate(state_dict: dict[str, Any]) -> dict[str, Any]:
     state.context_bundle = bundle
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
+    siem_in = {"catalogue": catalogue[:500], "entities": _extract_entities(state)}
     state.log(
         StepKind.DECISION_REASON,
         "SiemInvestigateAgent",
         f"SIEM investigate: {len(results)} SPL, {hits} with hits — {sanitize_text(str(summary), max_len=160)}",
         duration_ms=elapsed_ms,
-        input_hash=sha256_of({"catalogue": catalogue[:500], "entities": _extract_entities(state)}),
+        input=siem_in,
+        output=results,
+        input_hash=sha256_of(siem_in),
         output_hash=sha256_of(results),
         tool="splunk_search_batch",
         search_count=len(results),
