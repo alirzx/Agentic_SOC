@@ -153,7 +153,9 @@ async def test_real_kafka_acknowledges_poison_before_committing(monkeypatch):
     worker = FusedAlertTriageWorker(bootstrap_servers=bootstrap, topic=topic, group_id=group)
     worker._dlq_topic = dlq
 
-    async with AIOKafkaAdminClient(bootstrap_servers=bootstrap) as admin:
+    admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap)
+    try:
+        await admin.start()
         await admin.create_topics([NewTopic(name, 1, 1) for name in (topic, dlq)])
         try:
             async with AIOKafkaProducer(bootstrap_servers=bootstrap, acks="all") as producer:
@@ -173,6 +175,8 @@ async def test_real_kafka_acknowledges_poison_before_committing(monkeypatch):
                     await task
         finally:
             await admin.delete_topics([topic, dlq])
+    finally:
+        await admin.close()
 
 
 # ── state mapping ─────────────────────────────────────────────────────────────

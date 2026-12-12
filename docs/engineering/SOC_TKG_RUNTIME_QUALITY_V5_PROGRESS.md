@@ -19,3 +19,10 @@ and dry-run for rollout and rollback. Days, interval seconds and batch size
 remain 7, 3600 and 100. Only JSON object or empty tags are eligible.
 AISOC_LEDGER_STORE_LLM_CONTENT defaults from 1 to 0 in Compose. Recreate
 Agents after verifying privacy settings. Preserve independent DLP and TKG paths.
+
+WP-42, WP-63, WP-65–66 evidence update
+The pinned Kafka admin client needs explicit start and close. After repairing
+the skipped fixture, 164 Agents tests passed including real single-node
+Kafka 7.5.0 malformed input → durable DLQ → partition offset 1, SIEM, Persian
+fallback, privacy, ledger, prompt integrity and stage ordering. This covers
+neither provider translation fidelity nor a broker cluster failover.
