@@ -2,11 +2,16 @@
 
 import hashlib
 import json
+from contextvars import ContextVar
 
+from prometheus_client import Counter
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.funnel.stages import passes_investigation_gate
+
+admissions = Counter("aisoc_intent_admission", "Intent admission decisions", ["decision"])
+partial_history = ContextVar("partial_history", default=False)
 
 
 class Policy(BaseSettings):
@@ -60,7 +65,11 @@ async def authority(conn, tenant, kind, subject, actor):
     person = None
     if actor:
         person = await conn.fetchrow(
-            """SELECT u.role,m.id,m.role AS membership FROM users u
+            """SELECT u.role,m.id,m.role AS membership,
+                ARRAY(SELECT p.name FROM user_roles ur JOIN roles r ON r.id=ur.role_id
+                JOIN role_permissions rp ON rp.role_id=r.id JOIN permissions p ON p.id=rp.permission_id
+                WHERE ur.user_id=u.id AND r.tenant_id=$1 ORDER BY p.name) AS permissions
+            FROM users u
            JOIN workspace_memberships m ON m.user_id=u.id AND m.tenant_id=$1
            WHERE u.id=$2 AND u.is_active""",
             tenant,
@@ -70,8 +79,9 @@ async def authority(conn, tenant, kind, subject, actor):
             raise Denied
     if kind == "alert":
         record = await conn.fetchrow(
-            """SELECT title,severity,connector_id,case_id,status,disposition,llm_payload
-            FROM alerts WHERE tenant_id=$1 AND id=$2""",
+            """SELECT a.title,a.severity,a.connector_id,c.id AS case_id,a.status,a.disposition
+            FROM alerts a LEFT JOIN aisoc_cases c ON c.tenant_id=a.tenant_id AND c.id=a.case_id
+            WHERE a.tenant_id=$1 AND a.id=$2""",
             tenant,
             subject,
         )
@@ -85,7 +95,7 @@ async def authority(conn, tenant, kind, subject, actor):
     if not record:
         raise Denied
     ids = await conn.fetch(
-        """SELECT id FROM workspace_tkg_bindings
+        """SELECT id,kb_id,source_id,instance,source_instance,tkg_tenant,connector_id,source_system FROM workspace_tkg_bindings
         WHERE tenant_id=$1 AND enabled ORDER BY id LIMIT 65""",
         tenant,
     )
@@ -93,7 +103,11 @@ async def authority(conn, tenant, kind, subject, actor):
         raise Denied
     bindings = [r["id"] for r in ids]
     # Changes to membership, role, connector or the authorized KB set revoke queued work.
-    return record, bindings, digest([tenant, kind, subject, actor, list(person) if person else None, record.get("connector_id"), bindings])
+    return (
+        record,
+        bindings,
+        digest([tenant, kind, subject, actor, list(person) if person else None, record.get("connector_id"), [list(r) for r in ids]]),
+    )
 
 
 async def enqueue(conn, policy, tenant, kind, subject, revision, *, actor=None, immediate=False, parent=None):
@@ -113,6 +127,7 @@ async def enqueue(conn, policy, tenant, kind, subject, revision, *, actor=None, 
         proof,
     )
     if previous:
+        admissions.labels("duplicate").inc()
         return previous
     size = await conn.fetchval(
         """SELECT count(*) FROM investigation_intents WHERE tenant_id=$1
@@ -120,6 +135,7 @@ async def enqueue(conn, policy, tenant, kind, subject, revision, *, actor=None, 
         tenant,
     )
     if size >= policy.tenant_limit:
+        admissions.labels("pressure").inc()
         raise Pressure
     severity = str(record["severity"] or "medium").lower()
     wait = policy.knowledge_seconds

@@ -118,6 +118,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception as exc:  # noqa: BLE001
         logger.warning("siem_inventory.scheduler.start_failed", error=str(exc))
 
+    from app.coordinator import runtime as coordinator
+
+    coordinator_tasks = await coordinator.start()
+
     # Phase B1 — auto-triage every fused alert off the Kafka stream (copilot:
     # read-only triage, no response dispatch). Off unless KAFKA_BOOTSTRAP_SERVERS
     # is set; degrades to deterministic triage without an LLM key.
@@ -158,7 +162,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Phase 2.6 — flip /readyz to 200 once startup work is done.
     app.state.mark_ready()
 
-    yield
+    try:
+        yield
+    finally:
+        for task in coordinator_tasks:
+            task.cancel()
+        await asyncio.gather(*coordinator_tasks, return_exceptions=True)
 
     # Phase 2.6 — flip /readyz to 503 the moment we start draining.
     app.state.mark_not_ready()

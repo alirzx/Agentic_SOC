@@ -462,3 +462,18 @@ async def test_canonical_replay_reuses_durable_verdict_without_provider(monkeypa
     assert result["reason"] == "canonical_verdict_already_persisted"
     lock.assert_awaited_once()
     provider.assert_not_awaited()
+
+
+async def test_coordinator_hands_off_without_inline_escalation(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("AISOC_AGENT_ESCALATE_TO_GRAPH", "1")
+    monkeypatch.setenv("AISOC_INVESTIGATION_COORDINATOR_ENABLED", "true")
+    monkeypatch.setattr(worker_mod, "resolve_llm_config", _fake_llm_config(allowed=False))
+    persist = AsyncMock(return_value=True)
+    inline = AsyncMock()
+    monkeypatch.setattr(worker_mod.ledger_module, "persist_auto_triage", persist)
+    monkeypatch.setattr(worker_mod, "run_escalation", inline)
+    await _worker().triage(_fused())
+    assert persist.await_args.kwargs["coordinate"]
+    inline.assert_not_awaited()

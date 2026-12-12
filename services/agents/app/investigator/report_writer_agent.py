@@ -179,7 +179,11 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
 
     model = resolve_model_alias("report")
 
+    from app.coordinator.intents import partial_history
+
     context = _build_context(state)
+    if partial_history.get():
+        context += "\nHistorical coverage is incomplete. Do not infer absence from missing history."
     from app.integrations.tkg.recon import history_prompt
 
     context += history_prompt(state)
@@ -267,6 +271,10 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
         state.report_md_fa = _fallback_persian(state.case_id, state.report_md)
     # Apply the same citation filter and deterministic confidence matrix after translation.
     state.report_md_fa = validate_and_repair_report(state.report_md_fa, state).report_md
+
+    if partial_history.get():
+        state.report_md += "\n\nHistorical coverage is incomplete. Missing context is not negative evidence."
+        state.report_md_fa += "\n\nپوشش تاریخی ناقص است. نبود داده به معنای نبود رخداد نیست."
 
     state.report_html = combine_bilingual_html(
         case_id=state.case_id,

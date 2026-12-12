@@ -18,6 +18,7 @@ import json
 import os
 import time
 from collections import OrderedDict
+from contextvars import ContextVar
 from typing import Any
 from uuid import UUID
 
@@ -27,6 +28,17 @@ from app.core.investigation_activity import InvestigationActivity
 from app.core.investigation_settings import investigation_settings
 
 logger = structlog.get_logger()
+
+# Per-attempt progress cannot shadow a durable result or a later lease.
+presentation_attempt = ContextVar("presentation_attempt", default=None)
+
+
+def progress_key(run_id, generation=None):
+    attempt = presentation_attempt.get()
+    if generation is None and attempt and str(run_id) == attempt[0]:
+        generation = attempt[1]
+    return f"attempt:{run_id}:{generation}" if generation is not None else str(run_id)
+
 
 TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "closed"})
 _KEY_PREFIX = "aisoc:agents:inv_run:"
@@ -119,6 +131,7 @@ def _next_stage(current: dict[str, Any] | None, tenant_id: str, stage: str) -> d
 
 async def advance_stage(run_id: str, tenant_id: str, stage: str) -> None:
     """Publish ordered progress for a single owned active run."""
+    run_id = progress_key(run_id)
     if stage not in _STAGE_ORDER:
         return
     client = await _get_redis()
@@ -142,6 +155,7 @@ async def record_activity(run_id, tenant_id, stage, event_type, *, operation=Non
     """Append bounded display metadata to the owned poll document, preserving its TTL."""
     if not run_id or not tenant_id:
         return
+    run_id = progress_key(run_id)
     key = _redis_key(str(run_id))
     timestamp = datetime.now(UTC)
     def append(doc):

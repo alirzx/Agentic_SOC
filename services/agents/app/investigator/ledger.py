@@ -552,7 +552,11 @@ async def persist_auto_triage(
                 logger.debug("ledger.auto_triage_skip", reason="unknown_tenant", tenant_ref=tenant_ref)
                 return False
             async with conn.transaction():
-                await _set_rls_context(conn, tenant_id)
+                if coordinate:
+                    from app.coordinator.intents import scope
+                    await scope(conn, tenant_id)
+                else:
+                    await _set_rls_context(conn, tenant_id)
                 owner = triage_owner.get()
                 if owner is not None:
                     # Use the same lock order as replay so verdict lookup
