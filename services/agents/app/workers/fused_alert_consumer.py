@@ -494,14 +494,23 @@ class FusedAlertTriageWorker:
         pool = await ledger_module.get_pool()
         if pool is None:
             raise CanonicalTriagePending("canonical_triage_database_unavailable")
-        async with pool.acquire(timeout=10) as conn, conn.transaction():
-            try:
+        owner = uuid.uuid4()
+        try:
+            async with pool.acquire(timeout=10) as conn, conn.transaction():
                 completed = await ledger_module.lock_canonical_triage(conn, tenant_id, alert_id, run_id)
-            except (TimeoutError, ledger_module.LedgerPersistError) as exc:
-                raise CanonicalTriagePending("canonical_triage_lock_unavailable") from exc
-            if completed:
-                return {"skipped": True, "reason": "canonical_verdict_already_persisted", "response_dispatched": False}
+                if completed:
+                    return {"skipped": True, "reason": "canonical_verdict_already_persisted", "response_dispatched": False}
+                await ledger_module.claim_triage(conn, tenant_id, alert_id, owner)
+        except (TimeoutError, ledger_module.LedgerPersistError) as exc:
+            raise CanonicalTriagePending("canonical_triage_lock_unavailable") from exc
+
+        # No connection is checked out during provider work. If cancelled,
+        # leave the lease intact until expiry. Provider completion is unknown.
+        token = ledger_module.triage_owner.set(owner)
+        try:
             return await self._triage(message)
+        finally:
+            ledger_module.triage_owner.reset(token)
 
     async def _triage(self, message: dict[str, Any]) -> dict[str, Any] | None:
         """Auto-triage one fused alert. Read-only (copilot): never dispatches a
@@ -1100,7 +1109,7 @@ class FusedAlertTriageWorker:
             }
             for a in state.proposed_actions
         ]
-        await ledger_module.persist_auto_triage(
+        persisted = await ledger_module.persist_auto_triage(
             run_id=state.run_id,
             alert_id=(state.raw_alert or {}).get("id"),
             tenant_ref=str(state.tenant_id),
@@ -1118,6 +1127,9 @@ class FusedAlertTriageWorker:
             cost_usd=cost_usd,
             model_version=model_version,
         )
+
+        if ledger_module.triage_owner.get() is not None and not persisted:
+            raise CanonicalTriagePending("canonical_verdict_not_persisted")
 
         # === Phase 2: Create Runbook Task for needs_review ===
         if str(verdict).strip().lower() == "needs_review":

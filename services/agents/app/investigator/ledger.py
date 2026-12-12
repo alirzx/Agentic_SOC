@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import uuid
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any
 
@@ -449,6 +450,36 @@ def _coerce_uuid(value: Any) -> uuid.UUID | None:
         return None
 
 
+# Task-local fencing token. Never trust a token from the Kafka payload.
+triage_owner: ContextVar[uuid.UUID | None] = ContextVar("triage_owner", default=None)
+
+
+async def claim_triage(conn, tenant_id, alert_id, owner):
+    claimed = await conn.fetchval(
+        """UPDATE alerts SET triage_lease_owner=$3,
+                  triage_lease_until=clock_timestamp()+interval '5 minutes',
+                  triage_ambiguous_reclaims=triage_ambiguous_reclaims+
+                      CASE WHEN triage_lease_owner IS NULL THEN 0 ELSE 1 END
+           WHERE tenant_id=$1 AND id=$2 AND canonical_content_version='splunk-content-v1'
+             AND (triage_lease_until IS NULL OR triage_lease_until<=clock_timestamp())
+           RETURNING id""", tenant_id, alert_id, owner,
+    )
+    if not claimed:
+        raise LedgerPersistError("canonical_triage_busy")
+
+
+async def finish_triage_claim(conn, tenant_id, alert_id, owner):
+    # This update holds the row until the verdict transaction commits.
+    finished = await conn.fetchval(
+        """UPDATE alerts SET triage_lease_owner=NULL,triage_lease_until=NULL
+           WHERE tenant_id=$1 AND id=$2 AND triage_lease_owner=$3
+             AND triage_lease_until>clock_timestamp() RETURNING id""",
+        tenant_id, alert_id, owner,
+    )
+    if not finished:
+        raise LedgerPersistError("canonical_triage_ownership_lost")
+
+
 async def lock_canonical_triage(conn, tenant_id: uuid.UUID, alert_id: uuid.UUID, run_id: uuid.UUID) -> bool:
     """Verify ownership and check the verdict under the same run-local lock."""
     await _set_rls_context(conn, tenant_id)
@@ -519,8 +550,15 @@ async def persist_auto_triage(
             if tenant_id is None:
                 logger.debug("ledger.auto_triage_skip", reason="unknown_tenant", tenant_ref=tenant_ref)
                 return False
-            await _set_rls_context(conn, tenant_id)
             async with conn.transaction():
+                await _set_rls_context(conn, tenant_id)
+                owner = triage_owner.get()
+                if owner is not None:
+                    # Use the same lock order as replay so verdict lookup
+                    # cannot race lease release and reacquisition.
+                    if await lock_canonical_triage(conn, tenant_id, alert_uuid, run_id):
+                        raise LedgerPersistError("canonical_triage_already_completed")
+                    await finish_triage_claim(conn, tenant_id, alert_uuid, owner)
                 await conn.execute(
                     """
                     INSERT INTO investigation_runs

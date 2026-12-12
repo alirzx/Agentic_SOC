@@ -46,3 +46,19 @@ The first historical occurrence is counted already. New occurrences stay in
 SOC. A later TKG propagation contract must page by durable occurrence ID,
 bind tenant, connector and canonical receipt, and append event time and source
 references without replacing the original document. That contract is pending.
+
+## WP-42 durable ownership
+
+Migrate SOC through 105 before replacing Agents. Drain older workers before
+activation. Keep dedup off for rollback and retain additive columns. A five
+minute database lease replaces the transaction spanning inference. The verdict
+transaction checks the live token under the deterministic run lock and clears
+it atomically. Expiry is an ambiguous outcome and increments a counter on
+reclaim. External calls can recur. In the native one-connection test the idle
+count was one while a synthetic provider was suspended, another alert completed,
+a same-alert contender was blocked, cancellation left an expiring lease, stale
+and wrong-tenant completion failed and one actual committed verdict suppressed
+replay. Test selection 32 passed, Kafka skipped on this rerun after separate
+broker qualification. Missing post-verdict Case recovery remains open.
+Fusion 60 passed and connector contracts 33 passed. Historical reuse was
+verified on synthetic data only.
