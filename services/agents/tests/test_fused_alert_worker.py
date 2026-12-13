@@ -470,7 +470,7 @@ async def test_coordinator_hands_off_without_inline_escalation(monkeypatch):
     monkeypatch.setenv("AISOC_AGENT_ESCALATE_TO_GRAPH", "1")
     monkeypatch.setenv("AISOC_INVESTIGATION_COORDINATOR_ENABLED", "true")
     monkeypatch.setattr(worker_mod, "resolve_llm_config", _fake_llm_config(allowed=False))
-    monkeypatch.setenv("AISOC_INVESTIGATION_WORKSPACES",'{"'+TENANT+'":"coordinate"}')
+    monkeypatch.setenv("AISOC_INVESTIGATION_WORKSPACES", '{"' + TENANT + '":"coordinate"}')
     persist = AsyncMock(return_value=True)
     inline = AsyncMock()
     monkeypatch.setattr(worker_mod.ledger_module, "persist_auto_triage", persist)

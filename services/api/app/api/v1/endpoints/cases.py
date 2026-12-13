@@ -4016,8 +4016,12 @@ async def case_investigation_run(
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail=resp.text)
     run = resp.json()
-    if str(run.get("case_id")) != str(cid):
+    if str(run.get("case_id")) != str(cid) or str(run.get("run_id")) != run_id or "alertId" in run:
         raise HTTPException(status_code=404, detail="Investigation run not found")
+    from app.core.investigation_activity import InvestigationActivity
+
+    if "activity" in run:
+        run["activity"] = [InvestigationActivity.model_validate(e).model_dump(mode="json") for e in run["activity"][-64:]]
     return run
 
 

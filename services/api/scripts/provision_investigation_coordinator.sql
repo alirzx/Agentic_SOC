@@ -14,7 +14,9 @@ BEGIN
        OR EXISTS (SELECT FROM pg_auth_members WHERE member=worker::regrole)
        OR EXISTS (SELECT FROM pg_class WHERE relnamespace='public'::regnamespace AND relowner=worker::regrole)
        OR has_column_privilege(worker,'tkg_alert_deliveries','payload','SELECT')
-       OR has_column_privilege(worker,'tkg_knowledge_deliveries','snapshot','SELECT')
+       OR has_column_privilege(worker,'tkg_knowledge_deliveries','snapshot','SELECT,INSERT')
+       OR has_column_privilege(worker,'connectors','auth_config','SELECT')
+       OR has_column_privilege(worker,'tenant_llm_credentials','api_key_vault','SELECT')
        OR has_column_privilege(worker,'users','hashed_password','SELECT')
        OR has_column_privilege(worker,'aisoc_cases','title','SELECT')
        OR has_table_privilege(worker,'investigation_events','DELETE,UPDATE,TRUNCATE')
@@ -38,16 +40,14 @@ BEGIN
     EXECUTE format('GRANT SELECT ON investigation_cases,investigation_exclusions,investigation_members TO %I',worker);
     EXECUTE format('GRANT SELECT(id,is_active,slug,name) ON tenants TO %I',worker);
     EXECUTE format('GRANT SELECT ON roles,permissions,user_roles,role_permissions,workspace_tkg_bindings TO %I',worker);
-    EXECUTE format('GRANT SELECT(id) ON runbook_tasks TO %I',worker);
     EXECUTE format('GRANT SELECT(tenant_id,binding_id,kb_id,source_id,alert_row_id,state,receipt_id)
         ON tkg_alert_deliveries TO %I',worker);
-    EXECUTE format('GRANT INSERT ON investigation_suppressions,runbook_tasks TO %I',worker);
     EXECUTE format('GRANT SELECT,INSERT ON investigation_cost_calls,investigation_costs TO %I',worker);
     EXECUTE format('GRANT UPDATE(total_prompt_tokens,total_completion_tokens,total_cost_usd,total_latency_ms,
         call_count,recorded_at) ON investigation_costs TO %I',worker);
     -- Legacy policies permit a NULL context. Require a transaction tenant for this role.
     FOREACH rel IN ARRAY ARRAY['alerts','investigation_runs','investigation_events','investigation_artifacts',
-                                'roles','runbook_tasks'] LOOP
+                                'roles'] LOOP
         IF NOT EXISTS (SELECT FROM pg_policies WHERE schemaname='public' AND tablename=rel
                        AND policyname='coordinator_'||md5(worker)) THEN
             EXECUTE format('CREATE POLICY %I ON public.%I AS RESTRICTIVE TO %I

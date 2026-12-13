@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
+import { casesApi } from '@/lib/api';
 import type { AttackChainTimeline, Case } from '@/lib/api';
 
 // We mock SWR rather than the real network layer so the test stays
@@ -170,7 +171,37 @@ describe('CaseWorkspace', () => {
   });
 
   afterEach(() => {
-    vi.clearAllMocks();
+    sessionStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it('restores scoped terminal activity without relaunching', async () => {
+    searchParamsState.params = new URLSearchParams('tab=investigation');
+    sessionStorage.setItem('aisoc.case.invRun:tenant-1/INC-001', 'run-1');
+    const launch = vi.spyOn(casesApi, 'investigate');
+    const event = { schema_version: 1 as const, sequence: 2, timestamp: new Date().toISOString(),
+      stage: 'recon', event_type: 'tool_completed', operation: 'search_history', result_count: 2 };
+    vi.spyOn(casesApi, 'getInvestigation').mockResolvedValue({
+      case_id: 'INC-001', run_id: 'run-1', status: 'cancelled', knowledge: 'pending', generation: 2,
+      activity: [event, event, { ...event, sequence: 1, event_type: 'planner_started', iteration: 3 }],
+    });
+    render(<CaseWorkspace caseId="INC-001" />);
+    expect(await screen.findByText(/iteration 3/)).toBeInTheDocument();
+    expect(screen.getAllByText(/tool completed/)).toHaveLength(1);
+    expect(screen.getByText(/Historical coverage is incomplete/)).toBeInTheDocument();
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it('drops a restored run for another case', async () => {
+    searchParamsState.params = new URLSearchParams('tab=investigation');
+    sessionStorage.setItem('aisoc.case.invRun:tenant-1/INC-001', 'run-1');
+    vi.spyOn(casesApi, 'getInvestigation').mockResolvedValue({
+      case_id: 'INC-002', run_id: 'run-1', status: 'completed', knowledge: 'foreign',
+    });
+    render(<CaseWorkspace caseId="INC-001" />);
+    expect(await screen.findByText('Investigation unavailable')).toBeInTheDocument();
+    expect(screen.queryByText(/foreign/)).toBeNull();
+    expect(sessionStorage.getItem('aisoc.case.invRun:tenant-1/INC-001')).toBeNull();
   });
 
   it('renders the case header with title, severity, and MITRE chips', () => {

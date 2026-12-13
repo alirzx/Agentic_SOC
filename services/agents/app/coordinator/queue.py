@@ -255,3 +255,19 @@ async def cancel(pool, tenant, run, actor=None):
             tenant,
             run,
         )
+
+
+async def append_activity(pool, row, event):
+    async with pool.acquire() as c, c.transaction():
+        await scope(c, row["tenant_id"])
+        return await c.fetchval(
+            """UPDATE investigation_intents SET activity=
+          (CASE WHEN jsonb_array_length(activity)>=64 THEN activity-0 ELSE activity END)
+          || jsonb_build_array($5::jsonb || jsonb_build_object('sequence',coalesce((activity->-1->>'sequence')::int,0)+1))
+          """
+            + FENCE
+            + " AND execution='running' AND subject_id=$6 RETURNING id",
+            *keys(row),
+            event.model_dump_json(),
+            row["subject_id"],
+        )

@@ -199,6 +199,7 @@ async def test_no_waiter_slot_and_one_followup(fixture, monkeypatch):
     history = Coverage("ready", "updated")
     child = await queue.claim(pool, policy, tenant)
     assert child["parent_id"] == first["id"]
+    assert await runtime.previous_claims(child) == []
     await runtime.process(pool, child, policy)
     await runtime.process(pool, await queue.claim(pool, policy, tenant, executor=True), policy)
     assert calls == ["automatic", "reassessment"]
@@ -648,14 +649,43 @@ async def test_live_restricted_workers(fixture, monkeypatch):
     monkeypatch.setenv("AISOC_INVESTIGATION_SCAN_SECONDS", "1")
     monkeypatch.setenv("AISOC_INVESTIGATION_WORKERS", "1")
     async with asyncpg.create_pool(os.environ["TKG_TEST_CHAIN_DSN"], min_size=1, max_size=4, setup=restrict) as restricted:
-        monkeypatch.setattr(ledger, "_POOL", restricted)
-        monkeypatch.setattr(costs, "_get_pool", ledger.get_pool)
+        from app.api.investigation_run_store import durable_attempt
+
+        monkeypatch.setattr(ledger, "_COORDINATOR_POOL", restricted)
+        assert await ledger.get_pool() is pool
+        assert await ledger.coordinator_pool() is restricted
         assert not await restricted.fetchval("SELECT 1 FROM alerts")
         assert await verdict(fixture)
         assert await pool.fetchval("SELECT 1 FROM tkg_knowledge_deliveries WHERE tenant_id=$1 AND record_kind='triage_decision'", tenant)
         assert not await restricted.fetchval("SELECT 1 FROM investigation_events")
         assert not await restricted.fetchval("SELECT has_column_privilege('tkg_knowledge_deliveries','snapshot','INSERT,SELECT')")
-        assert await costs._flush_to_db(str(run), str(tenant), [costs.CallRecord("fixture", 1, 2, 3)])
+        token = durable_attempt.set((restricted, {"id": run, "tenant_id": tenant}))
+        try:
+            assert await costs._flush_to_db(str(run), str(tenant), [costs.CallRecord("fixture", 1, 2, 3)])
+        finally:
+            durable_attempt.reset(token)
+        actor, case = uuid4(), uuid4()
+        await pool.execute(
+            """INSERT INTO users(id,tenant_id,email,username,hashed_password)
+            VALUES($1,$2,$3,$4,'disabled')""",
+            actor,
+            tenant,
+            str(actor) + "@fixture.invalid",
+            str(actor),
+        )
+        await pool.execute("INSERT INTO workspace_memberships(user_id,tenant_id) VALUES($1,$2)", actor, tenant)
+        await pool.execute("INSERT INTO aisoc_cases(id,tenant_id,title) VALUES($1,$2,'test')", case, tenant)
+        request = signed(monkeypatch, tenant, actor, "case", case)
+        manual_id = await manual.launch(request, str(tenant), "case", str(case))
+        async with restricted.acquire() as c, c.transaction():
+            await queue.scope(c, tenant)
+            manual_row = await c.fetchrow("SELECT * FROM investigation_intents WHERE id=$1", UUID(manual_id))
+            assert (await runtime.subjects(c, manual_row))[0] == "test"
+            await c.fetch("SELECT * FROM investigation_case_coverage($1,$2)", tenant, case)
+            await queue.scope(c, uuid4())
+            assert not await c.fetchval("SELECT 1 FROM investigation_members")
+            assert not await c.fetchval("SELECT 1 FROM investigation_cases")
+        await manual.cancel_requested(signed(monkeypatch, tenant, actor, "cancel", UUID(manual_id)), manual_id)
         tasks = await runtime.start()
         try:
             assert len(tasks) == 3
@@ -667,7 +697,9 @@ async def test_live_restricted_workers(fixture, monkeypatch):
                 ):
                     await asyncio.sleep(0.05)
                 finish.set()
-                while await pool.fetchval("SELECT 1 FROM investigation_intents WHERE tenant_id=$1 AND execution<>'completed'", tenant):
+                while await pool.fetchval(
+                    "SELECT 1 FROM investigation_intents WHERE tenant_id=$1 AND trigger_kind='automatic' AND execution<>'completed'", tenant
+                ):
                     await asyncio.sleep(0.05)
         finally:
             for task in tasks:
@@ -692,3 +724,69 @@ async def test_ready_checkpoint_revalidates_inputs_and_wake(fixture):
     await pool.execute("UPDATE investigation_intents SET wake=wake+1 WHERE id=$1", first["id"])
     assert not await queue.claim(pool, policy, executor=True)
     assert (await queue.claim(pool, policy))["wake"] == 1
+
+
+@pytest.mark.asyncio
+async def test_attempt_activity_survives_cache_loss_and_rejects_stale_owner(fixture, monkeypatch):
+    from app.api import investigation_run_store as cache
+
+    pool, tenant, alert, _ = fixture
+    await verdict(fixture)
+    policy = Policy()
+    await runtime.process(pool, await queue.claim(pool, policy), policy)
+    row = await queue.claim(pool, policy, executor=True)
+    running = await queue.dispatch(pool, row, Coverage("not_required"), 60)
+    run = running["id"]
+    token = cache.durable_attempt.set((pool, running))
+
+    async def record(owner=tenant):
+        await cache.record_activity(run, owner, "recon", "tool_completed", operation="search_history", outcome="candidates", result_count=2)
+
+    try:
+        for _ in range(66):
+            await record()
+        await record(uuid4())
+        await cache.record_activity(run, tenant, "recon", "tool_completed", operation="untrusted")
+        assert await queue.publish(pool, running, await result(running), Coverage("not_required"), policy)
+        await record()
+    finally:
+        cache.durable_attempt.reset(token)
+    response = await manual.get(signed(monkeypatch, tenant, uuid4(), "alert", alert), str(run))
+    events = response["activity"]
+    assert [e["sequence"] for e in events] == list(range(3, 67))
+    assert events[-1]["outcome"] == "candidates" and events[-1]["result_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_addendum_compares_verified_facts_only(monkeypatch):
+    parent = uuid4()
+    previous = [{"claim": "Already known", "citations": ["old"]}]
+
+    async def history(current, assess):
+        current.recon.history = {"citations": ["old", "fresh", "unverified"], "citation_evidence": {"old": {}, "fresh": {}}}
+        return {
+            "historical_claims": [
+                previous[0],
+                {"claim": "Updated assessment", "citations": ["fresh"]},
+                {"claim": "Candidate only", "citations": ["unverified"]},
+            ]
+        }
+
+    monkeypatch.setattr(runtime.recon, "assess_with_history", history)
+    state = InvestigatorState(case_id=str(uuid4()), tenant_id=str(uuid4()))
+    revised = await runtime.followup(state, parent, previous)
+    assert str(parent) in revised.report_md and "Updated assessment" in revised.report_md
+    assert "Already known" not in revised.report_md and "unverified" not in revised.report_md
+    assert "confidence unchanged" in revised.report_md
+
+
+@pytest.mark.asyncio
+async def test_paused_workspace_can_drain_without_accepting_new_intents(fixture, monkeypatch):
+    pool, tenant, _, _ = fixture
+    await verdict(fixture)
+    monkeypatch.setenv("AISOC_INVESTIGATION_WORKSPACES", "{}")
+    assert not await queue.claim(pool, Policy())
+    monkeypatch.setenv("AISOC_INVESTIGATION_WORKSPACES", '{"' + str(tenant) + '":"drain"}')
+    assert await verdict(fixture, run_id=uuid4())
+    assert await pool.fetchval("SELECT count(*) FROM investigation_intents WHERE tenant_id=$1", tenant) == 1
+    assert await queue.claim(pool, Policy())

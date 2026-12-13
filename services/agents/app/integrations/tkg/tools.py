@@ -243,7 +243,9 @@ class ReconInvestigationMemory:
 class Session:
     def __init__(self, pool, http, workspace, alert_id, connector, bindings, limits, *, seeds=None, case_total=None,
                  case_eligible=None, seed_metadata=None, omitted_bindings=0, investigation_id=None,
-                 case_identity=None, case_bindings=(), case_revision_counts=None):
+                 case_identity=None, case_bindings=(), case_revision_counts=None, pending_anchor=None, scoped=False):
+        self.scoped = scoped
+        self.pending_anchor = pending_anchor
         self.pool, self.http = pool, http
         self.workspace, self.alert_id, self.connector = workspace, alert_id, connector
         self.bindings, self.limits = bindings, limits
@@ -325,10 +327,10 @@ class Session:
             if case_root and self.case_revision_counts is not None:
                 async with self.pool.acquire() as conn, conn.transaction():
                     await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", str(self.workspace))
-                    from app.coordinator.intents import Policy
                     query = "SELECT state='complete_bound_revision' FROM investigation_case_coverage($1,$2) WHERE binding_id=$3"
                     complete = await conn.fetchval(
-                        query if Policy().coordinator_enabled else """SELECT state='complete_bound_revision' FROM tkg_case_delivery_coverage($1,$2)
+                        query if self.scoped else
+                        """SELECT state='complete_bound_revision' FROM tkg_case_delivery_coverage($1,$2)
                         WHERE binding_id=$3""", self.workspace, self.case_identity, b.id,
                     )
                 if not complete:
@@ -474,6 +476,11 @@ class Session:
         if self.calls >= self.limits.max_tool_calls:
             return [{"tool": "tkg." + name, "status": "call_budget"}]
         self.calls += 1
+        if self.pending_anchor is not None and (
+            self.calls != 1 or name != "search_history" or args.get("q") != self.pending_anchor
+            or args.get("as_of") is not None
+        ):
+            return [{"tool": "tkg." + name, "status": "unauthorized_seed"}]
         deadline = time.monotonic() + self.limits.tool_deadline(name)
         results = []
         seed_id = args.get("seed_id", "seed-1")

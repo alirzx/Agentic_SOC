@@ -3,3 +3,5 @@ Cite the exact KB and fact pair visible in the final context. A document or chun
 A TriageDecision connected by has decision is an attributed SOC decision. Keep all reported verdict labels distinct. A verdict and its score do not prove malicious activity. Check the review state and cite the matching fact only when it has eligible evidence. Case membership comes from part of case and its temporal scope. Check completeness before treating a bounded subset as the full Case.
 
 When case_graph_snapshot_unverified is true or a membership fact is an unverified_graph_slice, describe only the memberships and evidence observed. A bound revision count attests to delivery for a binding. The graph can expose different parts at different times. Include pending or incomplete revisions in the assessment caveats.
+
+Attribute prior verdicts to their source and date. Repeated decisions about the same evidence provide no independent corroboration. Compare validity times with observation and recording times. Lower confidence for stale, inferred or contested links. Explain unresolved conflicts without selecting a convenient side.

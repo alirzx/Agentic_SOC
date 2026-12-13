@@ -48,6 +48,7 @@ class LedgerPersistError(RuntimeError):
 
 
 _POOL: asyncpg.Pool | None = None
+_COORDINATOR_POOL: asyncpg.Pool | None = None
 _KAFKA_PRODUCER: Any | None = None
 
 
@@ -81,8 +82,40 @@ async def get_pool() -> asyncpg.Pool | None:
         return None
 
 
+async def open_coordinator_pool():
+    """Called once during startup, before any worker. Never fall back after a connection error."""
+    global _COORDINATOR_POOL
+    dsn = os.getenv("AISOC_INVESTIGATION_DATABASE_URL", "").strip()
+    if not dsn or _COORDINATOR_POOL is not None:
+        return await coordinator_pool()
+    default = await get_pool()
+    if default is None:
+        raise ValueError("Missing Agents database")
+    pool = await asyncpg.create_pool(dsn=_normalise_dsn(dsn), min_size=1, max_size=4, command_timeout=10)
+    try:
+        identity = "SELECT current_database(),inet_server_addr(),inet_server_port()"
+        if await pool.fetchrow(identity) != await default.fetchrow(identity):
+            raise ValueError("Investigation database must match the Agents database")
+    except BaseException:
+        await pool.close()
+        raise
+    _COORDINATOR_POOL = pool
+    return pool
+
+
+async def coordinator_pool():
+    if _COORDINATOR_POOL is not None:
+        return _COORDINATOR_POOL
+    if os.getenv("AISOC_INVESTIGATION_DATABASE_URL", "").strip():
+        raise LedgerPersistError("Restricted database has not been initialized")
+    return await get_pool()
+
+
 async def close_pool() -> None:
-    global _POOL
+    global _POOL, _COORDINATOR_POOL
+    if _COORDINATOR_POOL is not None:
+        await _COORDINATOR_POOL.close()
+        _COORDINATOR_POOL = None
     if _POOL is not None:
         await _POOL.close()
         _POOL = None
@@ -537,7 +570,7 @@ async def persist_auto_triage(
     :class:`LedgerPersistError` on a real DB error so the caller can retry /
     dead-letter. A completed run therefore always carries a non-null verdict.
     """
-    pool = await get_pool()
+    pool = await coordinator_pool() if coordinate else await get_pool()
     if pool is None:
         return False
 
@@ -703,12 +736,10 @@ async def record_suppression(
             tenant_id = await _resolve_tenant_id(conn, tenant_ref)
             if tenant_id is None:
                 return False
-            from app.coordinator.intents import Policy
             await _set_rls_context(conn, tenant_id)
-            table = "investigation_suppressions" if Policy().coordinator_enabled else "aisoc_outcome_suppressions"
             await conn.execute(
-                f"""
-                INSERT INTO {table}
+                """
+                INSERT INTO aisoc_outcome_suppressions
                     (id, tenant_id, signature, alert_id, disposition, prior_author, created_at)
                 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, now())
                 """,

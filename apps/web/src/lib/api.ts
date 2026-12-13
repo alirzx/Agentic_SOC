@@ -2404,7 +2404,7 @@ export const casesApi = {
     ),
 
   getInvestigation: (caseId: string, runId: string, options?: FetchOptions) =>
-    request<{
+    request<InvestigationProgress & {
       run_id: string;
       case_id: string;
       status: string;
@@ -3804,9 +3804,19 @@ export const threatIntelApi = {
 
 // ─── AI Agents ────────────────────────────────────────────────────────────────
 
-export interface AgentInvestigation {
+export interface InvestigationProgress {
+  generation?: number | null;
+  knowledge?: string | null;
+  stage?: string | null;
+  reassessment_id?: string | null;
+  reassessment_status?: string | null;
+  parent_id?: string | null;
   activity?: Array<{ schema_version: 1; sequence: number; timestamp: string; stage: string;
-    event_type: string; operation?: string | null; duration_ms?: number | null }>;
+    event_type: string; operation?: string | null; duration_ms?: number | null;
+    iteration?: number | null; result_count?: number | null; outcome?: string | null }>;
+}
+
+export interface AgentInvestigation extends InvestigationProgress {
   id: string;
   alertId: string;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'closed';

@@ -166,7 +166,12 @@ async def _flush_to_db(
 ) -> bool | None:
     if not records:
         return None
-    pool = await _get_pool()
+    from app.api.investigation_run_store import durable_attempt
+
+    attempt = durable_attempt.get()
+    if attempt and (str(attempt[1]["tenant_id"]) != str(tenant_id) or str(attempt[1]["id"]) != str(run_id)):
+        return False
+    pool = attempt[0] if attempt else await _get_pool()
     if pool is None:
         return False
 
@@ -174,7 +179,7 @@ async def _flush_to_db(
              "completion": r.completion_tokens, "cost": r.cost_usd, "latency": r.latency_ms}
             for r in records]
     try:
-        from app.coordinator.intents import Policy, scope
+        from app.coordinator.intents import scope
         sql = """
                 WITH calls AS (
                     SELECT * FROM jsonb_to_recordset($3::jsonb) AS c(
@@ -196,7 +201,7 @@ async def _flush_to_db(
                     call_count = aisoc_run_costs.call_count + EXCLUDED.call_count, recorded_at = now()
             """
         async with pool.acquire() as conn:
-            if Policy().coordinator_enabled:
+            if attempt:
                 scoped = sql.replace("aisoc_run_cost_call_ids", "investigation_cost_calls").replace("aisoc_run_costs", "investigation_costs")
                 async with conn.transaction():
                     await scope(conn, tenant_id)
