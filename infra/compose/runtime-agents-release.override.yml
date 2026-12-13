@@ -1,0 +1,6 @@
+services:
+  agents:
+    image: "${AISOC_AGENTS_RELEASE_IMAGE:?Set AISOC_AGENTS_RELEASE_IMAGE}"
+    build:
+      labels:
+        org.opencontainers.image.revision: "${AISOC_AGENTS_RELEASE_REVISION:?Set AISOC_AGENTS_RELEASE_REVISION}"
