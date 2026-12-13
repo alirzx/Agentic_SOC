@@ -48,11 +48,22 @@ __all__ = ["AgentsTenantAuthError", "signed_tenant_headers"]
 
 def investigation_approval(user, kind, subject, nonce=None, immediate=False):
     """Short-lived delegation for a workspace user already authorized by the endpoint."""
+    import json
     import time
+
     from fastapi import HTTPException
 
     if os.getenv("AISOC_INVESTIGATION_COORDINATOR_ENABLED", "").strip().lower() not in ("1", "true", "on", "yes"):
         return {}
+    try:
+        scopes = {uuid.UUID(k): v for k, v in json.loads(os.getenv("AISOC_INVESTIGATION_WORKSPACES") or "{}").items()}
+        mode = scopes.get(uuid.UUID(str(user.tenant_id)))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(503, "Invalid investigation policy") from exc
+    if mode is None or (mode == "drain" and kind != "cancel"):
+        return {}
+    if mode not in ("coordinate", "gate", "reassess", "drain"):
+        raise HTTPException(503, "Invalid investigation policy")
     if not user.explicit_workspace or user.scopes is not None:
         raise HTTPException(403, "Select an authenticated user workspace")
     key = os.environ.get(TENANT_SIGNING_KEY_ENV, "").encode()

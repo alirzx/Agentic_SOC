@@ -25,6 +25,8 @@ async def fixture(monkeypatch):
     if not url:
         pytest.skip("requires migrated disposable database")
     tenant, alert, run = uuid4(), uuid4(), uuid4()
+    monkeypatch.setenv("AISOC_INVESTIGATION_WORKSPACES", '{"' + str(tenant) + '":"reassess"}')
+    monkeypatch.setenv("AISOC_INVESTIGATION_COORDINATOR_ENABLED", "1")
     async with asyncpg.create_pool(url, min_size=1, max_size=3) as pool:
         monkeypatch.setattr(ledger, "_POOL", pool)
         await pool.execute("INSERT INTO tenants(id,name,slug) VALUES($1,'Queue',$2)", tenant, str(tenant))
@@ -114,6 +116,8 @@ async def test_lease_fence_terminal_and_duplicate(fixture):
     assert not await queue.renew(pool, first, policy)
     ready = Coverage("ready", "current")
     assert not await queue.dispatch(pool, first, ready, 30)
+    assert await queue.admit(pool, second, ready)
+    second = await queue.claim(pool, policy, tenant, executor=True)
     running = await queue.dispatch(pool, second, ready, 30)
     assert await queue.renew(pool, running, policy)
     state = await result(running)
@@ -189,11 +193,14 @@ async def test_no_waiter_slot_and_one_followup(fixture, monkeypatch):
     assert await pool.fetchval("SELECT execution FROM investigation_intents WHERE id=$1", first["id"]) == "waiting"
     await pool.execute("UPDATE investigation_intents SET next_attempt=now(),knowledge_deadline=now() WHERE id=$1", first["id"])
     await runtime.process(pool, await queue.claim(pool, policy, tenant), policy)
+    assert calls == []
+    await runtime.process(pool, await queue.claim(pool, policy, tenant, executor=True), policy)
     assert calls == ["automatic"]
     history = Coverage("ready", "updated")
     child = await queue.claim(pool, policy, tenant)
     assert child["parent_id"] == first["id"]
     await runtime.process(pool, child, policy)
+    await runtime.process(pool, await queue.claim(pool, policy, tenant, executor=True), policy)
     assert calls == ["automatic", "reassessment"]
     assert not await queue.claim(pool, policy, tenant)
 
@@ -283,14 +290,24 @@ async def test_due_role_scope_and_lease(fixture):
         await tx.start()
         try:
             assert not await c.fetchval("SELECT has_function_privilege('aisoc_app','investigation_due_tenant()','EXECUTE')")
-            await c.execute(f"CREATE ROLE {role} NOLOGIN; GRANT INSERT ON investigation_runs TO {role}")
+            await c.execute(f"CREATE ROLE {role} NOLOGIN")
             await c.execute("SELECT set_config('aisoc.coordinator_role',$1,true)", role)
             await c.execute((Path(__file__).resolve().parents[2] / "api/scripts/provision_investigation_coordinator.sql").read_text())
+            await c.execute((Path(__file__).resolve().parents[2] / "api/scripts/provision_investigation_coordinator.sql").read_text())
             await c.execute(f"SET LOCAL ROLE {role}")
-            assert await c.fetchval("SELECT investigation_due_tenant()") is not None
+            assert await c.fetchval("SELECT workspace FROM investigation_pick($1,false,2,1)", [tenant]) == tenant
+            assert not await c.fetchval("SELECT has_column_privilege('tkg_alert_deliveries','payload','SELECT')")
+            assert not await c.fetchval("SELECT has_table_privilege('investigation_events','DELETE')")
             assert not await c.fetchval("SELECT count(*) FROM investigation_intents")
             await queue.scope(c, tenant)
             assert await c.fetchval("SELECT count(*) FROM investigation_intents") == 1
+            from app.coordinator.readiness import subjects
+
+            owned = await c.fetchrow("SELECT * FROM investigation_intents")
+            await subjects(c, owned)
+            await c.execute("UPDATE investigation_intents SET reason='probe'")
+            await queue.scope(c, uuid4())
+            assert not await c.fetchval("SELECT count(*) FROM investigation_intents")
             assert not await c.fetchval("SELECT has_column_privilege('investigation_intents','actor_id','UPDATE')")
         finally:
             await tx.rollback()
@@ -393,6 +410,7 @@ async def test_bound_before_verdict_and_protected_execution(fixture, monkeypatch
     monkeypatch.setattr(runtime, "notify", noop)
     row = await queue.claim(pool, policy, tenant)
     await runtime.process(pool, row, policy)
+    await runtime.process(pool, await queue.claim(pool, policy, tenant, executor=True), policy)
     assert calls == ["knowledge/readiness"] * 2 + ["model"]
     assert not grant.get()
     request = signed(monkeypatch, tenant, uuid4(), "alert", alert)
@@ -541,3 +559,136 @@ async def test_case_root_wakes_only_once_for_duplicate_receipt(fixture, monkeypa
     await pool.execute("UPDATE tkg_alert_deliveries SET state='bound' WHERE tenant_id=$1", tenant)
     await queue.release(pool, row, "waiting", "pending", "pending", policy)
     assert (await queue.claim(pool, policy, tenant))["wake"] == 1
+
+
+def test_workspace_rollout_and_global_kill(monkeypatch):
+    demo, other, actor, subject = [uuid4() for _ in range(4)]
+    policy = Policy(coordinator_enabled=True, knowledge_gate_enabled=True, workspaces={demo: "gate"})
+    assert policy.effective(demo).knowledge_gate_enabled
+    assert not policy.effective(other).coordinator_enabled
+    assert not Policy(workspaces={demo: "gate"}).effective(demo).coordinator_enabled
+    monkeypatch.setenv("AISOC_INVESTIGATION_WORKSPACES", '{"' + str(demo) + '":"gate"}')
+    assert signed(monkeypatch, demo, actor, "alert", subject).headers.get("X-Investigation-Approval")
+    assert not signed(monkeypatch, other, actor, "alert", subject).headers.get("X-Investigation-Approval")
+
+
+@pytest.mark.asyncio
+async def test_independent_pools_and_workspace_fairness(fixture, monkeypatch):
+    pool, tenant, alert, _ = fixture
+    other, target = uuid4(), uuid4()
+    monkeypatch.setenv("AISOC_INVESTIGATION_WORKSPACES", f'{{"{tenant}":"gate","{other}":"gate"}}')
+    await pool.execute("INSERT INTO tenants(id,name,slug) VALUES($1,'Other',$2)", other, str(other))
+    await pool.execute("INSERT INTO alerts(id,tenant_id,title,severity) VALUES($1,$2,'other','medium')", target, other)
+    policy = Policy(workers=1, evaluators=2, tenant_evaluators=2, workspaces={tenant: "gate", other: "gate"})
+    for _ in range(4):
+        await verdict(fixture, run_id=uuid4())
+    first = await queue.claim(pool, policy)
+    await queue.admit(pool, first, Coverage("not_required"))
+    executor = await queue.claim(pool, policy, executor=True)
+    running = await queue.dispatch(pool, executor, Coverage("not_required"), 60)
+    assert running
+    await verdict((pool, other, target, uuid4()))
+    second = await queue.claim(pool, policy)
+    assert second["tenant_id"] == other
+    await queue.admit(pool, second, Coverage("not_required"))
+    assert not await queue.claim(pool, policy, executor=True)
+    claims = await asyncio.gather(*(queue.claim(pool, policy, tenant) for _ in range(3)))
+    assert 1 <= sum(bool(c) for c in claims) <= 2
+    if sum(bool(c) for c in claims) == 1:
+        assert await queue.claim(pool, policy, tenant)
+    assert not await queue.claim(pool, policy, tenant)
+    await queue.cancel(pool, other, second["id"])
+
+
+@pytest.mark.asyncio
+async def test_live_restricted_workers(fixture, monkeypatch):
+    from app.core import cost_telemetry as costs
+
+    pool, tenant, alert, run = fixture
+    role = "synthetic_" + uuid4().hex
+    script = (Path(__file__).resolve().parents[2] / "api/scripts/provision_investigation_coordinator.sql").read_text()
+    async with pool.acquire() as c, c.transaction():
+        await c.execute(f"CREATE ROLE {role} NOLOGIN")
+        await c.execute("SELECT set_config('aisoc.coordinator_role',$1,true)", role)
+        await c.execute(script)
+        await c.execute(script)
+
+    async def restrict(c):
+        await c.execute(f"SET ROLE {role}")
+
+    connector = uuid4()
+    await pool.execute("INSERT INTO connectors(id,tenant_id,name,connector_type) VALUES($1,$2,'fixture','splunk')", connector, tenant)
+    await pool.execute("UPDATE alerts SET connector_id=$1,connector_type='splunk' WHERE id=$2", connector, alert)
+    await pool.execute(
+        """INSERT INTO workspace_tkg_bindings
+       (id,tenant_id,instance,kb_id,source_id,tkg_tenant,source_system,source_instance,connector_id,enabled,derived_knowledge)
+       VALUES($1,$2,'test',$3,$4,'blue','splunk',$5,$6,true,true)""",
+        uuid4(),
+        tenant,
+        uuid4(),
+        uuid4(),
+        str(tenant),
+        connector,
+    )
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def analyze(row, *args):
+        started.set()
+        await finish.wait()
+        return await result(row)
+
+    async def noop(*args):
+        pass
+
+    monkeypatch.setattr(runtime, "investigate", analyze)
+    monkeypatch.setattr(runtime, "notify", noop)
+    monkeypatch.setattr(runtime, "privacy_enabled", lambda: True)
+    monkeypatch.setattr(runtime, "privacy_required", lambda: True)
+    monkeypatch.setenv("AISOC_AGENTS_TENANT_SIGNING_KEY", uuid4().hex)
+    monkeypatch.setenv("AISOC_INVESTIGATION_SCAN_SECONDS", "1")
+    monkeypatch.setenv("AISOC_INVESTIGATION_WORKERS", "1")
+    async with asyncpg.create_pool(os.environ["TKG_TEST_CHAIN_DSN"], min_size=1, max_size=4, setup=restrict) as restricted:
+        monkeypatch.setattr(ledger, "_POOL", restricted)
+        monkeypatch.setattr(costs, "_get_pool", ledger.get_pool)
+        assert not await restricted.fetchval("SELECT 1 FROM alerts")
+        assert await verdict(fixture)
+        assert await pool.fetchval("SELECT 1 FROM tkg_knowledge_deliveries WHERE tenant_id=$1 AND record_kind='triage_decision'", tenant)
+        assert not await restricted.fetchval("SELECT 1 FROM investigation_events")
+        assert not await restricted.fetchval("SELECT has_column_privilege('tkg_knowledge_deliveries','snapshot','INSERT,SELECT')")
+        assert await costs._flush_to_db(str(run), str(tenant), [costs.CallRecord("fixture", 1, 2, 3)])
+        tasks = await runtime.start()
+        try:
+            assert len(tasks) == 3
+            async with asyncio.timeout(12):
+                await started.wait()
+                assert await verdict(fixture, run_id=uuid4())
+                while not await pool.fetchval(
+                    "SELECT 1 FROM investigation_intents WHERE tenant_id=$1 AND ready_at IS NOT NULL AND execution='waiting'", tenant
+                ):
+                    await asyncio.sleep(0.05)
+                finish.set()
+                while await pool.fetchval("SELECT 1 FROM investigation_intents WHERE tenant_id=$1 AND execution<>'completed'", tenant):
+                    await asyncio.sleep(0.05)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_ready_checkpoint_revalidates_inputs_and_wake(fixture):
+    pool, tenant, alert, _ = fixture
+    policy = Policy()
+    await verdict(fixture)
+    first = await queue.claim(pool, policy)
+    await runtime.process(pool, first, policy)
+    await pool.execute("UPDATE alerts SET title='changed' WHERE id=$1", alert)
+    worker = await queue.claim(pool, Policy(), executor=True)
+    assert worker["checkpoint_digest"]
+    await runtime.process(pool, worker, Policy())
+    assert await pool.fetchval("SELECT reason FROM investigation_intents WHERE id=$1", first["id"]) == "revision_changed"
+    await pool.execute("UPDATE investigation_intents SET next_attempt=now() WHERE id=$1", first["id"])
+    await runtime.process(pool, await queue.claim(pool, policy), policy)
+    await pool.execute("UPDATE investigation_intents SET wake=wake+1 WHERE id=$1", first["id"])
+    assert not await queue.claim(pool, policy, executor=True)
+    assert (await queue.claim(pool, policy))["wake"] == 1

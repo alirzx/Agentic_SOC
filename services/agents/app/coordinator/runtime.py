@@ -15,7 +15,7 @@ from app.investigator.state import InvestigatorState, StepKind
 from app.privacy.context import async_privacy_context, privacy_enabled, privacy_required
 
 from . import queue
-from .intents import Denied, Policy, partial_history
+from .intents import Denied, Policy, digest, partial_history
 from .readiness import decide, observe, subjects
 
 log = structlog.get_logger()
@@ -93,12 +93,33 @@ async def investigate(row, title, raw, coverage):
         case_grant.reset(case_token)
 
 
-async def execute(pool, row, coverage, policy):
-    title, raw, bindings = await snapshot(pool, row)
-    if coverage.state == "ready":
-        current = await observe(pool, row, bindings, policy)
-        if current.state != "ready" or current.fingerprint != coverage.fingerprint:
-            raise ValueError("revision changed")
+def checkpoint(row, title, raw, coverage, policy):
+    # A ready record survives process restarts. An intervening claim invalidates it.
+    generation = row["generation"] - int(row["executor"])
+    return digest(
+        [
+            "investigator-v1.1",
+            "readiness-v1",
+            Limits().profile,
+            row["tenant_id"],
+            row["subject_kind"],
+            row["subject_id"],
+            row["id"],
+            row["revision"],
+            row["authority_digest"],
+            generation,
+            row["wake"],
+            title,
+            raw,
+            policy.knowledge_gate_enabled,
+            coverage.state,
+            coverage.fingerprint,
+            coverage.semantic,
+        ]
+    )
+
+
+async def execute(pool, row, coverage, policy, title, raw):
     from app.api import investigation_run_store as cache
     from app.api.alert_investigate import _map_actions, _map_recommendations
 
@@ -162,6 +183,9 @@ async def notify(row, status):
 
 
 async def process(pool, row, policy):
+    policy = policy.effective(row["tenant_id"], existing=True)
+    if not policy.coordinator_enabled:
+        return
     knowledge = row["knowledge"]
     try:
         if row["too_late"] or row["failures"] >= policy.attempt_limit or row["attempts"] >= policy.attempt_limit:
@@ -172,7 +196,7 @@ async def process(pool, row, policy):
             return
         if not row["actor_id"] and os.getenv("AISOC_AGENT_ESCALATE_TO_GRAPH", "1").strip().lower() in {"0", "false", "no", "off"}:
             raise Denied
-        _, _, bindings = await snapshot(pool, row)
+        title, raw, bindings = await snapshot(pool, row)
         with seconds.time():
             coverage = await observe(pool, row, bindings, policy)
         knowledge = coverage.state
@@ -180,6 +204,14 @@ async def process(pool, row, policy):
         observations.labels(knowledge, action).inc()
         if action != "running":
             await queue.release(pool, row, action, knowledge, knowledge, policy)
+            return
+        proof = checkpoint(row, title, raw, coverage, policy)
+        if not row["executor"]:
+            if not await queue.admit(pool, row, coverage, proof):
+                await queue.release(pool, row, "waiting", knowledge, "dependency_changed", policy)
+            return
+        if proof != row["checkpoint_digest"] or coverage.fingerprint != row["context_digest"] or knowledge != row["knowledge"]:
+            await queue.release(pool, row, "waiting", knowledge, "revision_changed", policy)
             return
         budget = investigation_settings().deadline_seconds
         if row["parent_id"]:
@@ -193,7 +225,7 @@ async def process(pool, row, policy):
             await queue.release(pool, row, "failed", knowledge, "execution_deadline", policy)
             return
         async with asyncio.timeout(row["remaining"]):
-            task = asyncio.create_task(execute(pool, row, coverage, policy))
+            task = asyncio.create_task(execute(pool, row, coverage, policy, title, raw))
             try:
                 while not task.done():
                     done, _ = await asyncio.wait([task], timeout=policy.heartbeat_seconds)
@@ -211,10 +243,10 @@ async def process(pool, row, policy):
         await queue.release(pool, row, "retry_pending" if retry else "failed", knowledge, "analysis_unacknowledged", policy)
 
 
-async def loop(pool, policy):
+async def loop(pool, policy, executor):
     while True:
         try:
-            row = await queue.claim(pool, policy)
+            row = await queue.claim(pool, policy, executor=executor)
             if row:
                 await process(pool, row, policy)
                 continue
@@ -239,12 +271,20 @@ async def start():
         raise ValueError("Coordinator requires signed scope")
     pool = await ledger.get_pool()
     if pool is None or not await pool.fetchval("""SELECT
-         has_function_privilege('public.investigation_due_tenant()', 'EXECUTE')
+         has_function_privilege('public.investigation_pick(uuid[],boolean,integer,integer)', 'EXECUTE')
          AND has_table_privilege('investigation_intents','SELECT')
+         AND has_table_privilege('investigation_members','SELECT')
+         AND NOT has_column_privilege('tkg_alert_deliveries','payload','SELECT')
+         AND NOT has_table_privilege('investigation_events','UPDATE,DELETE,TRUNCATE')
          AND has_table_privilege('investigation_intents','INSERT')
+         AND has_column_privilege('investigation_intents','checkpoint_digest','UPDATE')
          AND has_column_privilege('investigation_intents','execution','UPDATE')
          AND has_column_privilege('investigation_intents','case_roots','UPDATE')
          AND NOT has_column_privilege('investigation_intents','actor_id','UPDATE')
          AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls))"""):
-        raise ValueError("Coordinator requires migrations 106–108 and writer grants")
-    return [asyncio.create_task(loop(pool, policy)) for _ in range(policy.workers)]
+        raise ValueError("Coordinator requires migrations 106–111 and writer grants")
+    return [
+        asyncio.create_task(loop(pool, policy, executor))
+        for executor, count in ((False, policy.evaluators), (True, policy.workers))
+        for _ in range(count)
+    ]

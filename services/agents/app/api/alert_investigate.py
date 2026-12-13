@@ -29,7 +29,7 @@ from app.api import investigation_run_store as run_store
 from app.investigator import InvestigatorOrchestrator
 from app.privacy.context import PrivacyConfigurationError
 from app.llm.gateway_config import validate_gateway_config
-from app.privacy.tenant import require_run_owner, resolve_tenant_for_llm, trusted_workflow_tenant
+from app.privacy.tenant import require_run_owner, resolve_request_tenant, resolve_tenant_for_llm, trusted_workflow_tenant
 
 logger = structlog.get_logger()
 
@@ -343,7 +343,7 @@ async def get_alert_investigation(run_id: str, request: Request) -> AgentInvesti
     if run:
         await require_run_owner(request, run.get("_tenant_owner"))
     if not run or run.get("status") not in run_store.TERMINAL_STATES:
-        run = await _hydrate_from_ledger(run_id, cached=run) or run
+        run = await _hydrate_from_ledger(run_id, cached=run, tenant=resolve_request_tenant(request)) or run
     if not run:
         raise HTTPException(status_code=404, detail="Investigation run not found")
     await require_run_owner(request, run.get("_tenant_owner"))
@@ -359,14 +359,14 @@ async def get_alert_investigation(run_id: str, request: Request) -> AgentInvesti
     return AgentInvestigationOut.model_validate(run)
 
 
-async def _hydrate_from_ledger(run_id: str, *, cached=None) -> dict[str, Any] | None:
+async def _hydrate_from_ledger(run_id: str, *, cached=None, tenant=None) -> dict[str, Any] | None:
     """Rebuild a poll document from ``investigation_runs`` when the store misses."""
     try:
         from app.investigator import ledger
     except ImportError:
         return None
     try:
-        row = await ledger.fetch_run(UUID(run_id))
+        row = await ledger.fetch_run(UUID(run_id), tenant)
     except (ValueError, TypeError):
         return None
     if not row:

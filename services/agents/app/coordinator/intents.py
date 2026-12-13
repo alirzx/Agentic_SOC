@@ -3,6 +3,8 @@
 import hashlib
 import json
 from contextvars import ContextVar
+from typing import Literal
+from uuid import UUID
 
 from prometheus_client import Counter
 from pydantic import Field, model_validator
@@ -16,6 +18,26 @@ partial_history = ContextVar("partial_history", default=False)
 
 class Policy(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AISOC_INVESTIGATION_", env_ignore_empty=True)
+    workspaces: dict[UUID, Literal["coordinate", "gate", "reassess", "drain"]] = {}
+    evaluators: int = Field(2, ge=1, le=8)
+    tenant_evaluators: int = Field(1, ge=1, le=8)
+    tenant_executors: int = Field(1, ge=1, le=4)
+
+    def effective(self, tenant, *, existing=False):
+        try:
+            mode = self.workspaces.get(UUID(str(tenant)))
+        except ValueError:
+            mode = None
+        enabled = self.coordinator_enabled and bool(mode) and (mode != "drain" or existing)
+        gate = enabled and self.knowledge_gate_enabled and mode in ("gate", "reassess", "drain")
+        return self.model_copy(
+            update={
+                "coordinator_enabled": enabled,
+                "knowledge_gate_enabled": gate,
+                "reassessment_enabled": gate and self.reassessment_enabled and mode in ("reassess", "drain"),
+            }
+        )
+
     coordinator_enabled: bool = False
     knowledge_gate_enabled: bool = False
     reassessment_enabled: bool = False
@@ -65,13 +87,11 @@ async def authority(conn, tenant, kind, subject, actor):
     person = None
     if actor:
         person = await conn.fetchrow(
-            """SELECT u.role,m.id,m.role AS membership,
+            """SELECT m.role,m.id,m.membership,
                 ARRAY(SELECT p.name FROM user_roles ur JOIN roles r ON r.id=ur.role_id
                 JOIN role_permissions rp ON rp.role_id=r.id JOIN permissions p ON p.id=rp.permission_id
-                WHERE ur.user_id=u.id AND r.tenant_id=$1 ORDER BY p.name) AS permissions
-            FROM users u
-           JOIN workspace_memberships m ON m.user_id=u.id AND m.tenant_id=$1
-           WHERE u.id=$2 AND u.is_active""",
+                WHERE ur.user_id=m.user_id AND r.tenant_id=$1 ORDER BY p.name) AS permissions
+            FROM investigation_members m WHERE m.tenant_id=$1 AND m.user_id=$2""",
             tenant,
             actor,
         )
@@ -80,14 +100,14 @@ async def authority(conn, tenant, kind, subject, actor):
     if kind == "alert":
         record = await conn.fetchrow(
             """SELECT a.title,a.severity,a.connector_id,c.id AS case_id,a.status,a.disposition
-            FROM alerts a LEFT JOIN aisoc_cases c ON c.tenant_id=a.tenant_id AND c.id=a.case_id
+            FROM alerts a LEFT JOIN investigation_cases c ON c.tenant_id=a.tenant_id AND c.id=a.case_id
             WHERE a.tenant_id=$1 AND a.id=$2""",
             tenant,
             subject,
         )
     else:
         record = await conn.fetchrow(
-            """SELECT title,severity,status,alert_ids FROM aisoc_cases
+            """SELECT title,severity,status,alert_ids FROM investigation_cases
            WHERE tenant_id=$1 AND id=$2""",
             tenant,
             subject,
@@ -168,6 +188,9 @@ async def enqueue(conn, policy, tenant, kind, subject, revision, *, actor=None, 
 
 async def from_verdict(conn, tenant, run_id, alert_id, policy):
     """Also usable for a single explicitly reviewed missing handoff. No history scan."""
+    policy = policy.effective(tenant)
+    if not policy.coordinator_enabled:
+        return None
     await scope(conn, tenant)
     row = await conn.fetchrow(
         """SELECT e.id,e.payload,a.severity,a.status,a.disposition

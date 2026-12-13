@@ -44,7 +44,7 @@ async def database():
 
 
 async def launch(request, workspace, kind, subject):
-    policy = Policy()
+    policy = Policy().effective(workspace)
     if not policy.coordinator_enabled:
         if request.headers.get("X-Investigation-Approval"):
             raise HTTPException(503, "Coordinator disabled")
@@ -158,7 +158,7 @@ async def cancel_requested(request, run):
         ident = UUID(run)
     except ValueError as exc:
         raise HTTPException(404, "Run unavailable") from exc
-    if not Policy().coordinator_enabled:
+    if not Policy().effective(tenant, existing=True).coordinator_enabled:
         raise HTTPException(404, "Coordinator disabled")
     actor, _, _ = signed_actor(request, tenant, "cancel", ident)
     if not await cancel(await database(), tenant, ident, actor):

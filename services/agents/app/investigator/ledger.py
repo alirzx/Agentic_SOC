@@ -123,7 +123,8 @@ async def resolve_tenant(tenant_ref: str) -> uuid.UUID | None:
 async def _set_rls_context(conn: asyncpg.Connection, tenant_id: uuid.UUID) -> None:
     """Match the API service's set_rls_context — required so the audit-log
     immutability trigger and tenant policies allow our INSERTs."""
-    await conn.execute("SELECT set_config('app.tenant_id', $1, true)", str(tenant_id))
+    from app.coordinator.intents import scope
+    await scope(conn, tenant_id)
 
 
 async def start_run(
@@ -143,7 +144,7 @@ async def start_run(
         return None
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             tenant_id = await _resolve_tenant_id(conn, tenant_ref)
             if tenant_id is None:
                 # Loud, not debug (issue #601): the Investigation Ledger is a
@@ -211,7 +212,7 @@ async def record_event(
     ts = timestamp or datetime.utcnow()
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             await _set_rls_context(conn, tenant_id)
             await conn.execute(
                 """
@@ -258,7 +259,7 @@ async def find_event_id_by_seq(
     if pool is None:
         return None
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             await _set_rls_context(conn, tenant_id)
             row = await conn.fetchrow(
                 """
@@ -303,7 +304,7 @@ async def record_artifact(
     size = len(content.encode("utf-8"))
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             await _set_rls_context(conn, tenant_id)
             await conn.execute(
                 """
@@ -350,7 +351,7 @@ async def complete_run(
         return
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             await _set_rls_context(conn, tenant_id)
             outcome = await conn.execute(
                 """
@@ -389,7 +390,7 @@ async def complete_run(
         )
 
 
-async def fetch_run(run_id: uuid.UUID) -> dict[str, Any] | None:
+async def fetch_run(run_id: uuid.UUID, tenant=None) -> dict[str, Any] | None:
     """Load one ``investigation_runs`` row (+ latest report_md artifact).
 
     Used by poll endpoints when the Redis/in-memory run store misses after an
@@ -399,7 +400,9 @@ async def fetch_run(run_id: uuid.UUID) -> dict[str, Any] | None:
     if pool is None:
         return None
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
+            if tenant:
+                await _set_rls_context(conn, uuid.UUID(str(tenant)))
             row = await conn.fetchrow(
                 """
                 SELECT id, tenant_id, case_id, alert_summary, model_used,
@@ -696,13 +699,16 @@ async def record_suppression(
     if pool is None:
         return False
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             tenant_id = await _resolve_tenant_id(conn, tenant_ref)
             if tenant_id is None:
                 return False
+            from app.coordinator.intents import Policy
+            await _set_rls_context(conn, tenant_id)
+            table = "investigation_suppressions" if Policy().coordinator_enabled else "aisoc_outcome_suppressions"
             await conn.execute(
-                """
-                INSERT INTO aisoc_outcome_suppressions
+                f"""
+                INSERT INTO {table}
                     (id, tenant_id, signature, alert_id, disposition, prior_author, created_at)
                 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, now())
                 """,
@@ -744,11 +750,12 @@ async def create_task_for_needs_review(
         return False
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             tenant_id = await _resolve_tenant_id(conn, tenant_ref)
             if tenant_id is None:
                 return False
 
+            await _set_rls_context(conn, tenant_id)
             task_id = await conn.fetchval(
                 """
                 INSERT INTO runbook_tasks

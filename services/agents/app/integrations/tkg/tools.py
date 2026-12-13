@@ -325,8 +325,10 @@ class Session:
             if case_root and self.case_revision_counts is not None:
                 async with self.pool.acquire() as conn, conn.transaction():
                     await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", str(self.workspace))
+                    from app.coordinator.intents import Policy
+                    query = "SELECT state='complete_bound_revision' FROM investigation_case_coverage($1,$2) WHERE binding_id=$3"
                     complete = await conn.fetchval(
-                        """SELECT state='complete_bound_revision' FROM tkg_case_delivery_coverage($1,$2)
+                        query if Policy().coordinator_enabled else """SELECT state='complete_bound_revision' FROM tkg_case_delivery_coverage($1,$2)
                         WHERE binding_id=$3""", self.workspace, self.case_identity, b.id,
                     )
                 if not complete:

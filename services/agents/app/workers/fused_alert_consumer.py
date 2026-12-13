@@ -709,7 +709,7 @@ class FusedAlertTriageWorker:
 
         from app.coordinator.intents import Policy
 
-        coordinated = Policy().coordinator_enabled
+        coordinated = tenant_resolution_error is None and Policy().effective(state.tenant_id).coordinator_enabled
         _METRICS["triaged"] += 1
         await self._record(
             state,
@@ -876,7 +876,8 @@ class FusedAlertTriageWorker:
         except (ValueError, TypeError):
             return
         try:
-            async with pool.acquire() as conn:
+            async with pool.acquire() as conn, conn.transaction():
+                await ledger_module._set_rls_context(conn, state.tenant_id)
                 await conn.execute(
                     """
                     UPDATE alerts

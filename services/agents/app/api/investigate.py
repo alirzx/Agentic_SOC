@@ -340,7 +340,7 @@ async def _load_run_or_404(run_id: str, request=None) -> dict[str, Any]:
     try:
         from app.investigator import ledger
 
-        row = await ledger.fetch_run(UUID(run_id))
+        row = await ledger.fetch_run(UUID(run_id), resolve_request_tenant(request) if request else None)
     except (ValueError, TypeError, ImportError):
         row = None
     if run and (

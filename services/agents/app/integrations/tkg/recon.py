@@ -754,6 +754,9 @@ LEFT JOIN LATERAL (
 """
 
 
+SCOPED_SEEDS = CASE_SEEDS.replace("aisoc_cases", "investigation_cases").replace("case_alert_scopes", "investigation_exclusions")
+
+
 async def create_session(scope, case_scope, limits, state):
     from app.investigator.ledger import get_pool
 
@@ -766,8 +769,10 @@ async def create_session(scope, case_scope, limits, state):
     case_revision_counts = None
     async with asyncio.timeout(10), pool.acquire() as conn, conn.transaction():
         await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", str(scope[0]))
+        from app.coordinator.intents import Policy
+        scoped = Policy().coordinator_enabled
         if case_scope:
-            rows = await conn.fetch(CASE_SEEDS, *scope, limits.max_case_seeds)
+            rows = await conn.fetch(SCOPED_SEEDS if scoped else CASE_SEEDS, *scope, limits.max_case_seeds)
             case_total, case_eligible = rows[0]["total"], rows[0]["eligible"]
             if not rows[0]["owned"]:
                 return None
@@ -788,7 +793,8 @@ async def create_session(scope, case_scope, limits, state):
             "observed": row["event_time"].isoformat() if row["event_time"] else None, "pending": row["pending"],
         } for key, row in roots.items()}
         if case_scope and limits.derived_context_enabled:
-            revisions = await conn.fetch("SELECT binding_id,state FROM tkg_case_delivery_coverage($1,$2)", *scope)
+            revisions = await conn.fetch("SELECT binding_id,state FROM investigation_case_coverage($1,$2)" if scoped else
+                "SELECT binding_id,state FROM tkg_case_delivery_coverage($1,$2)", *scope)
             case_revision_counts = {}
             for revision in revisions:
                 status = revision["state"]
