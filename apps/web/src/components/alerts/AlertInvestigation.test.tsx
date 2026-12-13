@@ -53,6 +53,20 @@ describe('Alert investigation progress and polling', () => {
 
   afterEach(() => vi.useRealTimers());
 
+  it('shows verified tool status, result counts and a linked reassessment', async () => {
+    window.sessionStorage.setItem('aisoc.alert.invRun:workspace-a/alert', 'run-a');
+    api.get.mockResolvedValueOnce(fixture('done', { status: 'completed', knowledge: 'pending',
+      reassessment_id: 'child', reassessment_status: 'waiting',
+      activity: [{ schema_version: 1, sequence: 1, timestamp: new Date().toISOString(),
+        stage: 'recon', operation: 'resolve_entity', event_type: 'tool_completed', outcome: 'ambiguous', result_count: 2 }],
+    }));
+    render(<AIInvestigation alertId="alert" />);
+    await act(async () => {});
+    expect(screen.getByText(/ambiguous.*2 identity candidates/)).toBeInTheDocument();
+    expect(screen.getByText(/View reassessment/)).toBeInTheDocument();
+    expect(api.start).not.toHaveBeenCalled();
+  });
+
   it('restores a scoped run and keeps reporting progress past five minutes until terminal status', async () => {
     window.sessionStorage.setItem('aisoc.alert.invRun:workspace-a/alert', 'run-a');
     api.get.mockResolvedValueOnce(fixture('forensic'))

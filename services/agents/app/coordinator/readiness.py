@@ -9,7 +9,7 @@ from uuid import UUID
 import httpx
 
 from app.integrations.tkg.binding import Binding, BindingError, tls_context
-from app.integrations.tkg.recon import CASE_SEEDS
+from app.integrations.tkg.recon import SCOPED_SEEDS
 from app.integrations.tkg.tools import Limits, ReadError, Session
 
 from .intents import Denied, authority, digest, scope
@@ -42,7 +42,7 @@ async def subjects(conn, row):
         ):
             raise Denied
     if row["subject_kind"] == "case":
-        members = await conn.fetch(CASE_SEEDS, tenant, subject, min(2, Limits().max_case_seeds))
+        members = await conn.fetch(SCOPED_SEEDS, tenant, subject, min(2, Limits().max_case_seeds))
         seeds = [m["id"] for m in members if m["id"]]
         if row["execution"] == "checking":
             from .queue import FENCE, keys

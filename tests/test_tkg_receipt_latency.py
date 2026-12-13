@@ -38,3 +38,14 @@ def test_coordinator_stages_overlap_and_missing_measurements():
     assert result["end_to_end"]["p99"] == 12
     assert result["reconciliation_lag"]["p99"] == 1
     assert result["triage"]["status"] == "UNKNOWN"
+
+
+def test_split_queue_and_revalidation_measurements():
+    row = dict(trace(), requested_at=102, evaluated_at=105, ready_at=106,
+               picked_at=108, observed_at=109, dispatched_at=109, finished_at=112)
+    result = summarize([row], 1)
+    assert result["knowledge_to_ready"]["p50"] == 4
+    assert result["readiness"]["mean"] == result["revalidation"]["mean"] == 1
+    assert result["executor_wait"]["p99"] == 2
+    assert result["execution"]["mean"] == 3
+    assert result["reassessment"]["status"] == "UNKNOWN"

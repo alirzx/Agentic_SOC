@@ -491,7 +491,10 @@ class FusedAlertTriageWorker:
         alert_id = uuid.UUID(str(message["alert_row_id"]))
         tenant_id = uuid.UUID(str(message["tenant_id"]))
         run_id = uuid.uuid5(_NAMESPACE, f"{alert_id}:{WORKFLOW_VERSION}")
-        pool = await ledger_module.get_pool()
+        from app.coordinator.intents import Policy
+
+        coordinated = Policy().effective(tenant_id).coordinator_enabled
+        pool = await ledger_module.coordinator_pool() if coordinated else await ledger_module.get_pool()
         if pool is None:
             raise CanonicalTriagePending("canonical_triage_database_unavailable")
         owner = uuid.uuid4()
@@ -709,7 +712,7 @@ class FusedAlertTriageWorker:
 
         from app.coordinator.intents import Policy
 
-        coordinated = Policy().coordinator_enabled
+        coordinated = tenant_resolution_error is None and Policy().effective(state.tenant_id).coordinator_enabled
         _METRICS["triaged"] += 1
         await self._record(
             state,
@@ -876,7 +879,8 @@ class FusedAlertTriageWorker:
         except (ValueError, TypeError):
             return
         try:
-            async with pool.acquire() as conn:
+            async with pool.acquire() as conn, conn.transaction():
+                await ledger_module._set_rls_context(conn, state.tenant_id)
                 await conn.execute(
                     """
                     UPDATE alerts

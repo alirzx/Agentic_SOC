@@ -413,6 +413,8 @@ def history_search_anchor(state):
     if isinstance(raw, dict):
         for key in ("rule_name", "rule_id"):
             value = raw.get(key)
+            if value is None and isinstance(raw.get("llm_payload"), dict):
+                value = raw["llm_payload"].get(key)
             if isinstance(value, str) and value.strip():
                 return sanitize_text(value, max_len=120)
     return None
@@ -478,6 +480,8 @@ def history_status(stats, observations, stop):
     if stop in {"cancelled", "privacy_unavailable", "invalid_configuration", "unauthorized_scope"}:
         return stop
     usable = [item for item in observations if item.get("data")]
+    if any(item.get("status") in {"ambiguous", "ambiguous_resolution"} for item in observations):
+        return "partial"
     if not usable and stats["pending_seeds"]:
         return "pending_materialization"
     if not usable:
@@ -527,6 +531,7 @@ async def reason(state, session, registry, assess, planner=choose):
     repairs_remaining = limits.planner_repair_attempts
     no_progress = 0
     outcome = "iteration_budget" if limits.loop_enabled else "assessed"
+    pending = session.pending_anchor is not None
 
     def snapshot(*, final=False):
         stats = coverage(session)
@@ -534,7 +539,7 @@ async def reason(state, session, registry, assess, planner=choose):
         scoped = state.recon.history.get("citation_evidence", {})
         return {
             "evidence": public_history_observations(session.evidence) if final else session.evidence,
-            "citations": references(session.evidence),
+            "citations": [] if pending else references(session.evidence),
             "citation_evidence": scoped,
             "status": outcome,
             "stop_reason": outcome,
@@ -582,11 +587,17 @@ async def reason(state, session, registry, assess, planner=choose):
         statuses = {row.get("status") for row in result}
         if statuses & {"invalid_response", "unavailable", "binding_credential_unavailable"}:
             event = "tool_failed"
-        elif not result or statuses <= {"visited_or_depth_limit", "call_budget", "unauthorized_seed", "unverified_entity", "no_source_binding"}:
+        elif not result or statuses <= {
+            "visited_or_depth_limit", "call_budget", "unauthorized_seed", "unverified_entity", "no_source_binding",
+        }:
             event = "tool_skipped"
         else:
             event = "tool_completed"
-        await activity(event, operation=name, duration_ms=round((clock.time() - begin) * 1000))
+        outcome = next(iter(statuses)) if len(statuses) == 1 else ("partial" if statuses else "empty")
+        count = sum(len(data[key]) for row in result if (data := row.get("data"))
+                    for key in ("facts", "results", "candidates") if isinstance(data.get(key), list))
+        await activity(event, operation=name, duration_ms=round((clock.time() - begin) * 1000),
+                       outcome=outcome, result_count=min(count, 1000))
         return result
 
     async def preflight(name, args):
@@ -596,7 +607,13 @@ async def reason(state, session, registry, assess, planner=choose):
 
     try:
         try:
-            if limits.preflight_enabled and session.bindings:
+            if pending:
+                outcome = "pending_materialization"
+                if limits.preflight_enabled and session.bindings:
+                    await activity("preflight_started")
+                    await preflight("search_history", {"q": session.pending_anchor, "top_k": limits.max_results})
+                    await activity("preflight_completed")
+            elif limits.preflight_enabled and session.bindings:
                 await activity("preflight_started")
                 if session.case_bindings and session.calls < limits.max_tool_calls - 1:
                     await preflight("resolve_entity", {"case_root": True})
@@ -612,7 +629,7 @@ async def reason(state, session, registry, assess, planner=choose):
                 if anchor and session.calls < limits.max_tool_calls - 1:
                     await preflight("search_history", {"q": anchor, "top_k": limits.max_results})
                 await activity("preflight_completed")
-            for _ in range(limits.max_iterations if limits.loop_enabled and session.bindings else 0):
+            for _ in range(limits.max_iterations if limits.loop_enabled and session.bindings and not pending else 0):
                 if clock.time() >= deadline - reserve:
                     outcome = "exploration_deadline"
                     break
@@ -629,10 +646,10 @@ async def reason(state, session, registry, assess, planner=choose):
                 planner_attempts += 1
                 try:
                     async with asyncio.timeout(min(limits.planner_timeout_seconds, max(0, deadline - clock.time() - reserve))):
-                        await activity("planner_started")
+                        await activity("planner_started", iteration=planner_attempts)
                         session.exploration_deadline = deadline - reserve
                         step = parse_planner_step(await planner(state, session))
-                        await activity("planner_completed")
+                        await activity("planner_completed", iteration=planner_attempts)
                     if step.action != "call_tool":
                         if step.tool or step.arguments:
                             raise ValueError("unexpected arguments")
@@ -715,7 +732,7 @@ async def reason(state, session, registry, assess, planner=choose):
         session.memory.stop_reason = outcome
         state.recon.history = snapshot(final=True)
         active.reset(token)
-        await activity("recon_stopped")
+        await activity("recon_stopped", outcome=state.recon.history["historical_status"])
         logger.info("tkg.recon.completed", run_id=str(state.run_id), stop_reason=outcome,
                     elapsed_ms=round((clock.time() - started) * 1000), tool_calls=session.calls,
                     requests=session.requests, provider_calls=session.model_budget.provider_calls)
@@ -754,11 +771,18 @@ LEFT JOIN LATERAL (
 """
 
 
+SCOPED_SEEDS = CASE_SEEDS.replace("aisoc_cases", "investigation_cases").replace("case_alert_scopes", "investigation_exclusions")
+
+
 async def create_session(scope, case_scope, limits, state):
+    from app.api.investigation_run_store import durable_attempt
+    from app.coordinator.intents import partial_history
     from app.investigator.ledger import get_pool
 
+    attempt = durable_attempt.get()
+    scoped = attempt is not None
     async with asyncio.timeout(10):
-        pool = await get_pool()
+        pool = attempt[0] if scoped else await get_pool()
     if pool is None:
         raise ConnectionError("investigation database unavailable")
     case_total = case_eligible = None
@@ -767,7 +791,7 @@ async def create_session(scope, case_scope, limits, state):
     async with asyncio.timeout(10), pool.acquire() as conn, conn.transaction():
         await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", str(scope[0]))
         if case_scope:
-            rows = await conn.fetch(CASE_SEEDS, *scope, limits.max_case_seeds)
+            rows = await conn.fetch(SCOPED_SEEDS if scoped else CASE_SEEDS, *scope, limits.max_case_seeds)
             case_total, case_eligible = rows[0]["total"], rows[0]["eligible"]
             if not rows[0]["owned"]:
                 return None
@@ -788,7 +812,8 @@ async def create_session(scope, case_scope, limits, state):
             "observed": row["event_time"].isoformat() if row["event_time"] else None, "pending": row["pending"],
         } for key, row in roots.items()}
         if case_scope and limits.derived_context_enabled:
-            revisions = await conn.fetch("SELECT binding_id,state FROM tkg_case_delivery_coverage($1,$2)", *scope)
+            revisions = await conn.fetch("SELECT binding_id,state FROM investigation_case_coverage($1,$2)" if scoped else
+                "SELECT binding_id,state FROM tkg_case_delivery_coverage($1,$2)", *scope)
             case_revision_counts = {}
             for revision in revisions:
                 status = revision["state"]
@@ -806,7 +831,14 @@ async def create_session(scope, case_scope, limits, state):
     omitted_bindings = binding_rows[0]["active_count"] - len(binding_rows) if binding_rows else 0
     bindings = [Binding.from_row(row, scope[0]) for row in binding_rows]
     alert_id, connector = next(iter(seeds.values()), (None, None))
-    return Session(pool, None, scope[0], alert_id, connector, bindings, limits,
+    anchor = None
+    if partial_history.get():
+        anchor = history_search_anchor(state)
+        bindings = [b for b in bindings if b.connector_id == connector and b.source_system == "splunk"]
+        if case_scope or not connector or not anchor or len(bindings) != 1:
+            return None
+        metadata["seed-1"]["pending"] = True
+    return Session(pool, None, scope[0], alert_id, connector, bindings, limits, pending_anchor=anchor, scoped=scoped,
                    seeds=seeds, case_total=case_total, case_eligible=case_eligible, seed_metadata=metadata,
                    omitted_bindings=omitted_bindings, investigation_id=str(state.run_id),
                    case_identity=scope[1] if case_scope else None,

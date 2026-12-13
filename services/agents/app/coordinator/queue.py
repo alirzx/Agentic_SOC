@@ -8,37 +8,59 @@ from uuid import uuid4
 from .intents import Denied, authority, scope
 
 
-async def claim(pool, policy, tenant=None):
+async def claim(pool, policy, tenant=None, *, executor=False):
+    if not policy.coordinator_enabled:
+        return None
+    allowed = [w for w in policy.workspaces if tenant is None or tenant == w]
+    if not allowed:
+        return None
     async with pool.acquire() as c, c.transaction():
-        # Serialize just admission across replicas. One active lease per workspace.
         if not await c.fetchval("SELECT pg_try_advisory_xact_lock(106,1)"):
             return None
-        if tenant is None:
-            tenant = await c.fetchval("SELECT public.investigation_due_tenant()")
-            if tenant is None:
-                return None
-        await scope(c, tenant)
+        pick = await c.fetchrow(
+            "SELECT * FROM public.investigation_pick($1,$2,$3,$4)",
+            allowed,
+            executor,
+            policy.workers if executor else policy.evaluators,
+            policy.tenant_executors if executor else policy.tenant_evaluators,
+        )
+        if not pick:
+            return None
+        await scope(c, pick["workspace"])
         return await c.fetchrow(
-            """
-          WITH due AS (
-            SELECT id FROM investigation_intents i
-             WHERE execution IN ('requested','waiting','retry_pending','checking','running')
-               AND i.tenant_id=$3 AND next_attempt<=now() AND (lease_until IS NULL OR lease_until<=now())
-               AND NOT EXISTS (SELECT 1 FROM investigation_intents x WHERE x.tenant_id=i.tenant_id
-                    AND x.execution IN ('running','checking') AND x.lease_until>now())
-             ORDER BY next_attempt - CASE severity WHEN 'critical' THEN interval '20 seconds'
-                       WHEN 'high' THEN interval '10 seconds' ELSE interval '0 seconds' END,id
-             LIMIT 1 FOR UPDATE SKIP LOCKED)
-          UPDATE investigation_intents SET execution='checking',generation=generation+1,
-            checks=checks+1,owner=$1,lease_until=now()+$2*interval '1 second',
-            next_attempt=now()+$2*interval '1 second',
+            """UPDATE investigation_intents SET execution='checking',
+            generation=generation+1,checks=checks+1,executor=$5,picked_at=CASE WHEN $5 THEN clock_timestamp() ELSE picked_at END,
+            evaluated_at=CASE WHEN $5 THEN evaluated_at ELSE clock_timestamp() END,
+            owner=$1,lease_until=clock_timestamp()+$2*interval '1 second',
+            next_attempt=clock_timestamp()+$2*interval '1 second',
             reason=CASE WHEN execution='running' THEN 'ambiguous_expiry' END
-          FROM due WHERE investigation_intents.id=due.id
-          RETURNING investigation_intents.*,now()>=knowledge_deadline AS expired,
-            now()>=queue_deadline AS too_late""",
+            WHERE tenant_id=$3 AND id=$4 AND next_attempt<=now()
+            AND execution IN ('requested','retry_pending','waiting','checking','running')
+            AND (lease_until IS NULL OR lease_until<=now())
+            AND (ready_at IS NOT NULL AND admitted_wake=wake AND execution='waiting')=$5
+            RETURNING *,now()>=knowledge_deadline AS expired,now()>=queue_deadline AS too_late""",
             uuid4(),
             policy.lease_seconds,
-            tenant,
+            pick["workspace"],
+            pick["job"],
+            executor,
+        )
+
+
+async def admit(pool, row, coverage, checkpoint=None):
+    async with pool.acquire() as c, c.transaction():
+        await scope(c, row["tenant_id"])
+        return await c.fetchval(
+            """UPDATE investigation_intents SET execution='waiting',owner=NULL,lease_until=NULL,
+          ready_at=clock_timestamp(),admitted_wake=$5,checkpoint_digest=$8,context_digest=$6,knowledge=$7,reason='ready',next_attempt=now()
+          """
+            + FENCE
+            + " AND NOT executor AND wake=$5 RETURNING id",
+            *keys(row),
+            row["wake"],
+            coverage.fingerprint,
+            coverage.state,
+            checkpoint,
         )
 
 
@@ -55,7 +77,7 @@ async def release(pool, row, state, knowledge, reason, policy):
     async with pool.acquire() as c, c.transaction():
         await scope(c, row["tenant_id"])
         return await c.fetchval(
-            """UPDATE investigation_intents SET execution=$5,knowledge=$6,reason=$7,
+            """UPDATE investigation_intents SET execution=$5,ready_at=NULL,knowledge=$6,reason=$7,
             failures=failures+CASE WHEN $5='retry_pending' THEN 1 ELSE 0 END,
             owner=NULL,lease_until=NULL,
             finished_at=CASE WHEN $5 IN ('failed','cancelled') THEN now() END,
@@ -78,12 +100,12 @@ async def dispatch(pool, row, coverage, seconds):
         await scope(c, row["tenant_id"])
         return await c.fetchrow(
             """UPDATE investigation_intents SET execution='running',
-           knowledge=$5,context_digest=$6,observed_at=clock_timestamp(),attempts=attempts+1,
+           knowledge=$5,context_digest=$6,activity='[]',observed_at=clock_timestamp(),attempts=attempts+1,
            dispatched_at=coalesce(dispatched_at,now()),
            execution_deadline=coalesce(execution_deadline,now()+$7*interval '1 second')
         """
             + FENCE
-            + """ AND execution='checking' AND wake=$8 AND queue_deadline>clock_timestamp()
+            + """ AND execution='checking' AND executor AND admitted_wake=wake AND wake=$8 AND queue_deadline>clock_timestamp()
            RETURNING *, extract(epoch FROM execution_deadline-clock_timestamp())::float8 AS remaining""",
             *keys(row),
             coverage.state,
@@ -186,7 +208,12 @@ async def publish(pool, row, result, coverage, policy):
                     hashlib.sha256(encoded).hexdigest(),
                     len(encoded),
                 )
-        if policy.reassessment_enabled and not row["parent_id"] and coverage.state in ("pending", "unavailable"):
+        if (
+            policy.reassessment_enabled
+            and policy.workspaces.get(tenant) != "drain"
+            and not row["parent_id"]
+            and coverage.state in ("pending", "unavailable")
+        ):
             # One dependent analytical child. Only a later verified root can dispatch it.
             await c.execute(
                 """INSERT INTO investigation_intents
@@ -214,9 +241,9 @@ async def cancel(pool, tenant, run, actor=None):
     async with pool.acquire() as c, c.transaction():
         await scope(c, tenant)
         if actor and not await c.fetchval(
-            """SELECT 1 FROM workspace_memberships m
-            JOIN users u ON u.id=m.user_id JOIN tenants t ON t.id=m.tenant_id
-            WHERE m.tenant_id=$1 AND m.user_id=$2 AND u.is_active AND t.is_active""",
+            """SELECT 1 FROM investigation_members m
+            JOIN tenants t ON t.id=m.tenant_id
+            WHERE m.tenant_id=$1 AND m.user_id=$2 AND t.is_active""",
             tenant,
             actor,
         ):
@@ -227,4 +254,20 @@ async def cancel(pool, tenant, run, actor=None):
            WHERE tenant_id=$1 AND id=$2 AND execution NOT IN ('completed','cancelled','failed') RETURNING id""",
             tenant,
             run,
+        )
+
+
+async def append_activity(pool, row, event):
+    async with pool.acquire() as c, c.transaction():
+        await scope(c, row["tenant_id"])
+        return await c.fetchval(
+            """UPDATE investigation_intents SET activity=
+          (CASE WHEN jsonb_array_length(activity)>=64 THEN activity-0 ELSE activity END)
+          || jsonb_build_array($5::jsonb || jsonb_build_object('sequence',coalesce((activity->-1->>'sequence')::int,0)+1))
+          """
+            + FENCE
+            + " AND execution='running' AND subject_id=$6 RETURNING id",
+            *keys(row),
+            event.model_dump_json(),
+            row["subject_id"],
         )

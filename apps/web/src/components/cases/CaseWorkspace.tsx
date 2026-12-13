@@ -45,6 +45,8 @@ import { InvestigationLedger } from './InvestigationLedger';
 import { CaseSummary } from './CaseSummary';
 import { CaseInvestigationBriefPanel } from './CaseInvestigationBriefPanel';
 import { CaseCorrelationModal } from './CaseCorrelationModal';
+import { InvestigationActivity } from '@/components/InvestigationActivity';
+import type { InvestigationProgress } from '@/lib/api';
 import { CaseTkgKnowledgePanel, TkgRunHistory } from './TkgKnowledgePanel';
 import { ContextualActions } from '@/components/copilot/ContextualActions';
 
@@ -321,6 +323,9 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
   const [reportMd, setReportMd] = useState<string>('');
   const [liveSteps, setLiveSteps] = useState<Array<{ kind: string; agent: string; summary: string; ts: string }>>([]);
   const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const storageKey = workspace ? `aisoc.case.invRun:${workspace}/${caseId}` : null;
+  const attempt = useRef<number | null>(null);
+  const tracking = useRef(0);
   const activeRun = useRef<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -338,10 +343,10 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
     }
   }, []);
 
-  useEffect(() => () => { activeRun.current = null; stopPolling(); closeWs(); }, [stopPolling, closeWs]);
+  useEffect(() => () => { tracking.current++; activeRun.current = null; stopPolling(); closeWs(); }, [stopPolling, closeWs]);
 
   /** Connect to the realtime service WebSocket for this run_id */
-  const connectWs = useCallback((runId: string) => {
+  const connectWs = useCallback((runId: string, epoch: number) => {
     closeWs();
     // Mint a short-lived ticket and attach it as `?token=` before opening the
     // socket (Issue #239). The realtime service rejects tokenless upgrades and
@@ -356,7 +361,7 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
         // Could not authenticate — polling fallback covers live updates.
         return;
       }
-      if (activeRun.current !== runId) return;
+      if (tracking.current !== epoch || activeRun.current !== runId) return;
       const wsProto = window.location.protocol === 'https:' ? 'wss' : 'ws';
       // The Next.js dev server proxies /ws → realtime service on :8086.
       // In production, nginx handles the proxy.
@@ -369,18 +374,16 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
           const msg = JSON.parse(evt.data as string) as Record<string, unknown>;
           const msgRunId = msg.run_id as string | undefined;
           // Only process events for this run
-          if (activeRun.current !== runId || msgRunId !== runId) return;
-
-          if (msg.type === 'agent.event') {
-            const kind = (msg.kind ?? '') as string;
-            const agent = (msg.agent ?? '') as string;
-            const summary = (msg.summary ?? '') as string;
-            const ts = (msg.timestamp ?? new Date().toISOString()) as string;
-
-            setLiveSteps((prev) => [...prev, { kind, agent, summary, ts }]);
-
-            // Poll the run document for terminal state and the persisted report.
-          }
+          if (tracking.current !== epoch || ws !== wsRef.current || activeRun.current !== runId ||
+              msgRunId !== runId || msg.type !== 'agent.event' ||
+              (attempt.current != null && msg.generation !== attempt.current)) return;
+          const kind = String(msg.kind);
+          if (!['recon', 'siem_investigate', 'forensic', 'responder', 'report', 'completed', 'failed', 'cancelled'].includes(kind)) return;
+          const ts = String(msg.timestamp);
+          if (!Number.isFinite(Date.parse(ts))) return;
+          // Polling is authoritative. Never render provider or event payloads.
+          setLiveSteps(prev => prev.length && Date.parse(prev[prev.length - 1].ts) >= Date.parse(ts)
+            ? prev : [...prev.slice(-63), { kind, agent: 'Investigator', summary: kind.replaceAll('_', ' '), ts }]);
         } catch { /* ignore parse errors */ }
       };
       ws.onerror = () => {
@@ -394,9 +397,11 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
     })();
   }, [closeWs]);
 
-  const startInvestigation = useCallback(async () => {
+  const startInvestigation = useCallback(async (saved?: string) => {
     if (!caseRecord || investigating || activeRun.current === 'starting') return;
+    const epoch = ++tracking.current;
     activeRun.current = 'starting';
+    attempt.current = null;
     stopPolling();
     closeWs();
     setInvestigationRunId(null);
@@ -405,34 +410,49 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
     setInvestigating(true);
     setInvestigationStatus('starting');
     setLiveSteps([]);
-    setActiveTab('investigation');
+    if (!saved) setActiveTab('investigation');
     try {
-      retryKey.current ??= investigationRetryKey();
-      const headers: Record<string, string> = { 'X-Idempotency-Key': retryKey.current };
-      if (workspace) headers['X-Tenant-Id'] = workspace;
-      const result = await casesApi.investigate(caseId, caseRecord.description ?? caseRecord.title, headers);
-      retryKey.current = undefined;
-      if (activeRun.current !== 'starting') return;
+      let result: { run_id: string };
+      if (saved) {
+        result = { run_id: saved };
+      } else {
+        retryKey.current ??= investigationRetryKey();
+        const headers: Record<string, string> = { 'X-Idempotency-Key': retryKey.current };
+        if (workspace) headers['X-Tenant-Id'] = workspace;
+        result = await casesApi.investigate(caseId, caseRecord.description ?? caseRecord.title, headers);
+        retryKey.current = undefined;
+      }
+      if (tracking.current !== epoch || activeRun.current !== 'starting') return;
+      if (!result.run_id) throw new Error('Missing investigation run');
+      try { if (storageKey) sessionStorage.setItem(storageKey, result.run_id); } catch { /* optional */ }
       activeRun.current = result.run_id;
       setInvestigationRunId(result.run_id);
       setInvestigationStatus('running');
-      toast.success('Agent investigation started');
+      if (!saved) toast.success('Agent investigation started');
 
       // Connect via WebSocket for live updates (falls back to polling on error)
-      connectWs(result.run_id);
+      if (!saved) connectWs(result.run_id, epoch);
 
       // Polling as a reliable fallback / data sync
       const launchedAt = Date.now();
       const poll = async () => {
-        if (activeRun.current !== result.run_id) return;
+        if (epoch !== tracking.current || activeRun.current !== result.run_id) return;
         let terminal = false;
         try {
           const inv = await casesApi.getInvestigation(caseId, result.run_id, {
             headers: workspace ? { 'X-Tenant-Id': workspace } : undefined,
             signal: AbortSignal.timeout(10000),
           });
-          if (activeRun.current !== result.run_id) return;
-          setInvestigationData(inv as Record<string, unknown>);
+          if (epoch !== tracking.current || activeRun.current !== result.run_id) return;
+          if (inv.run_id !== result.run_id || inv.case_id !== (caseRecord.id || caseId)) {
+            throw Object.assign(new Error('Investigation unavailable'), { status: 404 });
+          }
+          if ((inv.generation ?? 0) < (attempt.current ?? 0)) return;
+          if (inv.generation != null && inv.generation !== attempt.current) {
+            attempt.current = inv.generation;
+            setLiveSteps([]);
+          }
+          setInvestigationData({ ...inv });
           setInvestigationStatus(inv.status);
           if (['completed', 'failed', 'cancelled'].includes(inv.status)) {
             terminal = true;
@@ -440,13 +460,13 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
             stopPolling();
             setInvestigating(false);
             if (inv.status === 'completed') {
-              toast.success('Investigation complete — report ready');
+              if (!saved) toast.success('Investigation complete — report ready');
               try {
                 const md = await casesApi.getInvestigationReportMarkdown(
                   caseId,
                   result.run_id,
                 );
-                if (activeRun.current === result.run_id && md) setReportMd(md);
+                if (epoch === tracking.current && activeRun.current === result.run_id && md) setReportMd(md);
               } catch {
                 /* fall back to auto case report.md in ReportPanel */
               }
@@ -456,14 +476,16 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
           }
         } catch (error) {
           const status = (error as { status?: number })?.status;
-          if (activeRun.current === result.run_id && (status === 401 || status === 403 || status === 404)) {
+          if (epoch === tracking.current && activeRun.current === result.run_id && (status === 401 || status === 403 || status === 404)) {
             terminal = true;
             closeWs();
+            try { if (storageKey) sessionStorage.removeItem(storageKey); } catch { /* optional */ }
+            setInvestigationData(null);
             setInvestigationStatus('unavailable');
             setInvestigating(false);
           }
         } finally {
-          if (!terminal && activeRun.current === result.run_id) {
+          if (!terminal && epoch === tracking.current && activeRun.current === result.run_id) {
             pollRef.current = setTimeout(() => void poll(), investigationPollDelay(Date.now() - launchedAt, polling));
           }
         }
@@ -477,7 +499,19 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
       setInvestigationStatus('failed');
       setInvestigating(false);
     }
-  }, [caseRecord, caseId, investigating, stopPolling, closeWs, connectWs, polling, workspace]);
+  }, [caseRecord, caseId, investigating, stopPolling, closeWs, connectWs, polling, workspace, storageKey]);
+
+  useEffect(() => {
+    if (!caseRecord || !storageKey || activeRun.current) return;
+    try {
+      const saved = sessionStorage.getItem(storageKey);
+      if (!saved) return;
+      const timer = window.setTimeout(() => {
+        if (!activeRun.current) void startInvestigation(saved);
+      }, 0);
+      return () => window.clearTimeout(timer);
+    } catch { /* storage is optional */ }
+  }, [caseRecord, storageKey, startInvestigation]);
 
   // ─── Local mutations (optimistic) ──────────────────────────────────────────
 
@@ -857,12 +891,16 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
 
       {/* Investigation tab */}
       {activeTab === 'investigation' && (
+        <>
+        {investigationData && <InvestigationActivity run={investigationData as InvestigationProgress}
+          running={investigating} onOpen={id => void startInvestigation(id)} />}
         <InvestigationPanel
           status={investigationStatus}
           data={investigationData}
           liveSteps={liveSteps}
           onViewReport={() => setActiveTab('report')}
         />
+        </>
       )}
 
       {/* Attack path tab — reconstructed graph for this case.
@@ -1179,7 +1217,8 @@ function InvestigationPanel({
     );
   }
 
-  if (status === 'running') {
+  if (status === 'cancelled' || status === 'unavailable') return <p>Investigation {status}</p>;
+  if (status === 'running' || status === 'pending') {
     return (
       <div className="rounded-xl border border-slate-800/70 bg-slate-900/30 p-5 space-y-4">
         <div className="flex items-center gap-3">

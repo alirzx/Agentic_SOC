@@ -12,13 +12,13 @@ and hydrates the in-process cache on miss so pollers survive restarts.
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
 import hashlib
 import json
 import os
 import time
 from collections import OrderedDict
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -30,6 +30,7 @@ from app.core.investigation_settings import investigation_settings
 logger = structlog.get_logger()
 
 # Per-attempt progress cannot shadow a durable result or a later lease.
+durable_attempt = ContextVar("durable_attempt", default=None)
 presentation_attempt = ContextVar("presentation_attempt", default=None)
 
 
@@ -151,19 +152,39 @@ async def advance_stage(run_id: str, tenant_id: str, stage: str) -> None:
         _MEMORY[run_id] = (_MEMORY[run_id][0], updated)
 
 
-async def record_activity(run_id, tenant_id, stage, event_type, *, operation=None, duration_ms=None):
+async def record_activity(run_id, tenant_id, stage, event_type, *, operation=None, duration_ms=None,
+                          outcome=None, result_count=None, iteration=None):
     """Append bounded display metadata to the owned poll document, preserving its TTL."""
     if not run_id or not tenant_id:
         return
+    from typing import get_args
+
+    from app.core.investigation_activity import Outcome
+    valid = get_args(Outcome)
+    if outcome is not None and outcome not in valid:
+        outcome = "rejected"
+    timestamp = datetime.now(UTC)
+    try:
+        event = InvestigationActivity(sequence=1,timestamp=timestamp,stage=stage,event_type=event_type,
+            operation=operation,duration_ms=duration_ms,outcome=outcome,result_count=result_count,iteration=iteration)
+        attempt = durable_attempt.get()
+        if attempt:
+            from app.coordinator.queue import append_activity
+            pool,row = attempt
+            if str(row["id"]) == str(run_id) and str(row["tenant_id"]) == str(tenant_id):
+                async with asyncio.timeout(0.5):
+                    await append_activity(pool,row,event)
+            return
+    except Exception as exc:
+        logger.debug("investigation_activity_not_recorded", error_type=type(exc).__name__)
+        return
     run_id = progress_key(run_id)
     key = _redis_key(str(run_id))
-    timestamp = datetime.now(UTC)
     def append(doc):
         if not doc or doc.get("_tenant_owner") != str(tenant_id) or doc.get("status") not in {"pending", "running"}:
             return None
         events = doc.get("activity") or []
-        event = InvestigationActivity(sequence=events[-1]["sequence"] + 1 if events else 1, timestamp=timestamp,
-                                      stage=stage, event_type=event_type, operation=operation, duration_ms=duration_ms)
+        event.sequence = events[-1]["sequence"] + 1 if events else 1
         return {**doc, "activity": [*events[-63:], event.model_dump(mode="json")]}
     try:
         async with asyncio.timeout(0.25):

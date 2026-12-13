@@ -9,6 +9,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from app.core.investigation_activity import InvestigationActivity
 from app.integrations.tkg.recon import verify_grant
 from app.investigator import ledger
 from app.privacy.tenant import resolve_request_tenant
@@ -37,14 +38,14 @@ def signed_actor(request, tenant, kind, subject):
 
 
 async def database():
-    pool = await ledger.get_pool()
+    pool = await ledger.coordinator_pool()
     if pool is None:
         raise HTTPException(503, "Investigation storage unavailable")
     return pool
 
 
 async def launch(request, workspace, kind, subject):
-    policy = Policy()
+    policy = Policy().effective(workspace)
     if not policy.coordinator_enabled:
         if request.headers.get("X-Investigation-Approval"):
             raise HTTPException(503, "Coordinator disabled")
@@ -78,7 +79,10 @@ async def get(request, run_id):
         await scope(c, tenant)
         row = await c.fetchrow(
             """SELECT subject_id,subject_kind,execution,knowledge,created_at,finished_at,
-            parent_id,reason,generation FROM investigation_intents WHERE tenant_id=$1 AND id=$2""",
+            parent_id,reason,generation,activity,ready_at IS NOT NULL AND admitted_wake=wake AS admitted,
+            (SELECT id FROM investigation_intents c WHERE c.tenant_id=i.tenant_id AND c.parent_id=i.id) AS child,
+            (SELECT execution FROM investigation_intents c WHERE c.tenant_id=i.tenant_id AND c.parent_id=i.id) AS child_status
+            FROM investigation_intents i WHERE tenant_id=$1 AND id=$2""",
             tenant,
             run,
         )
@@ -95,7 +99,11 @@ async def get(request, run_id):
             "started_at": row["created_at"].isoformat(),
             "completed_at": row["finished_at"].isoformat() if row["finished_at"] else None,
             "knowledge": row["knowledge"],
-            "stage": "queued" if row["execution"] in ("checking", "requested", "retry_pending") else row["execution"],
+            "activity": [InvestigationActivity.model_validate(e).model_dump(mode="json") for e in json.loads(row["activity"])],
+            "generation": row["generation"],
+            "reassessment_id": str(row["child"]) if row["child"] else None,
+            "reassessment_status": row["child_status"],
+            "stage": "ready" if row["execution"] == "waiting" and row["admitted"] else row["execution"],
             "audit_log": [],
             "error": row["reason"] if status == "failed" else None,
             "parent_id": str(row["parent_id"]) if row["parent_id"] else None,
@@ -146,7 +154,8 @@ async def get(request, run_id):
             async with asyncio.timeout(1):
                 progress = await cache.get_run(cache.progress_key(run_id, row["generation"]))
             if progress and progress.get("_tenant_owner") == str(tenant) and progress.get("generation") == row["generation"]:
-                result.update(stage=progress.get("stage"), activity=progress.get("activity", []))
+                if progress.get("stage") not in (None, "queued"):
+                    result["stage"] = progress["stage"]
         except TimeoutError:
             pass
     return result
@@ -158,7 +167,7 @@ async def cancel_requested(request, run):
         ident = UUID(run)
     except ValueError as exc:
         raise HTTPException(404, "Run unavailable") from exc
-    if not Policy().coordinator_enabled:
+    if not Policy().effective(tenant, existing=True).coordinator_enabled:
         raise HTTPException(404, "Coordinator disabled")
     actor, _, _ = signed_actor(request, tenant, "cancel", ident)
     if not await cancel(await database(), tenant, ident, actor):

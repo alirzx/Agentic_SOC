@@ -22,6 +22,7 @@ import {
 import { format, isValid } from 'date-fns';
 import { clsx } from 'clsx';
 import { ContextualActions } from '@/components/copilot/ContextualActions';
+import { InvestigationActivity, queueLabels } from '@/components/InvestigationActivity';
 import { TkgCoverage, TkgRunHistory } from '@/components/cases/TkgKnowledgePanel';
 import { ExplainDrawer } from '@/components/alerts/ExplainDrawer';
 import { CreateCaseModal } from '@/components/alerts/CreateCaseModal';
@@ -745,6 +746,7 @@ const INV_RUN_STORAGE_PREFIX = 'aisoc.alert.invRun:';
 
 const INV_STAGE_LABEL: Record<string, string> = {
   siem_investigate: 'Reviewing SIEM evidence…',
+  ...queueLabels,
   queued: 'Queued — starting agents…',
   recon: 'Recon — collecting IOCs & context…',
   forensic: 'Forensic — timeline & root-cause…',
@@ -859,7 +861,7 @@ function InvestigationForAlert({ alertId, workspace }: { alertId: string; worksp
           }
           if (!active) {
             if ((!savedRunId || observedActive) && current.status === 'failed') toast.error(current.error || 'Investigation failed');
-            if ((!savedRunId || observedActive) && current.status === 'completed' && current.findings && current.findings.trim().length >= 40) {
+            if ((!savedRunId || observedActive) && current.status === 'completed' && !current.parent_id && current.findings && current.findings.trim().length >= 40) {
               await alertsApi.saveInvestigationReport(alertId, { markdown: current.findings, investigation_id: runId },
                 { headers, signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) })
                 .catch(() => { /* The ledger already has the report artifact. */ });
@@ -872,7 +874,8 @@ function InvestigationForAlert({ alertId, workspace }: { alertId: string; worksp
         if (signal.aborted) return;
         try {
           const next = await agentsApi.getInvestigation(runId, { headers, signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) });
-          if (next.id === runId && next.alertId === alertId) current = next;
+          if (next.id === runId && next.alertId === alertId &&
+              (next.generation ?? 0) >= (current?.generation ?? 0)) current = next;
           else if (!current) return;
         } catch (error) {
           if (signal.aborted) return;
@@ -973,17 +976,7 @@ function InvestigationForAlert({ alertId, workspace }: { alertId: string; worksp
         </div>
       )}
 
-      {!!investigation.activity?.length && <details open={running} className="rounded border border-border-subtle p-2 text-sm">
-        <summary>Investigation activity</summary>
-        <ol className="max-h-64 space-y-1 overflow-y-auto pt-2">
-          {investigation.activity.map(event => <li key={event.sequence}>
-            <time dateTime={event.timestamp}>{new Date(event.timestamp).toLocaleTimeString()}</time>
-            {' · '}{event.stage} · {event.event_type.replaceAll('_', ' ')}
-            {event.operation && <> · {event.operation.replaceAll('_', ' ')}</>}
-            {event.duration_ms != null && <> · {event.duration_ms} ms</>}
-          </li>)}
-        </ol>
-      </details>}
+      <InvestigationActivity run={investigation} running={running} onOpen={id => void trackRun(id)} />
 
       {/* Findings */}
       {investigation.findings && (

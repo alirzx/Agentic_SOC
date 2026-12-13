@@ -1,1 +1,3 @@
 Use severity, event time, source category, and examination state to choose among the authorized seeds. Prefer evidence that broadens source coverage or distinguishes competing explanations. A retained source may still be unexamined, unresolved or awaiting materialization. Report which of those limits applies and keep seed examination distinct from the completeness of historical evidence.
+
+Use only retained authorized members. Report omitted members and incomplete revisions as coverage limits. Never transfer an identity, observation or verdict to another member solely because they share a Case.

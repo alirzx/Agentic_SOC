@@ -1,27 +1,27 @@
 {
   "recon.case_investigation": {
-    "sha256": "5c02f23c3d997cac972500e8b72776a3e641d79b52578be564b184ab0871ba5c",
-    "version": "2"
+    "sha256": "ea9b93d1bbaff85ccda10ac9d2f82095830a1d109b6bd649f0fcc428d3c635a6",
+    "version": "3"
   },
   "recon.evidence_policy": {
-    "sha256": "b9ef4b49cf21ebb0c85a8145e2cb0d3ef2c606f1796cec93a609ec951facbfb8",
-    "version": "4"
-  },
-  "recon.final_assessment": {
-    "sha256": "484074d57c6153b765d09f327f7fec7e39c71dcdba77358fa3fcd1e7056c9cc8",
-    "version": "2"
-  },
-  "recon.planner": {
-    "sha256": "cad8c25dc9ce4365fcc3df548847b74bc7cdfea3b7cfa53af42ff0eaf7ec1200",
+    "sha256": "d81a3504e5c1fdd1ba676fd33c8b4feaf97a4105a7a118a1fdd53b4ef8508090",
     "version": "5"
   },
+  "recon.final_assessment": {
+    "sha256": "56d10037de12c4d021027567c8f35a90f9c1cf3066518904ec843add224a40ce",
+    "version": "3"
+  },
+  "recon.planner": {
+    "sha256": "2bdc35627eae7905dc81e4137dd0104c624ace8b7536c016a53d64f2c0e0bd45",
+    "version": "6"
+  },
   "recon.system": {
-    "sha256": "49e578ed32cdd1625106687a049d902e8146b425f271d1b45b2eb2d4ec162a98",
-    "version": "2"
+    "sha256": "765767b306ec4777ad31978a6d04a621660a49042edc0f16016c9d9628bf5887",
+    "version": "3"
   },
   "recon.tool_guide": {
-    "sha256": "95d6ca9f106de6da610bbff4eb271c420afccae5c70876c4ad3a430308c690ca",
-    "version": "2"
+    "sha256": "e371af6a094eb119170854cc60e71c3d5ce7cb849211b457dfeb10242382569c",
+    "version": "3"
   },
   "summary.system": {
     "sha256": "eb3fbcdf0bee804cb8a90489331750b059501bc0ed8ef07a9f7c36e12e8f1287",

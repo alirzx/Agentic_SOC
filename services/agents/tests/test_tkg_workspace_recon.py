@@ -590,3 +590,64 @@ def test_planner_capacity_reserves_assessment_and_excludes_rejected_payload():
         "recent_rejections": ["unauthorized_seed"] * 3,
     }
     assert recon.planner_state(session, 3.0)["planner_budget"]["milliseconds"] == 0
+
+
+@pytest.mark.asyncio
+async def test_pending_anchor_candidate_only(binding):
+    b = binding
+    state = InvestigatorState(tenant_id=str(b.tenant_id), case_id="synthetic", alert_summary="fixture",
+                              raw_alert={"llm_payload": {"rule_name": "delayed heartbeat"}})
+    anchor = recon.history_search_anchor(state)
+    assert anchor == "delayed heartbeat"
+    session = Session(Live(), None, b.tenant_id, uid(6), b.connector_id, [b], Limits(loop_enabled=True),
+                      pending_anchor=anchor, seed_metadata={"seed-1": {"pending": True}})
+
+    async def lookup(binding, name, args):
+        assert name == "search_history" and args["q"] == anchor
+        return {"results": [{"document_id": str(uid(20)), "chunk_id": str(uid(21)), "text": "unrelated"}],
+                "status": "candidates"}
+
+    async def final(current):
+        assert current.recon.history["coverage"]["pending_seeds"] == 1
+        assert current.recon.history["historical_status"] == "partial"
+        assert not current.recon.history["citations"]
+        return {"summary": "Insufficient evidence"}
+
+    session.lookup = lookup
+    await recon.reason(state, session, build_tool_registry(), final)
+    assert session.calls == 1 and not session.depth
+    assert (await session.execute("resolve_entity", {"candidate_id": "candidate-1"}))[0]["status"] == "unauthorized_seed"
+    assert (await session.execute("search_history", {"q": "other"}))[0]["status"] == "unauthorized_seed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["conclude", "insufficient_evidence"])
+async def test_incomplete_case_planner_stops_without_retries(binding, decision):
+    b = binding
+    session = Session(Live(), None, b.tenant_id, uid(6), b.connector_id, [b],
+                      Limits(loop_enabled=True, preflight_enabled=False), case_total=5, case_eligible=4)
+    state = InvestigatorState(tenant_id=str(b.tenant_id), case_id="synthetic")
+
+    async def plan(*_):
+        return json.dumps({"action": decision})
+
+    async def assess(current):
+        assert current.recon.history["coverage"]["omitted_seeds"] == 3
+        assert not current.recon.history["coverage"]["complete_case_coverage"]
+        return {"summary": "limited scope"}
+
+    await recon.reason(state, session, build_tool_registry(), assess, planner=plan)
+    assert session.calls == 0 and state.recon.history["planner_attempts"] == 1
+    assert state.recon.history["stop_reason"] == decision
+    assert recon.history_status(recon.coverage(session), [{"status": "ambiguous"}], decision) == "partial"
+
+
+@pytest.mark.parametrize("flag", ["stale", "contested"])
+def test_conflicting_or_stale_link_cannot_support_a_claim(flag):
+    fact = str(uid(24))
+    data = {"facts": [{"id": fact, flag: True}], "evidence_references": [
+        {"fact_id": fact, "document_id": str(uid(25)), "chunk_id": str(uid(26))}]}
+    row = {"kb_id": str(uid(23)), "tool": "tkg.get_entity_context", "status": "complete", "data": data}
+    assert "citation_ref" not in recon.prompt_evidence([row])[0]["facts"][0]
+    del data["facts"][0][flag]
+    assert recon.prompt_evidence([row])[0]["facts"][0]["citation_ref"] == f"{uid(23)}/{fact}"

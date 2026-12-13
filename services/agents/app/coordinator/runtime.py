@@ -1,6 +1,7 @@
 """Bounded intent worker in the Agents lifespan. Reuse its DLP, clients and stage limits."""
 
 import asyncio
+import json
 import os
 
 import structlog
@@ -15,7 +16,7 @@ from app.investigator.state import InvestigatorState, StepKind
 from app.privacy.context import async_privacy_context, privacy_enabled, privacy_required
 
 from . import queue
-from .intents import Denied, Policy, partial_history
+from .intents import Denied, Policy, digest, partial_history
 from .readiness import decide, observe, subjects
 
 log = structlog.get_logger()
@@ -28,7 +29,35 @@ async def snapshot(pool, row):
         return await subjects(c, row)
 
 
-async def followup(state):
+async def previous_claims(row):
+    pool = await ledger.coordinator_pool()
+    if not pool:
+        raise Denied
+    async with pool.acquire() as c, c.transaction():
+        await queue.scope(c, row["tenant_id"])
+        parent = await c.fetchrow(
+            """
+            SELECT (SELECT e.payload->'tkg_history_v1'->'history'->'claims'
+              FROM investigation_events e WHERE e.tenant_id=i.tenant_id AND e.run_id=i.id
+              AND e.payload->'tkg_history_v1'->>'resource_id'=i.subject_id::text
+              AND e.payload->'tkg_history_v1'->>'resource_kind'=i.subject_kind
+              AND e.kind='recon' ORDER BY e.seq DESC LIMIT 1) AS claims
+            FROM investigation_intents i WHERE i.tenant_id=$1 AND i.id=$2
+              AND i.subject_kind=$3 AND i.subject_id=$4 AND i.authority_digest=$5
+              AND i.parent_id IS NULL AND i.execution='completed' AND i.revision=$6""",
+            row["tenant_id"],
+            row["parent_id"],
+            row["subject_kind"],
+            row["subject_id"],
+            row["authority_digest"],
+            row["revision"],
+        )
+        if not parent:
+            raise Denied
+        return json.loads(parent["claims"] or "[]")[:8]
+
+
+async def followup(state, parent_id=None, previous=()):
     from app.integrations.tkg.tools import active
     from app.investigator.recon_agent import _llm_recon
 
@@ -44,15 +73,24 @@ async def followup(state):
     history = state.recon.history
     from app.integrations.tkg.analyst import history_for_ledger
 
-    refs = history.get("citations", [])[:30]
+    refs = [ref for ref in history.get("citations", []) if ref in history.get("citation_evidence", {})][:30]
     if not refs:
         raise ValueError("no verified followup evidence")
     claims = recon.validate_historical_claims(answer.get("historical_claims"), history)
+    prior = {item["claim"].casefold(): set(item["citations"]) for item in previous}
+    known = set().union(*prior.values())
+    claims = [item for item in claims if set(item["citations"]) <= set(refs) and set(item["citations"]) - known]
     history["historical_claims"] = claims
     state.log(StepKind.RECON, "ReconAgent", "Reassessed historical evidence", tkg_history_v1=history_for_ledger(state))
-    lines = ["# Historical reassessment", "New evidence for analyst review. No response was executed."]
+    lines = ["# Historical reassessment", "Read-only addendum. Original verdict and confidence unchanged. No response was executed."]
+    if parent_id:
+        lines.append(f"Original investigation `{parent_id}`.")
+    lines.append(f"Compared with {len(previous)} prior cited findings. Analyst review required.")
+    if not claims:
+        lines.append("No new supported conclusion.")
     for claim in claims:
-        lines.append("- " + claim["claim"] + " (" + ", ".join(claim["citations"]) + ")")
+        change = "Additional support" if claim["claim"].casefold() in prior else "New finding"
+        lines.append(f"- {change} — {claim['claim']} (" + ", ".join(claim["citations"]) + ")")
     lines.extend(["", "## Verified references", *refs])
     state.report_md = "\n".join(lines)
     state.log(StepKind.REPORT, "Coordinator", "Read-only reassessment")
@@ -65,7 +103,9 @@ async def investigate(row, title, raw, coverage):
     workspace = str(tenant)
     is_case = row["subject_kind"] == "case"
     allowed = coverage.state in ("ready", "not_required")
-    granted = (tenant, subject) if allowed else None
+    # Only an independently anchored Alert can use candidate-only Search.
+    candidate_only = not is_case and coverage.state == "pending"
+    granted = (tenant, subject) if allowed or candidate_only else None
     partial = partial_history.set(not allowed)
     token = grant.set(None if is_case else granted)
     case_token = case_grant.set(granted if is_case else None)
@@ -81,7 +121,7 @@ async def investigate(row, title, raw, coverage):
                 "alert_summary": title,
             }
             if row["parent_id"]:
-                result = await followup(InvestigatorState(**args))
+                result = await followup(InvestigatorState(**args), row["parent_id"], await previous_claims(row))
             else:
                 result = await InvestigatorOrchestrator().run(**args, coordinated=True)
             if result.error or result.status != "completed" or not result.report_md:
@@ -93,12 +133,33 @@ async def investigate(row, title, raw, coverage):
         case_grant.reset(case_token)
 
 
-async def execute(pool, row, coverage, policy):
-    title, raw, bindings = await snapshot(pool, row)
-    if coverage.state == "ready":
-        current = await observe(pool, row, bindings, policy)
-        if current.state != "ready" or current.fingerprint != coverage.fingerprint:
-            raise ValueError("revision changed")
+def checkpoint(row, title, raw, coverage, policy):
+    # A ready record survives process restarts. An intervening claim invalidates it.
+    generation = row["generation"] - int(row["executor"])
+    return digest(
+        [
+            "investigator-v1.1",
+            "readiness-v1",
+            Limits().profile,
+            row["tenant_id"],
+            row["subject_kind"],
+            row["subject_id"],
+            row["id"],
+            row["revision"],
+            row["authority_digest"],
+            generation,
+            row["wake"],
+            title,
+            raw,
+            policy.knowledge_gate_enabled,
+            coverage.state,
+            coverage.fingerprint,
+            coverage.semantic,
+        ]
+    )
+
+
+async def execute(pool, row, coverage, policy, title, raw):
     from app.api import investigation_run_store as cache
     from app.api.alert_investigate import _map_actions, _map_recommendations
 
@@ -119,11 +180,13 @@ async def execute(pool, row, coverage, policy):
         log.warning("intent.progress_unavailable", error_type=type(exc).__name__)
     if not await queue.renew(pool, row, policy):
         return
+    sink = cache.durable_attempt.set((pool, row))
     attempt = cache.presentation_attempt.set((str(row["id"]), row["generation"]))
     try:
         result = await investigate(row, title, raw, coverage)
     finally:
         cache.presentation_attempt.reset(attempt)
+        cache.durable_attempt.reset(sink)
     responder = result.responder.model_dump(mode="json") if result.responder and not row["parent_id"] else {}
     result.log(
         StepKind.TOOL_CALL,
@@ -162,6 +225,9 @@ async def notify(row, status):
 
 
 async def process(pool, row, policy):
+    policy = policy.effective(row["tenant_id"], existing=True)
+    if not policy.coordinator_enabled:
+        return
     knowledge = row["knowledge"]
     try:
         if row["too_late"] or row["failures"] >= policy.attempt_limit or row["attempts"] >= policy.attempt_limit:
@@ -172,7 +238,7 @@ async def process(pool, row, policy):
             return
         if not row["actor_id"] and os.getenv("AISOC_AGENT_ESCALATE_TO_GRAPH", "1").strip().lower() in {"0", "false", "no", "off"}:
             raise Denied
-        _, _, bindings = await snapshot(pool, row)
+        title, raw, bindings = await snapshot(pool, row)
         with seconds.time():
             coverage = await observe(pool, row, bindings, policy)
         knowledge = coverage.state
@@ -180,6 +246,14 @@ async def process(pool, row, policy):
         observations.labels(knowledge, action).inc()
         if action != "running":
             await queue.release(pool, row, action, knowledge, knowledge, policy)
+            return
+        proof = checkpoint(row, title, raw, coverage, policy)
+        if not row["executor"]:
+            if not await queue.admit(pool, row, coverage, proof):
+                await queue.release(pool, row, "waiting", knowledge, "dependency_changed", policy)
+            return
+        if proof != row["checkpoint_digest"] or coverage.fingerprint != row["context_digest"] or knowledge != row["knowledge"]:
+            await queue.release(pool, row, "waiting", knowledge, "revision_changed", policy)
             return
         budget = investigation_settings().deadline_seconds
         if row["parent_id"]:
@@ -193,7 +267,7 @@ async def process(pool, row, policy):
             await queue.release(pool, row, "failed", knowledge, "execution_deadline", policy)
             return
         async with asyncio.timeout(row["remaining"]):
-            task = asyncio.create_task(execute(pool, row, coverage, policy))
+            task = asyncio.create_task(execute(pool, row, coverage, policy, title, raw))
             try:
                 while not task.done():
                     done, _ = await asyncio.wait([task], timeout=policy.heartbeat_seconds)
@@ -211,10 +285,10 @@ async def process(pool, row, policy):
         await queue.release(pool, row, "retry_pending" if retry else "failed", knowledge, "analysis_unacknowledged", policy)
 
 
-async def loop(pool, policy):
+async def loop(pool, policy, executor):
     while True:
         try:
-            row = await queue.claim(pool, policy)
+            row = await queue.claim(pool, policy, executor=executor)
             if row:
                 await process(pool, row, policy)
                 continue
@@ -237,14 +311,29 @@ async def start():
         raise ValueError("Unsigned tenant headers cannot authorize coordinated runs")
     if len(os.getenv("AISOC_AGENTS_TENANT_SIGNING_KEY", "").encode()) < 32:
         raise ValueError("Coordinator requires signed scope")
-    pool = await ledger.get_pool()
+    pool = await ledger.open_coordinator_pool()
     if pool is None or not await pool.fetchval("""SELECT
-         has_function_privilege('public.investigation_due_tenant()', 'EXECUTE')
+         has_function_privilege('public.investigation_pick(uuid[],boolean,integer,integer)', 'EXECUTE')
          AND has_table_privilege('investigation_intents','SELECT')
+         AND has_table_privilege('investigation_members','SELECT')
+         AND NOT has_column_privilege('tkg_alert_deliveries','payload','SELECT')
+         AND NOT has_column_privilege('connectors','auth_config','SELECT')
+         AND NOT has_column_privilege('tenant_llm_credentials','api_key_vault','SELECT')
+         AND NOT has_column_privilege('tkg_knowledge_deliveries','snapshot','SELECT,INSERT')
+         AND NOT has_table_privilege('investigation_events','UPDATE,DELETE,TRUNCATE')
          AND has_table_privilege('investigation_intents','INSERT')
+         AND has_column_privilege('investigation_intents','checkpoint_digest','UPDATE')
          AND has_column_privilege('investigation_intents','execution','UPDATE')
          AND has_column_privilege('investigation_intents','case_roots','UPDATE')
          AND NOT has_column_privilege('investigation_intents','actor_id','UPDATE')
-         AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls))"""):
-        raise ValueError("Coordinator requires migrations 106–108 and writer grants")
-    return [asyncio.create_task(loop(pool, policy)) for _ in range(policy.workers)]
+         AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname=current_user AND
+                          (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication))
+         AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=current_user::regrole)
+         AND NOT EXISTS (SELECT FROM pg_database WHERE datname=current_database() AND datdba=current_user::regrole)
+         AND NOT EXISTS (SELECT FROM pg_class WHERE relnamespace='public'::regnamespace AND relowner=current_user::regrole)"""):
+        raise ValueError("Coordinator requires migrations 106–111 and writer grants")
+    return [
+        asyncio.create_task(loop(pool, policy, executor))
+        for executor, count in ((False, policy.evaluators), (True, policy.workers))
+        for _ in range(count)
+    ]

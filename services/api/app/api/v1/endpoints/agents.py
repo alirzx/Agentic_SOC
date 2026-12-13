@@ -108,6 +108,11 @@ class AgentActionOut(BaseModel):
 
 
 class AgentInvestigationOut(BaseModel):
+    knowledge: str | None = None
+    generation: int | None = None
+    reassessment_id: str | None = None
+    reassessment_status: str | None = None
+    parent_id: str | None = None
     activity: list[InvestigationActivity] = Field(default_factory=list, max_length=64)
     id: str
     alertId: str

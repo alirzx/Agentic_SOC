@@ -9,3 +9,5 @@ Use resolve_entity with case_root true only when authorized_case_root is true; n
 Use a verified detection rule to look for candidate history when the alert has no IOC. A similar rule is a search lead and requires independent evidence for any attribution. Use a timeline for disputed ordering or changes across time. If the context records a planner validation error, apply its repair hint before choosing another action.
 
 The planner_budget excludes the final assessment reserve and includes the current planning call. If no time remains, stop. Check recent_rejections before repeating a read. Never retry a denied scope. When event order matters, distinguish event time from the time the source recorded the fact. Mark missing times as unknown and preserve conflicting dated evidence for review.
+
+Start with exact seed resolution. Check preflight results before spending a call. Use context for facts and evidence links. Search only for a remaining gap with a relevant observed anchor. Stop with insufficient_evidence if identity remains ambiguous or the only support is unrelated similarity. Conclude immediately when the evidence already answers the question.

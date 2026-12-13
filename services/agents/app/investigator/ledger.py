@@ -48,6 +48,7 @@ class LedgerPersistError(RuntimeError):
 
 
 _POOL: asyncpg.Pool | None = None
+_COORDINATOR_POOL: asyncpg.Pool | None = None
 _KAFKA_PRODUCER: Any | None = None
 
 
@@ -81,8 +82,40 @@ async def get_pool() -> asyncpg.Pool | None:
         return None
 
 
+async def open_coordinator_pool():
+    """Called once during startup, before any worker. Never fall back after a connection error."""
+    global _COORDINATOR_POOL
+    dsn = os.getenv("AISOC_INVESTIGATION_DATABASE_URL", "").strip()
+    if not dsn or _COORDINATOR_POOL is not None:
+        return await coordinator_pool()
+    default = await get_pool()
+    if default is None:
+        raise ValueError("Missing Agents database")
+    pool = await asyncpg.create_pool(dsn=_normalise_dsn(dsn), min_size=1, max_size=4, command_timeout=10)
+    try:
+        identity = "SELECT current_database(),inet_server_addr(),inet_server_port()"
+        if await pool.fetchrow(identity) != await default.fetchrow(identity):
+            raise ValueError("Investigation database must match the Agents database")
+    except BaseException:
+        await pool.close()
+        raise
+    _COORDINATOR_POOL = pool
+    return pool
+
+
+async def coordinator_pool():
+    if _COORDINATOR_POOL is not None:
+        return _COORDINATOR_POOL
+    if os.getenv("AISOC_INVESTIGATION_DATABASE_URL", "").strip():
+        raise LedgerPersistError("Restricted database has not been initialized")
+    return await get_pool()
+
+
 async def close_pool() -> None:
-    global _POOL
+    global _POOL, _COORDINATOR_POOL
+    if _COORDINATOR_POOL is not None:
+        await _COORDINATOR_POOL.close()
+        _COORDINATOR_POOL = None
     if _POOL is not None:
         await _POOL.close()
         _POOL = None
@@ -123,7 +156,8 @@ async def resolve_tenant(tenant_ref: str) -> uuid.UUID | None:
 async def _set_rls_context(conn: asyncpg.Connection, tenant_id: uuid.UUID) -> None:
     """Match the API service's set_rls_context — required so the audit-log
     immutability trigger and tenant policies allow our INSERTs."""
-    await conn.execute("SELECT set_config('app.tenant_id', $1, true)", str(tenant_id))
+    from app.coordinator.intents import scope
+    await scope(conn, tenant_id)
 
 
 async def start_run(
@@ -143,7 +177,7 @@ async def start_run(
         return None
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             tenant_id = await _resolve_tenant_id(conn, tenant_ref)
             if tenant_id is None:
                 # Loud, not debug (issue #601): the Investigation Ledger is a
@@ -211,7 +245,7 @@ async def record_event(
     ts = timestamp or datetime.utcnow()
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             await _set_rls_context(conn, tenant_id)
             await conn.execute(
                 """
@@ -258,7 +292,7 @@ async def find_event_id_by_seq(
     if pool is None:
         return None
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             await _set_rls_context(conn, tenant_id)
             row = await conn.fetchrow(
                 """
@@ -303,7 +337,7 @@ async def record_artifact(
     size = len(content.encode("utf-8"))
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             await _set_rls_context(conn, tenant_id)
             await conn.execute(
                 """
@@ -350,7 +384,7 @@ async def complete_run(
         return
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             await _set_rls_context(conn, tenant_id)
             outcome = await conn.execute(
                 """
@@ -389,7 +423,7 @@ async def complete_run(
         )
 
 
-async def fetch_run(run_id: uuid.UUID) -> dict[str, Any] | None:
+async def fetch_run(run_id: uuid.UUID, tenant=None) -> dict[str, Any] | None:
     """Load one ``investigation_runs`` row (+ latest report_md artifact).
 
     Used by poll endpoints when the Redis/in-memory run store misses after an
@@ -399,7 +433,9 @@ async def fetch_run(run_id: uuid.UUID) -> dict[str, Any] | None:
     if pool is None:
         return None
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
+            if tenant:
+                await _set_rls_context(conn, uuid.UUID(str(tenant)))
             row = await conn.fetchrow(
                 """
                 SELECT id, tenant_id, case_id, alert_summary, model_used,
@@ -534,7 +570,7 @@ async def persist_auto_triage(
     :class:`LedgerPersistError` on a real DB error so the caller can retry /
     dead-letter. A completed run therefore always carries a non-null verdict.
     """
-    pool = await get_pool()
+    pool = await coordinator_pool() if coordinate else await get_pool()
     if pool is None:
         return False
 
@@ -696,10 +732,11 @@ async def record_suppression(
     if pool is None:
         return False
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             tenant_id = await _resolve_tenant_id(conn, tenant_ref)
             if tenant_id is None:
                 return False
+            await _set_rls_context(conn, tenant_id)
             await conn.execute(
                 """
                 INSERT INTO aisoc_outcome_suppressions
@@ -744,11 +781,12 @@ async def create_task_for_needs_review(
         return False
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             tenant_id = await _resolve_tenant_id(conn, tenant_ref)
             if tenant_id is None:
                 return False
 
+            await _set_rls_context(conn, tenant_id)
             task_id = await conn.fetchval(
                 """
                 INSERT INTO runbook_tasks

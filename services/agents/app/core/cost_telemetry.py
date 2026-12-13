@@ -166,7 +166,12 @@ async def _flush_to_db(
 ) -> bool | None:
     if not records:
         return None
-    pool = await _get_pool()
+    from app.api.investigation_run_store import durable_attempt
+
+    attempt = durable_attempt.get()
+    if attempt and (str(attempt[1]["tenant_id"]) != str(tenant_id) or str(attempt[1]["id"]) != str(run_id)):
+        return False
+    pool = attempt[0] if attempt else await _get_pool()
     if pool is None:
         return False
 
@@ -174,8 +179,8 @@ async def _flush_to_db(
              "completion": r.completion_tokens, "cost": r.cost_usd, "latency": r.latency_ms}
             for r in records]
     try:
-        async with pool.acquire() as conn:
-            await conn.execute("""
+        from app.coordinator.intents import scope
+        sql = """
                 WITH calls AS (
                     SELECT * FROM jsonb_to_recordset($3::jsonb) AS c(
                         call_id uuid, model text, prompt integer, completion integer, cost numeric, latency float8)
@@ -194,7 +199,15 @@ async def _flush_to_db(
                     total_cost_usd = aisoc_run_costs.total_cost_usd + EXCLUDED.total_cost_usd,
                     total_latency_ms = aisoc_run_costs.total_latency_ms + EXCLUDED.total_latency_ms,
                     call_count = aisoc_run_costs.call_count + EXCLUDED.call_count, recorded_at = now()
-            """, run_id, tenant_id, json.dumps(rows))
+            """
+        async with pool.acquire() as conn:
+            if attempt:
+                scoped = sql.replace("aisoc_run_cost_call_ids", "investigation_cost_calls").replace("aisoc_run_costs", "investigation_costs")
+                async with conn.transaction():
+                    await scope(conn, tenant_id)
+                    await conn.execute(scoped, run_id, tenant_id, json.dumps(rows))
+            else:
+                await conn.execute(sql, run_id, tenant_id, json.dumps(rows))
         return True
     except Exception as exc:
         logger.warning("cost_telemetry.flush_error", run_id=run_id, error_type=type(exc).__name__)
