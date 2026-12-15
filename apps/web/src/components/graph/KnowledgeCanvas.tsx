@@ -4,6 +4,8 @@ import cytoscape, { type Core, type ElementDefinition, type StylesheetJson } fro
 import { useEffect, useRef, useState } from 'react';
 
 import { useTheme } from '@/components/theme/ThemeProvider';
+import { Minus, Plus, Scan, Maximize2, Minimize2, RotateCcw, Focus } from 'lucide-react';
+import { nodeVisual, nodeLabel, family, relations, tone } from './graphVisuals';
 import { displayGraphName, graphEdgeKind, type KnowledgeEdge, type KnowledgeGraph } from '@/lib/tkgGraph';
 import { GRAPH_ACTION } from './toolbarStyles';
 
@@ -25,17 +27,20 @@ export function graphStyles(theme: 'light' | 'dark'): StylesheetJson {
   const blocked = light ? '#9a3040' : '#fca5b1';
   return [
     { selector: 'node', style: {
-      'background-color': 'data(color)', shape: 'ellipse', width: 26, height: 26,
+      'background-color': 'data(color)', shape: 'ellipse', width: 'data(size)', height: 'data(size)', 'min-zoomed-font-size': 8,
       label: 'data(label)', 'font-family': 'Gilroy, sans-serif', 'font-size': 12, 'text-valign': 'bottom',
       'text-margin-y': 5, 'text-max-width': '144px', 'text-wrap': 'ellipsis',
       color: label, 'text-outline-color': outline, 'text-outline-width': 1.5,
       'border-color': line, 'border-width': 1,
     } },
     { selector: 'node[shape = "square"]', style: { shape: 'round-rectangle' } },
-    { selector: 'node.focused', style: { 'border-width': 4, 'border-color': focus } },
+    { selector: 'node.compact', style: { 'font-size': 18, 'text-max-width': '164px' } },
+    { selector: 'node.overview', style: { label: '' } },
+    { selector: 'node.overview.focused', style: { label: 'data(label)', 'font-size': 28, 'text-max-width': '264px' } },
+    { selector: 'node.focused', style: { 'border-width': 5, 'border-color': focus, 'min-zoomed-font-size': 0, 'font-weight': 'bold', 'z-index': 10 } },
     { selector: 'edge', style: {
-      width: 1.5, 'curve-style': 'bezier', 'target-arrow-shape': 'triangle',
-      'line-color': line, 'target-arrow-color': line,
+      width: 2, 'curve-style': 'bezier', 'target-arrow-shape': 'triangle',
+      'line-color': 'data(stroke)', 'target-arrow-color': 'data(stroke)',
     } },
     { selector: 'edge[derived = "yes"]', style: { 'line-style': 'dashed' } },
     { selector: 'edge[kind = "Open predicate"]', style: { 'line-style': 'dotted' } },
@@ -45,25 +50,33 @@ export function graphStyles(theme: 'light' | 'dark'): StylesheetJson {
     { selector: 'edge[kind = "Blocked"]', style: {
       'line-color': blocked, 'target-arrow-color': blocked, 'line-style': 'dotted', 'target-arrow-shape': 'tee',
     } },
+    { selector: '.muted', style: { opacity: 0.25 } },
+    { selector: 'edge.connected', style: { width: 2.5 } },
+    { selector: 'node.connected', style: { 'border-width': 2.5, 'border-color': focus } },
     { selector: 'edge.focused', style: {
       label: 'data(label)', 'font-family': 'Gilroy, sans-serif', 'font-size': 12, color: label,
-      'text-outline-color': outline, 'text-outline-width': 2, width: 3,
+      'text-outline-color': outline, 'text-outline-width': 2, width: 4, 'text-wrap': 'ellipsis', 'text-max-width': '180px',
     } },
   ];
 }
 
-export function graphElements(graph: KnowledgeGraph): ElementDefinition[] {
+export function graphElements(graph: KnowledgeGraph, theme: 'light' | 'dark' = 'dark'): ElementDefinition[] {
+  const names = new Map<string, number>();
+  for (const n of graph.nodes) {
+    const name = displayGraphName(n.name);
+    names.set(name, (names.get(name) ?? 0) + 1);
+  }
   const ids = new Set(graph.nodes.map(node => node.id));
   return [
     ...graph.nodes.map(node => ({ group: 'nodes' as const, data: {
-      id: node.id, label: displayGraphName(node.name),
-      color: /^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(node.color) ? node.color : '#8ea5bd',
-      shape: node.shape === 'square' ? 'square' : 'circle',
+      id: node.id, label: nodeLabel(node, (names.get(displayGraphName(node.name)) ?? 0) > 1),
+      size: 24 + Math.min(20, Math.sqrt(Math.max(0, node.degree)) * 3),
+      ...nodeVisual(node.type_key, node.color, node.shape, theme),
     } })),
     ...graph.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)).map(edge => ({
       group: 'edges' as const, data: {
         id: `edge:${edge.id}`, edgeId: edge.id, source: edge.source, target: edge.target,
-        label: edge.label ?? edge.predicate ?? '', derived: edge.derived ? 'yes' : 'no', kind: graphEdgeKind(edge),
+        stroke: tone(family(relations, edge.predicate), theme), label: edge.label ?? edge.predicate ?? '', derived: edge.derived ? 'yes' : 'no', kind: graphEdgeKind(edge),
       },
     })),
   ];
@@ -71,12 +84,12 @@ export function graphElements(graph: KnowledgeGraph): ElementDefinition[] {
 
 export function layoutGraph(cy: Core) {
   cy.layout({ name: 'cose', animate: false, fit: true, padding: 38, randomize: true,
-    numIter: 400, nodeDimensionsIncludeLabels: true }).run();
+    numIter: 400, idealEdgeLength: () => 90, nodeDimensionsIncludeLabels: false }).run();
 }
 
-export function updateGraph(cy: Core, graph: KnowledgeGraph) {
+export function updateGraph(cy: Core, graph: KnowledgeGraph, theme: 'light' | 'dark' = 'dark') {
   const existing = new Set(cy.nodes().map(node => node.id()));
-  cy.json({ elements: graphElements(graph) });
+  cy.json({ elements: graphElements(graph, theme) });
   if (!existing.size && graph.nodes.length) {
     layoutGraph(cy);
     return;
@@ -92,10 +105,27 @@ export function updateGraph(cy: Core, graph: KnowledgeGraph) {
   });
 }
 
+function labelMode(cy: Core) {
+  if (cy.zoom() < 0.4 || (cy.zoom() < 0.8 && (cy.width() < 440 || cy.nodes().length > 50))) return 'overview';
+  return cy.zoom() < 0.8 ? 'compact' : 'normal';
+}
+
+function scaleLabels(cy: Core, mode = labelMode(cy)) {
+  cy.scratch('_labelMode', mode);
+  cy.nodes().toggleClass('compact', mode === 'compact').toggleClass('overview', mode === 'overview');
+}
+
 export function highlightGraph(cy: Core, selected: string | null, edge: string | null) {
-  cy.elements('.focused').removeClass('focused');
-  if (selected) cy.getElementById(selected).addClass('focused');
-  if (edge) cy.getElementById(`edge:${edge}`).addClass('focused');
+  cy.batch(() => {
+    cy.elements().removeClass('focused muted connected');
+    scaleLabels(cy);
+    const active = edge ? cy.getElementById(`edge:${edge}`) : selected ? cy.getElementById(selected) : null;
+    if (!active?.length) return;
+    const neighbors = edge ? active.connectedNodes() : active.neighborhood();
+    cy.elements().difference(active).difference(neighbors).addClass('muted');
+    neighbors.addClass('connected');
+    active.addClass('focused');
+  });
 }
 
 export function KnowledgeCanvas({ graph, selected, selectedEdge, onNode, onEdge }: CanvasProps) {
@@ -103,6 +133,8 @@ export function KnowledgeCanvas({ graph, selected, selectedEdge, onNode, onEdge 
   const host = useRef<HTMLDivElement>(null);
   const core = useRef<Core | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const focusKey = selectedEdge ?? selected;
+  const [cleared, setCleared] = useState<string | null>(null);
   const actions = useRef({ onNode, onEdge });
   const currentGraph = useRef(graph);
   useEffect(() => { actions.current = { onNode, onEdge }; }, [onNode, onEdge]);
@@ -111,40 +143,50 @@ export function KnowledgeCanvas({ graph, selected, selectedEdge, onNode, onEdge 
   useEffect(() => {
     const target = host.current;
     if (!target) return;
-    const cy = cytoscape({ container: target, minZoom: 0.25, maxZoom: 4, autounselectify: true });
+    const cy = cytoscape({ container: target, minZoom: 0.04, maxZoom: 4, autounselectify: true });
     core.current = cy;
-    cy.on('tap', 'node', event => actions.current.onNode(event.target.id()));
+    // Change label scale only when crossing a zoom threshold.
+    cy.on('zoom', () => {
+      const next = labelMode(cy);
+      if (next !== cy.scratch('_labelMode')) scaleLabels(cy, next);
+    });
+    cy.on('tap', 'node', event => { setCleared(null); actions.current.onNode(event.target.id()); });
     cy.on('tap', 'edge', event => {
+      setCleared(null);
       const match = currentGraph.current.edges.find(item => item.id === event.target.data('edgeId'));
       if (match) actions.current.onEdge(match);
     });
-    const observer = new ResizeObserver(() => cy.resize());
+    const observer = new ResizeObserver(() => { cy.resize(); scaleLabels(cy); });
     observer.observe(target);
     return () => { observer.disconnect(); core.current = null; cy.destroy(); };
   }, []);
 
   useEffect(() => { core.current?.style(graphStyles(resolved)); }, [resolved]);
-  useEffect(() => { if (core.current) updateGraph(core.current, graph); }, [graph]);
-  useEffect(() => { if (core.current) highlightGraph(core.current, selected, selectedEdge); }, [graph, selected, selectedEdge]);
+  useEffect(() => { if (core.current) updateGraph(core.current, graph, resolved); }, [graph, resolved]);
+  useEffect(() => {
+    const hide = cleared && cleared === focusKey;
+    if (core.current) highlightGraph(core.current, hide ? null : selected, hide ? null : selectedEdge);
+  }, [graph, selected, selectedEdge, cleared, focusKey, resolved]);
 
-  const button = GRAPH_ACTION;
+  const button = GRAPH_ACTION + ' p-2!';
   return (
     <div className="relative flex-1 overflow-hidden rounded-2xl border border-surface-border bg-surface-card"
-      style={{ minHeight: expanded ? 'max(30rem, 70vh)' : '30rem' }}>
+      style={{ minHeight: expanded ? 'max(30rem, 70vh)' : 'clamp(25rem, 61vh, 52rem)' }}>
       <div className="absolute inset-0">
         <div ref={host} className="h-full w-full" aria-label="Interactive directed graph" />
       </div>
-      <div role="group" aria-label="Graph canvas controls" className="absolute bottom-3 right-3 left-3 flex flex-wrap justify-end gap-2 rounded-2xl border border-surface-border bg-surface-card p-2 text-fg-primary shadow-sm sm:left-auto sm:max-w-[calc(100%-1.5rem)]">
-        <button type="button" className={button} aria-label="Zoom out" onClick={() => {
+      <div role="group" aria-label="Graph canvas controls" className="absolute bottom-3 right-3 left-3 flex flex-wrap justify-end gap-1 rounded-xl border border-surface-border bg-surface-card p-2 text-fg-primary shadow-sm sm:left-auto sm:max-w-[calc(100%-1.5rem)]">
+        <button type="button" className={button} aria-label="Zoom out" title="Zoom out" onClick={() => {
           const cy = core.current; if (cy) cy.zoom({ level: cy.zoom() / 1.2, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } });
-        }}>−</button>
-        <button type="button" className={button} aria-label="Fit graph" onClick={() => core.current?.fit(undefined, 38)}>Fit</button>
-        <button type="button" className={button} aria-label="Zoom in" onClick={() => {
+        }}><Minus size={16} /></button>
+        <button type="button" className={button} aria-label="Fit graph" title="Fit graph" onClick={() => core.current?.fit(undefined, 38)}><Scan size={16} /></button>
+        <button type="button" className={button} aria-label="Zoom in" title="Zoom in" onClick={() => {
           const cy = core.current; if (cy) cy.zoom({ level: cy.zoom() * 1.2, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } });
-        }}>+</button>
-        <button type="button" className={button} onClick={() => { if (core.current) layoutGraph(core.current); }}>Reset layout</button>
+        }}><Plus size={16} /></button>
+        <button type="button" className={button} aria-label="Reset layout" title="Reset layout" onClick={() => { if (core.current) layoutGraph(core.current); }}><RotateCcw size={16} /></button>
         <button type="button" className={button} aria-pressed={expanded}
-          onClick={() => setExpanded(!expanded)}>{expanded ? 'Reduce canvas' : 'Expand canvas'}</button>
+          aria-label={expanded ? 'Reduce canvas' : 'Expand canvas'} onClick={() => setExpanded(!expanded)}>{expanded ? <Minimize2 size={16}/> : <Maximize2 size={16}/>}</button>
+        <button type="button" className={button} aria-label="Clear visual focus" title="Clear visual focus" disabled={!focusKey || cleared === focusKey} onClick={() => setCleared(focusKey)}><Focus size={16}/></button>
       </div>
     </div>
   );

@@ -10,6 +10,7 @@ const { graphRead, tenant } = vi.hoisted(() => ({
   tenant: { current: { id: 'cao' }, loading: false },
 }));
 
+vi.mock('@/components/theme/ThemeProvider', () => ({ useTheme: () => ({ resolved: 'light' }) }));
 vi.mock('@/components/layout/TenantProvider', () => ({ useTenant: () => tenant }));
 vi.mock('next/dynamic', () => ({ default: () => () => <div data-testid="graph-canvas" /> }));
 vi.mock('@/lib/tkgGraph', async importOriginal => ({
@@ -224,5 +225,99 @@ describe('Graph Explorer', () => {
     fireEvent(window, new Event(AUTH_SESSION_EVENT));
     expect(await screen.findByRole('searchbox')).toHaveValue('');
     expect(screen.queryByText(/Synthetic CAO result/)).not.toBeInTheDocument();
+  });
+
+  it.each(['current', 'Valid time', 'Knowledge time', 'host'])('handles independent same-name entities in %s', async mode => {
+    serveReads();
+    const reads = graphRead.getMockImplementation()!;
+    const node = { ...common, name: '192.0.2.1', type_key: mode === 'host' ? 'host' : 'ip_address' };
+    graphRead.mockImplementation(async (workspace, route, params) => {
+      if (route.startsWith('/entities/')) return {
+        entity: { ...node, id: route.split('/').pop() }, names: [], facts: [], derived: [], blocked: [],
+        same_name: mode === 'host' ? [{ ...node, id: 'peer-2' }] : [node, { ...node, id: 'peer-2' }, { ...node, id: 'peer-2' }],
+      };
+      if (route === '/graph/neighborhood') return {
+        nodes: [{ ...node, id: params.entity }], edges: [], total_nodes: 1, total_edges: 0,
+      };
+      return reads(workspace, route, params);
+    });
+    render(<GraphExplorer />);
+    const date = '2026-12-01T10:00';
+    if (mode.endsWith('time')) {
+      fireEvent.click(await screen.findByText('Graph timeline'));
+      fireEvent.change(screen.getByLabelText(mode), { target: { value: date } });
+      fireEvent.click(screen.getByRole('button', { name: 'Apply time' }));
+      await screen.findByText('Synthetic CAO · Historical snapshot');
+    }
+    fireEvent.click(await screen.findByText('Visible entities'));
+    fireEvent.click(await screen.findByRole('button', { name: /Synthetic CAO host/ }));
+    await screen.findByRole('heading', { name: node.name });
+    if (mode === 'Valid time' || mode === 'host') {
+      expect(screen.queryByText('Related IP Observations')).toBeNull();
+      if (mode === 'host') expect(screen.getByText('Other entities with this name')).toBeInTheDocument();
+      return;
+    }
+    expect(screen.getByText('Matching IP values do not necessarily represent the same network identity.')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: /Explore observation A/ }));
+    await waitFor(() => expect(graphRead.mock.calls.some(([, route, params]) =>
+      route === '/graph/neighborhood' && params.entity === 'peer-2' &&
+      params.as_of === (mode === 'Knowledge time' ? new Date(date).toISOString() : undefined))).toBe(true));
+  });
+
+  it('filters locally from the keyboard-accessible legend and resets an empty view', async () => {
+    serveReads();
+    const reads = graphRead.getMockImplementation()!;
+    graphRead.mockImplementation(async (workspace, route, params) => route === '/ontology'
+      ? { entity_types: [{ id: 'custom', key: 'custom', label: 'Custom' }], relation_types: [] }
+      : reads(workspace, route, params));
+    render(<GraphExplorer />);
+    fireEvent.click(await screen.findByText('Graph legend'));
+    const custom = await screen.findByRole('button', { name: 'Custom · 0 visible' });
+    expect(custom.tabIndex).toBe(0);
+    fireEvent.click(custom);
+    expect(await screen.findByText('No nodes match this view.')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Reset filters' }));
+    expect(screen.getByTestId('graph-canvas')).toBeInTheDocument();
+    expect(graphRead.mock.calls.filter(([, path]) => path === '/graph/overview')).toHaveLength(1);
+  });
+
+  it('keeps graph access when proof is disabled', async () => {
+    serveReads();
+    const reads = graphRead.getMockImplementation()!;
+    graphRead.mockImplementation(async (workspace, route, params) => {
+      if (route === '/graph/overview') return {
+        nodes: [{ ...common, name: 'Host' }], edges: [{ id: 'derived', source: common.id, target: common.id,
+          label: 'Derived loop', derived: true }], total_nodes: 1, total_edges: 1,
+      };
+      if (route.endsWith('/proof')) throw new ApiError('resource', 403, '{"detail":{"code":"graph_proofs_disabled"}}');
+      return reads(workspace, route, params);
+    });
+    render(<GraphExplorer />);
+    fireEvent.click(await screen.findByText('Visible relationships'));
+    fireEvent.click(await screen.findByRole('button', { name: /Derived loop/ }));
+    expect(await screen.findByText('Evidence and proof are disabled for this deployment.')).toBeVisible();
+    expect(screen.getByTestId('graph-canvas')).toBeInTheDocument();
+  });
+
+  it('cancels a pending search when cleared and recovers from a search error', async () => {
+    serveReads();
+    const reads = graphRead.getMockImplementation()!;
+    graphRead.mockImplementation(async (workspace, route, params) => {
+      if (route !== '/entities') return reads(workspace, route, params);
+      if (params.q === 'slow') return new Promise(() => {});
+      throw new Error('synthetic failure');
+    });
+    render(<GraphExplorer />);
+    const search = await screen.findByRole('searchbox');
+    fireEvent.change(search, { target: { value: 'slow' } });
+    await screen.findByText('Searching…');
+    const signal = graphRead.mock.calls.find(([, route]) => route === '/entities')![3];
+    fireEvent.change(search, { target: { value: '' } });
+    await waitFor(() => expect(signal.aborted).toBe(true));
+    fireEvent.change(search, { target: { value: 'fail' } });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Try again');
+    fireEvent.change(search, { target: { value: '' } });
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(screen.getByTestId('graph-canvas')).toBeVisible();
   });
 });
