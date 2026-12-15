@@ -1,4 +1,4 @@
-import { categories, relations, nodeVisual } from './graphVisuals';
+import { compactName, compactRelation, categories, relations, nodeVisual } from './graphVisuals';
 import cytoscape from 'cytoscape';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
@@ -53,6 +53,16 @@ describe('KnowledgeCanvas Cytoscape model', () => {
     }
   });
 
+  it('keeps compact names separate from full details', () => {
+    const node = sample(2).nodes[0];
+    const name = 'Suspicious PowerShell Activity Detected on Endpoint';
+    expect(compactName({ ...node, type_key: 'security_alert', name })).toBe('Suspicious PowerShell…');
+    expect(compactName({ ...node, type_key: 'host', name: 'workstation-01.corp.internal' })).toBe('workstation-01');
+    expect(compactName({ ...node, type_key: 'mitre_technique', name: 'T1059.001 PowerShell' })).toBe('T1059.001');
+    expect(compactRelation('mapped_to_technique')).toBe('Mapped to');
+    expect(compactRelation('originated_from')).toBe('Originated from');
+  });
+
   it('keeps canonical element IDs, parallel edges, full labels and safe fallbacks', () => {
     const fixture = sample(10);
     fixture.edges.push({ ...fixture.edges[0], id: 'outside', target: 'missing' });
@@ -73,7 +83,8 @@ describe('KnowledgeCanvas Cytoscape model', () => {
         cy.zoom(zoom);
         highlightGraph(cy, null, null);
         cy.elements().forEach(item => {
-          expect(item.style('label')).toBe(item.data('label'));
+          if (zoom > 1) expect(item.style('label')).toBe(item.data('label'));
+          else if (item.isEdge()) expect(item.style('label')).toBe('');
           expect(item.numericStyle('min-zoomed-font-size')).toBe(0);
         });
       }
@@ -132,7 +143,7 @@ describe('KnowledgeCanvas Cytoscape model', () => {
     const elements = graphElements(fixture, theme);
     keys.forEach((key, i) => {
       expect(elements[i].data.color).toBe(nodeVisual(key, null, null, theme).color);
-      expect(elements[i].data.size).toBeLessThanOrEqual(44);
+      expect(elements[i].data.size).toBeLessThanOrEqual(38);
     });
     predicates.forEach((key, i) => expect(elements[keys.length + i].data.stroke)
       .toBe(relations.find(group => group[3].split(' ').includes(key))![theme === 'light' ? 1 : 2]));

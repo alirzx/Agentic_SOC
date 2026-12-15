@@ -132,12 +132,19 @@ Fallback colors adjust to the product theme.
 | --- | --- | --- | --- |
 | Infrastructure | Blue | Observation | Blue |
 | Identity | Violet | Detection | Indigo |
-| Security activity | Amber | Correlation | Purple |
+| Security activity | Slate | Correlation | Purple |
 | Detection and intelligence | Indigo | Evidence | Slate |
 | Investigation | Emerald | Investigation | Teal |
-| Evidence and artifacts | Slate | Identity and time | Blue violet |
+| Evidence and artifacts | Warm gray | Identity and time | Blue violet |
 
-Unknown types and predicates use a neutral fallback. Marker size reflects degree,
+Overview offers 50, 150 (default), 300, 500, 750 or 1,000 nodes. Neighborhood
+remains limited to 300 nodes and two hops. Smart labels prioritize a few entities
+at fit scale, then show compact names and fuller details as you zoom. All enables
+every label. Minimal keeps focus and immediate context. Hover for names and IDs.
+Dense views can take longer to lay out and labels may overlap in All mode.
+
+Unknown types and predicates use a neutral fallback. Activity markers use a smaller
+size range than other entities. Within each range marker size reflects degree,
 without implying severity. Zoom in for labels or open Visible entities for full
 names. Arrows run from subject to object. Ontology edges are solid, open predicates
 dotted and derived edges dashed. Contested edges override these with amber dash-dot

@@ -149,6 +149,9 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
     {selectedEdge && <section aria-label="Selected relationship" className="space-y-2 rounded-xl border border-surface-border bg-surface-hover/50 p-3 text-sm">
       <h3 className="font-gilroy-semibold text-fg-primary">{selectedEdge.label ?? selectedEdge.predicate ?? 'Relationship'}</h3>
       <p>{graphEdgeKind(selectedEdge)}{selectedEdge.derived && selectedEdge.contested && !selectedEdge.blocked && ' · Derived'}</p>
+      <details className={GRAPH_INSET_DETAILS}><summary>Relationship identifier</summary>
+        <p>{selectedEdge.predicate}</p><p>{selectedEdge.id}</p>
+      </details>
       {selectedEdge.rule && <p className="text-fg-muted">Rule {selectedEdge.rule}</p>}
       {selectedEdge.said_as && <p className="break-words text-fg-muted">Source wording “{selectedEdge.said_as}”</p>}
       <p><button type="button" className={GRAPH_LINK} onClick={() => onNode(selectedEdge.source)}>{nodeName(selectedEdge.source)}</button>
@@ -410,7 +413,7 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
                 <option value={1}>1 hop</option><option value={2}>2 hops</option>
               </select></label>
             </> : <label className={GRAPH_FIELD}>Overview nodes <select className={CONTROL} value={limit} onChange={event => setLimit(Number(event.target.value))}>
-              <option value={50}>50</option><option value={150}>150</option><option value={300}>300</option>
+              {[50, 150, 300, 500, 750, 1000].map(n => <option key={n}>{n}</option>)}
             </select></label>}
             <label className={`${GRAPH_FIELD} flex-1 basis-40`}>Entity type <select aria-label="Entity type" className={CONTROL} value={kind} onChange={event => setKind(event.target.value)}>
               <option value="">All types</option>
@@ -479,6 +482,7 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
           {snapshot.data && ` · Loaded ${fullGraph.nodes.length} nodes / ${fullGraph.edges.length} edges`}
           {!entity && fullGraph.nodes.length === limit && ' · Overview limit reached'}
           {fullGraph.total_nodes !== undefined && ` · KB totals ${fullGraph.total_nodes} nodes / ${fullGraph.total_edges ?? "—"} edges`}
+          {displayed.nodes.length >= 500 && ' · Large graph · Zoom in for detail'}
           {entity && fullGraph.nodes.length === 300 && ' · Neighborhood limit reached'}
         </div>
         {snapshot.error && <p role="alert" className={GRAPH_ERROR}>

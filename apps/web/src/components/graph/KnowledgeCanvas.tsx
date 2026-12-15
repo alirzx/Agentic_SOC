@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { useTheme } from '@/components/theme/ThemeProvider';
 import { Minus, Plus, Scan, Maximize2, Minimize2, RotateCcw, Focus } from 'lucide-react';
-import { nodeVisual, nodeLabel, family, relations, tone } from './graphVisuals';
+import { compactName, compactRelation, isActivity, nodeVisual, nodeLabel, family, relations, tone } from './graphVisuals';
 import { displayGraphName, graphEdgeKind, type KnowledgeEdge, type KnowledgeGraph } from '@/lib/tkgGraph';
 import { GRAPH_ACTION } from './toolbarStyles';
 
@@ -17,7 +17,7 @@ interface CanvasProps {
   onEdge: (edge: KnowledgeEdge) => void;
 }
 
-export function graphStyles(theme: 'light' | 'dark'): StylesheetJson {
+export function graphStyles(theme: 'light' | 'dark', labels = 'Smart'): StylesheetJson {
   const light = theme === 'light';
   const label = light ? '#26394b' : '#f1f5f9';
   const outline = light ? '#f5f8fa' : '#142034';
@@ -30,17 +30,17 @@ export function graphStyles(theme: 'light' | 'dark'): StylesheetJson {
       'background-color': 'data(color)', shape: 'ellipse', width: 'data(size)', height: 'data(size)', 'min-zoomed-font-size': 0,
       label: 'data(label)', 'font-family': 'Gilroy, sans-serif', 'font-size': 12, 'text-valign': 'bottom',
       'text-margin-y': 5, 'text-max-width': '160px', 'text-wrap': 'wrap', 'text-overflow-wrap': 'anywhere',
-      color: label, 'text-outline-color': outline, 'text-outline-width': 1.5,
+      color: label, 'text-outline-color': outline, 'text-outline-width': 0.8,
       'border-color': line, 'border-width': 1,
     } },
     { selector: 'node[shape = "square"]', style: { shape: 'round-rectangle' } },
     { selector: 'node.focused', style: { 'border-width': 5, 'border-color': focus, 'z-index': 10 } },
     { selector: 'edge', style: {
       label: 'data(label)', 'font-family': 'Gilroy, sans-serif', 'font-size': 10, color: label,
-      'text-rotation': 'autorotate', 'text-margin-y': -6, 'min-zoomed-font-size': 0,
-      'text-outline-color': outline, 'text-outline-width': 1.5,
+      'text-margin-y': -6, 'min-zoomed-font-size': 0,
+      'text-outline-color': outline, 'text-outline-width': 0.8,
       'text-wrap': 'wrap', 'text-overflow-wrap': 'anywhere', 'text-max-width': '128px',
-      width: 2, 'curve-style': 'bezier', 'target-arrow-shape': 'triangle',
+      width: 1.2, 'curve-style': 'bezier', 'target-arrow-shape': 'triangle',
       'line-color': 'data(stroke)', 'target-arrow-color': 'data(stroke)',
     } },
     { selector: 'edge[derived = "yes"]', style: { 'line-style': 'dashed' } },
@@ -51,37 +51,57 @@ export function graphStyles(theme: 'light' | 'dark'): StylesheetJson {
     { selector: 'edge[kind = "Blocked"]', style: {
       'line-color': blocked, 'target-arrow-color': blocked, 'line-style': 'dotted', 'target-arrow-shape': 'tee',
     } },
-    { selector: '.muted', style: { opacity: 0.78 } },
-    { selector: 'edge.connected', style: { width: 2.5 } },
+    { selector: '.muted', style: { 'background-opacity': 0.55, 'border-opacity': 0.55, 'line-opacity': 0.55 } },
+    { selector: 'edge.connected', style: { width: 1.8 } },
     { selector: 'node.connected', style: { 'border-width': 2.5, 'border-color': focus } },
-    { selector: '.compact, .overview', style: { 'text-wrap': 'ellipsis', 'text-max-width': '128px' } },
-    { selector: 'node.compact', style: { 'font-size': 14 } },
-    { selector: 'node.overview', style: { 'font-size': 16 } },
-    { selector: 'edge.compact, edge.overview', style: { 'font-size': 12 } },
-    { selector: 'edge.focused', style: { width: 4 } },
+    { selector: '.compact, .overview', style: { label: 'data(short)', 'text-max-width': '144px' } },
+    { selector: 'node.compact, node.overview', style: { 'font-size': 14 } },
+    { selector: 'node.overview[priority = "yes"]', style: { 'font-size': 22, 'text-max-width': '240px' } },
+    { selector: 'node.near[priority = "yes"]', style: { 'font-size': 13, 'text-max-width': '160px' } },
+    { selector: 'node.far[priority = "yes"]', style: { 'font-size': 36, 'text-max-width': '360px' } },
+    { selector: 'node.distant[priority = "yes"]', style: { 'font-size': 68, 'text-max-width': '690px', 'text-outline-width': 5 } },
+    { selector: 'edge.compact, edge.overview', style: { label: labels === 'All' ? 'data(short)' : '' } },
+    { selector: 'node.overview[priority = "no"]', style: { label: labels === 'All' ? 'data(short)' : '' } },
+    { selector: '.detail', style: { 'font-size': 6, 'text-max-width': '78px', 'text-outline-width': 0.45 } },
+    { selector: 'edge.detail', style: { label: 'data(short)', 'text-margin-y': -3, 'font-size': 5 } },
+    { selector: 'node, edge', style: labels === 'Minimal' ? { label: '' } : {} },
+    { selector: '.connected', style: { label: 'data(short)', 'font-weight': 'bold' } },
+    { selector: 'edge.focused', style: { width: 3 } },
     { selector: '.focused', style: {
-      'font-size': 18, 'font-weight': 'bold', color: light ? '#101828' : '#ffffff',
-      'text-outline-width': 2, 'text-wrap': 'wrap', 'text-max-width': '216px',
+      label: 'data(label)', 'font-size': 18, 'font-weight': 'bold', color: light ? '#101828' : '#ffffff',
+      'text-outline-width': 1, 'text-wrap': 'wrap', 'text-max-width': '216px',
     } },
+    { selector: '.focused.detail', style: { 'font-size': 8, 'text-max-width': '110px' } },
   ];
 }
 
 export function graphElements(graph: KnowledgeGraph, theme: 'light' | 'dark' = 'dark'): ElementDefinition[] {
+  const fullNames = new Map<string, number>();
   const names = new Map<string, number>();
   for (const n of graph.nodes) {
-    const name = displayGraphName(n.name);
+    const full = displayGraphName(n.name);
+    fullNames.set(full, (fullNames.get(full) ?? 0) + 1);
+    const name = compactName(n);
     names.set(name, (names.get(name) ?? 0) + 1);
   }
+  const important = new Set(graph.nodes.filter(n => !isActivity(n.type_key) || n.degree >= 6)
+    .sort((a, b) => b.degree - a.degree).slice(0, graph.nodes.length >= 500 ? 4 : 9).map(n => n.id));
   const ids = new Set(graph.nodes.map(node => node.id));
   return [
     ...graph.nodes.map(node => ({ group: 'nodes' as const, data: {
-      id: node.id, label: nodeLabel(node, (names.get(displayGraphName(node.name)) ?? 0) > 1),
-      size: 24 + Math.min(20, Math.sqrt(Math.max(0, node.degree)) * 3),
+      id: node.id, label: nodeLabel(node, (fullNames.get(displayGraphName(node.name)) ?? 0) > 1),
+      short: compactName(node) + ((names.get(compactName(node)) ?? 0) > 1 ? ' · ' + node.id.slice(-5) : ''),
+      detail: [displayGraphName(node.name), node.disambiguator, node.id].filter(Boolean).join(' · '),
+      priority: important.has(node.id) ? 'yes' : 'no',
+      size: isActivity(node.type_key) ? 16 + Math.min(10, Math.sqrt(Math.max(0, node.degree)) * 2)
+        : 24 + Math.min(14, Math.sqrt(Math.max(0, node.degree)) * 3),
       ...nodeVisual(node.type_key, node.color, node.shape, theme),
     } })),
     ...graph.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)).map(edge => ({
       group: 'edges' as const, data: {
         id: `edge:${edge.id}`, edgeId: edge.id, source: edge.source, target: edge.target,
+        short: compactRelation(edge.predicate || edge.label || 'Relationship'),
+        detail: [edge.label, edge.predicate, edge.id].filter(Boolean).join(' · '),
         stroke: tone(family(relations, edge.predicate), theme), label: edge.label?.trim() || edge.predicate || 'Relationship', derived: edge.derived ? 'yes' : 'no', kind: graphEdgeKind(edge),
       },
     })),
@@ -89,8 +109,9 @@ export function graphElements(graph: KnowledgeGraph, theme: 'light' | 'dark' = '
 }
 
 export function layoutGraph(cy: Core) {
+  const count = cy.nodes().length;
   cy.layout({ name: 'cose', animate: false, fit: true, padding: 38, randomize: true,
-    numIter: 400, idealEdgeLength: () => 90, nodeDimensionsIncludeLabels: false }).run();
+    numIter: Math.min(400, Math.ceil(30000 / count)), idealEdgeLength: () => count <= 50 ? 105 : 90, nodeDimensionsIncludeLabels: false }).run();
 }
 
 export function updateGraph(cy: Core, graph: KnowledgeGraph, theme: 'light' | 'dark' = 'dark') {
@@ -112,13 +133,23 @@ export function updateGraph(cy: Core, graph: KnowledgeGraph, theme: 'light' | 'd
 }
 
 function labelMode(cy: Core) {
-  if (cy.zoom() < 0.4 || (cy.zoom() < 0.8 && (cy.width() < 440 || cy.nodes().length > 50))) return 'overview';
-  return cy.zoom() < 0.8 ? 'compact' : 'normal';
+  if (cy.zoom() >= 1.8) return 'detail';
+  if (cy.zoom() < 0.22) return 'distant';
+  if (cy.zoom() < 0.36) return 'far';
+  if (cy.zoom() < 0.45 || (cy.zoom() < 0.8 && (cy.width() < 440 || cy.nodes().length > 50))) return 'overview';
+  if (cy.nodes().length >= 40) {
+    if (cy.zoom() < 1.25) return 'near';
+    if (cy.zoom() < 1.8) return 'compact';
+  }
+  return cy.zoom() < 1.15 ? 'compact' : 'normal';
 }
 
 function scaleLabels(cy: Core, mode = labelMode(cy)) {
   cy.scratch('_labelMode', mode);
-  cy.elements().toggleClass('compact', mode === 'compact').toggleClass('overview', mode === 'overview');
+  cy.elements().toggleClass('detail', mode === 'detail').toggleClass('compact', mode === 'compact')
+    .toggleClass('overview', mode !== 'compact' && mode !== 'normal' && mode !== 'detail');
+  cy.nodes().toggleClass('far', mode === 'far').toggleClass('near', mode === 'near')
+    .toggleClass('distant', mode === 'distant');
 }
 
 export function highlightGraph(cy: Core, selected: string | null, edge: string | null) {
@@ -136,6 +167,8 @@ export function highlightGraph(cy: Core, selected: string | null, edge: string |
 
 export function KnowledgeCanvas({ graph, selected, selectedEdge, onNode, onEdge }: CanvasProps) {
   const { resolved } = useTheme();
+  const [labels, setLabels] = useState('Smart');
+  const [hover, setHover] = useState('');
   const host = useRef<HTMLDivElement>(null);
   const core = useRef<Core | null>(null);
   const [expanded, setExpanded] = useState(false);
@@ -156,6 +189,8 @@ export function KnowledgeCanvas({ graph, selected, selectedEdge, onNode, onEdge 
       const next = labelMode(cy);
       if (next !== cy.scratch('_labelMode')) scaleLabels(cy, next);
     });
+    cy.on('mouseover', 'node, edge', event => setHover(event.target.data('detail')));
+    cy.on('mouseout', 'node, edge', () => setHover(''));
     cy.on('tap', 'node', event => { setCleared(null); actions.current.onNode(event.target.id()); });
     cy.on('tap', 'edge', event => {
       setCleared(null);
@@ -167,7 +202,7 @@ export function KnowledgeCanvas({ graph, selected, selectedEdge, onNode, onEdge 
     return () => { observer.disconnect(); core.current = null; cy.destroy(); };
   }, []);
 
-  useEffect(() => { core.current?.style(graphStyles(resolved)); }, [resolved]);
+  useEffect(() => { core.current?.style(graphStyles(resolved, labels)); }, [resolved, labels]);
   useEffect(() => { if (core.current) updateGraph(core.current, graph, resolved); }, [graph, resolved]);
   useEffect(() => {
     const hide = cleared && cleared === focusKey;
@@ -181,6 +216,12 @@ export function KnowledgeCanvas({ graph, selected, selectedEdge, onNode, onEdge 
       <div className="absolute inset-0">
         <div ref={host} className="h-full w-full" aria-label="Interactive directed graph" />
       </div>
+      <label className="absolute left-2 top-2 rounded-lg border border-surface-border bg-surface-card px-2 py-1 text-xs text-fg-secondary">
+        Labels <select aria-label="Labels" className="bg-surface-card text-fg-primary" value={labels} onChange={event => setLabels(event.target.value)}>
+          {['Smart', 'All', 'Minimal'].map(mode => <option key={mode}>{mode}</option>)}
+        </select>
+      </label>
+      {hover && <div role="tooltip" className="pointer-events-none absolute right-2 top-12 max-w-[85%] break-all rounded-lg border border-surface-border bg-surface-card p-2 text-xs text-fg-primary">{hover}</div>}
       <div role="group" aria-label="Graph canvas controls" className="absolute bottom-3 right-3 left-3 flex flex-wrap justify-end gap-1 rounded-xl border border-surface-border bg-surface-card p-2 text-fg-primary shadow-sm sm:left-auto sm:max-w-[calc(100%-1.5rem)]">
         <button type="button" className={button} aria-label="Zoom out" title="Zoom out" onClick={() => {
           const cy = core.current; if (cy) cy.zoom({ level: cy.zoom() / 1.2, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } });
