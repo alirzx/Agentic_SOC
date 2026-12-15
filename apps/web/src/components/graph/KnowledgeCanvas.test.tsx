@@ -1,3 +1,4 @@
+import { categories, relations, nodeVisual } from './graphVisuals';
 import cytoscape from 'cytoscape';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
@@ -108,5 +109,41 @@ describe('KnowledgeCanvas Cytoscape model', () => {
     } finally {
       cy.destroy();
     }
+  });
+
+  it.each(['light', 'dark'] as const)('uses the legend palette for base and custom types in %s', theme => {
+    const keys = categories.flatMap(group => group[3].split(' '));
+    const predicates = relations.flatMap(group => group[3].split(' '));
+    expect(new Set(keys).size).toBe(17);
+    expect(new Set(predicates).size).toBeGreaterThanOrEqual(15);
+    const fixture = sample(keys.length, 1);
+    fixture.nodes.forEach((node, i) => Object.assign(node, { type_key: keys[i], color: null, degree: i * 10 }));
+    predicates.forEach((predicate, i) => { fixture.edges[i].predicate = predicate; });
+    const elements = graphElements(fixture, theme);
+    keys.forEach((key, i) => {
+      expect(elements[i].data.color).toBe(nodeVisual(key, null, null, theme).color);
+      expect(elements[i].data.size).toBeLessThanOrEqual(44);
+    });
+    predicates.forEach((key, i) => expect(elements[keys.length + i].data.stroke)
+      .toBe(relations.find(group => group[3].split(' ').includes(key))![theme === 'light' ? 1 : 2]));
+    const color = theme === 'light' ? '#123' : '#fff';
+    expect(nodeVisual('custom', color, 'square', theme)).toEqual({ color, shape: 'square' });
+    expect(nodeVisual('custom', 'invalid', null, theme)).toEqual(nodeVisual(null, null, null, theme));
+  });
+
+  it('highlights only actual neighbors and keeps duplicate names independent', () => {
+    const cy = cytoscape({ headless: true });
+    try {
+      const fixture = sample(6);
+      fixture.nodes[0].name = fixture.nodes[3].name = '192.0.2.1';
+      updateGraph(cy, fixture);
+      highlightGraph(cy, 'n0', null);
+      expect(cy.nodes('.connected').map(n => n.id()).sort()).toEqual(['n1', 'n5']);
+      expect(cy.getElementById('n3').hasClass('muted')).toBe(true);
+      expect(cy.getElementById('n3').data('label')).not.toBe(cy.getElementById('n0').data('label'));
+      expect(cy.edges('.connected')).toHaveLength(4);
+      highlightGraph(cy, null, null);
+      expect(cy.elements('.muted,.connected,.focused')).toHaveLength(0);
+    } finally { cy.destroy(); }
   });
 });
