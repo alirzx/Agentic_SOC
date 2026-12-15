@@ -69,7 +69,17 @@ describe('KnowledgeCanvas Cytoscape model', () => {
     try {
       const fixture = sample(12);
       updateGraph(cy, fixture);
+      for (const zoom of [0.2, 0.65, 1.5]) {
+        cy.zoom(zoom);
+        highlightGraph(cy, null, null);
+        cy.elements().forEach(item => {
+          expect(item.style('label')).toBe(item.data('label'));
+          expect(item.numericStyle('min-zoomed-font-size')).toBe(0);
+        });
+      }
       highlightGraph(cy, 'n1', 'relation-3');
+      expect(cy.getElementById('edge:relation-3').style('label')).toBe('observed_on');
+      expect(cy.getElementById('n6').style('label')).toBe(fixture.nodes[6].name);
       const blocked = cy.getElementById('edge:relation-3');
       expect(blocked.hasClass('focused')).toBe(true);
       expect(blocked.style('target-arrow-shape')).toBe('tee');
@@ -117,7 +127,7 @@ describe('KnowledgeCanvas Cytoscape model', () => {
     expect(new Set(keys).size).toBe(17);
     expect(new Set(predicates).size).toBeGreaterThanOrEqual(15);
     const fixture = sample(keys.length, 1);
-    fixture.nodes.forEach((node, i) => Object.assign(node, { type_key: keys[i], color: null, degree: i * 10 }));
+    fixture.nodes.forEach((node, i) => Object.assign(node, { type_key: keys[i], color: theme === 'light' ? '#334658' : '#fbbf24', degree: i * 10 }));
     predicates.forEach((predicate, i) => { fixture.edges[i].predicate = predicate; });
     const elements = graphElements(fixture, theme);
     keys.forEach((key, i) => {

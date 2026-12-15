@@ -30,7 +30,7 @@ export function tone(group: Family | undefined, theme: Theme) {
 export function nodeVisual(key: string | null, color?: string | null, shape?: string | null, theme: Theme = 'dark') {
   const group = family(categories, key);
   let fill = tone(group, theme);
-  if (color && /^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(color)) {
+  if (!group && color && /^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(color)) {
     const hex = color.length === 4 ? color.slice(1).split('').map(c => c+c).join('') : color.slice(1);
     const [r,g,b] = [0,2,4].map(i => {
       const c = parseInt(hex.slice(i,i+2),16)/255;

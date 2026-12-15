@@ -27,18 +27,19 @@ export function graphStyles(theme: 'light' | 'dark'): StylesheetJson {
   const blocked = light ? '#9a3040' : '#fca5b1';
   return [
     { selector: 'node', style: {
-      'background-color': 'data(color)', shape: 'ellipse', width: 'data(size)', height: 'data(size)', 'min-zoomed-font-size': 8,
+      'background-color': 'data(color)', shape: 'ellipse', width: 'data(size)', height: 'data(size)', 'min-zoomed-font-size': 0,
       label: 'data(label)', 'font-family': 'Gilroy, sans-serif', 'font-size': 12, 'text-valign': 'bottom',
-      'text-margin-y': 5, 'text-max-width': '144px', 'text-wrap': 'ellipsis',
+      'text-margin-y': 5, 'text-max-width': '160px', 'text-wrap': 'wrap', 'text-overflow-wrap': 'anywhere',
       color: label, 'text-outline-color': outline, 'text-outline-width': 1.5,
       'border-color': line, 'border-width': 1,
     } },
     { selector: 'node[shape = "square"]', style: { shape: 'round-rectangle' } },
-    { selector: 'node.compact', style: { 'font-size': 18, 'text-max-width': '164px' } },
-    { selector: 'node.overview', style: { label: '' } },
-    { selector: 'node.overview.focused', style: { label: 'data(label)', 'font-size': 28, 'text-max-width': '264px' } },
-    { selector: 'node.focused', style: { 'border-width': 5, 'border-color': focus, 'min-zoomed-font-size': 0, 'font-weight': 'bold', 'z-index': 10 } },
+    { selector: 'node.focused', style: { 'border-width': 5, 'border-color': focus, 'z-index': 10 } },
     { selector: 'edge', style: {
+      label: 'data(label)', 'font-family': 'Gilroy, sans-serif', 'font-size': 10, color: label,
+      'text-rotation': 'autorotate', 'text-margin-y': -6, 'min-zoomed-font-size': 0,
+      'text-outline-color': outline, 'text-outline-width': 1.5,
+      'text-wrap': 'wrap', 'text-overflow-wrap': 'anywhere', 'text-max-width': '128px',
       width: 2, 'curve-style': 'bezier', 'target-arrow-shape': 'triangle',
       'line-color': 'data(stroke)', 'target-arrow-color': 'data(stroke)',
     } },
@@ -50,12 +51,17 @@ export function graphStyles(theme: 'light' | 'dark'): StylesheetJson {
     { selector: 'edge[kind = "Blocked"]', style: {
       'line-color': blocked, 'target-arrow-color': blocked, 'line-style': 'dotted', 'target-arrow-shape': 'tee',
     } },
-    { selector: '.muted', style: { opacity: 0.25 } },
+    { selector: '.muted', style: { opacity: 0.78 } },
     { selector: 'edge.connected', style: { width: 2.5 } },
     { selector: 'node.connected', style: { 'border-width': 2.5, 'border-color': focus } },
-    { selector: 'edge.focused', style: {
-      label: 'data(label)', 'font-family': 'Gilroy, sans-serif', 'font-size': 12, color: label,
-      'text-outline-color': outline, 'text-outline-width': 2, width: 4, 'text-wrap': 'ellipsis', 'text-max-width': '180px',
+    { selector: '.compact, .overview', style: { 'text-wrap': 'ellipsis', 'text-max-width': '128px' } },
+    { selector: 'node.compact', style: { 'font-size': 14 } },
+    { selector: 'node.overview', style: { 'font-size': 16 } },
+    { selector: 'edge.compact, edge.overview', style: { 'font-size': 12 } },
+    { selector: 'edge.focused', style: { width: 4 } },
+    { selector: '.focused', style: {
+      'font-size': 18, 'font-weight': 'bold', color: light ? '#101828' : '#ffffff',
+      'text-outline-width': 2, 'text-wrap': 'wrap', 'text-max-width': '216px',
     } },
   ];
 }
@@ -76,7 +82,7 @@ export function graphElements(graph: KnowledgeGraph, theme: 'light' | 'dark' = '
     ...graph.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)).map(edge => ({
       group: 'edges' as const, data: {
         id: `edge:${edge.id}`, edgeId: edge.id, source: edge.source, target: edge.target,
-        stroke: tone(family(relations, edge.predicate), theme), label: edge.label ?? edge.predicate ?? '', derived: edge.derived ? 'yes' : 'no', kind: graphEdgeKind(edge),
+        stroke: tone(family(relations, edge.predicate), theme), label: edge.label?.trim() || edge.predicate || 'Relationship', derived: edge.derived ? 'yes' : 'no', kind: graphEdgeKind(edge),
       },
     })),
   ];
@@ -112,7 +118,7 @@ function labelMode(cy: Core) {
 
 function scaleLabels(cy: Core, mode = labelMode(cy)) {
   cy.scratch('_labelMode', mode);
-  cy.nodes().toggleClass('compact', mode === 'compact').toggleClass('overview', mode === 'overview');
+  cy.elements().toggleClass('compact', mode === 'compact').toggleClass('overview', mode === 'overview');
 }
 
 export function highlightGraph(cy: Core, selected: string | null, edge: string | null) {
