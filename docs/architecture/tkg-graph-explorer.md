@@ -120,3 +120,42 @@ flowchart LR
     TKG --> Models[Private model workers]
     API -->|aisoc-privacy| Privacy[Privacy gateway]
 ```
+
+## Reading the workspace graph
+
+The collapsible legend uses the workspace ontology and visible counts. Selecting a type
+uses the existing local filter. The selected entity stays in view. Loaded counts and
+KB totals are separate. Circle and square markers retain suitable ontology colors.
+Fallback colors adjust to the product theme.
+
+| Entity family | Fallback | Relationship family | Stroke |
+| --- | --- | --- | --- |
+| Infrastructure | Blue | Observation | Blue |
+| Identity | Violet | Detection | Indigo |
+| Security activity | Amber | Correlation | Purple |
+| Detection and intelligence | Indigo | Evidence | Slate |
+| Investigation | Emerald | Investigation | Teal |
+| Evidence and artifacts | Slate | Identity and time | Blue violet |
+
+Unknown types and predicates use a neutral fallback. Marker size reflects degree,
+without implying severity. Zoom in for labels or open Visible entities for full
+names. Arrows run from subject to object. Ontology edges are solid, open predicates
+dotted and derived edges dashed. Contested edges override these with amber dash-dot
+lines. Blocked edges take priority with red dots and a T end. Selection highlights
+only existing immediate connections. Clear visual focus restores contrast without
+changing the inspector. Use Fit graph to recenter or Reset layout to reposition.
+
+**Related IP Observations** lists up to ten independent same-name IP candidates
+returned by entity detail. Matching IP values do not necessarily represent the same
+network identity. Each button opens its own UUID through the normal neighborhood
+request. The returned count applies only to this list. No links or merges are created.
+Knowledge time preserves `as_of` when navigating. Valid time (`at`) hides the list
+because entity detail cannot filter these candidates by valid time. Historical
+views pause graph polling and withhold current-only history and proof.
+
+The two focused web suites use synthetic responses and headless Cytoscape, including
+50, 150 and 300 nodes, workspace/session changes, filtering and temporal navigation.
+Local Chromium previews use isolated fixtures. Dense graph labels can overlap at
+intermediate zoom. Live authenticated validation and a formal accessibility audit
+remain separate release checks. Automatic expansion and identity resolution are
+outside this presentation change.
