@@ -56,14 +56,6 @@ interface AlertLike {
   source_system?: string;
 }
 
-const SEVERITY_COLORS: Record<Severity, string> = {
-  critical: 'bg-[#FD4E4E]/15 text-[#FD4E4E] border border-[#FD4E4E]/70',
-  high: 'bg-[#F98B3E]/15 text-[#F98B3E] border border-[#F98B3E]/70',
-  medium: 'bg-[#F2BD57]/15 text-[#D99A1E] border border-[#F2BD57]/70',
-  low: 'bg-teal-20/15 text-teal-10 border border-teal-20/70',
-  info: 'bg-gray-500/15 text-fg-muted border border-gray-500/50',
-};
-
 const MAX_VISIBLE = 12;
 
 function normalizeSeverity(value: unknown): Severity {
@@ -177,6 +169,7 @@ export function LiveFeedPanel() {
             }
           >
             <span
+              style={{ background: pill.tone === 'live' ? 'var(--dash-healthy)' : pill.tone === 'reconnect' ? 'var(--dash-warning)' : 'var(--dash-reference)' }}
               className={clsx(
                 'w-1.5 h-1.5 rounded-full',
                 pill.tone === 'live' && 'bg-green-500 animate-pulse',
@@ -200,14 +193,15 @@ export function LiveFeedPanel() {
             <span
               className={clsx(
                 'w-[66px] text-center text-xs py-1 rounded font-gilroy-medium shrink-0',
-                SEVERITY_COLORS[event.severity],
+                'border border-current',
               )}
+              style={{ color: 'var(--dash-' + event.severity + ')' }}
             >
               {event.severity.toUpperCase().slice(0, 4)}
             </span>
             <div className="min-w-0 flex-1">
               <p className="text-sm text-fg-secondary leading-tight truncate">{event.text}</p>
-              <p className="text-[10px] text-fg-subtle mt-0.5">
+              <p className="text-xs text-fg-muted break-all mt-0.5">
                 {event.source} · {relativeTime(event.receivedAt, now)}
               </p>
             </div>

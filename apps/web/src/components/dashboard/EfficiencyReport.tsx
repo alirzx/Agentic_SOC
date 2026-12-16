@@ -5,10 +5,10 @@
  * ================
  * Composite efficiency card that surfaces the **derived** funnel ratios:
  *
- *   • Correlation efficiency  = alerts / correlation_instances   (clamped 0..1)
+ *   • Correlation efficiency  = correlation_instances / events_of_interest   (clamped 0..1)
  *   • Alert yield             = alerts / events_of_interest      (clamped 0..1)
  *   • MITRE coverage          = covered / total
- *   • Triage automation       = deduplicated / alerts the auto-triage worker
+ *   • Triage automation       = (deduplicated + suppressed) / alerts the auto-triage worker
  *                               considered (the SOC funnel's LLM savings)
  *
  * Backed by `GET /api/v1/metrics/funnel`. Designed to sit next to
@@ -20,7 +20,6 @@
  */
 
 import useSWR from 'swr';
-import { clsx } from 'clsx';
 import { metricsApi, type FunnelMetrics } from '@/lib/api';
 import { Card, CardHeader, Pill } from './ui';
 
@@ -66,8 +65,7 @@ interface BarRowProps {
   label: string;
   description: string;
   value: number;
-  /** Whether the value is "good" close to 1 (true) or close to a target (false). */
-  goodHigh?: boolean;
+  accent: 'correlation' | 'volume' | 'mitre' | 'healthy';
   /** Display value (formatted). */
   display: string;
 }
@@ -76,33 +74,25 @@ function BarRow({
   label,
   description,
   value,
-  goodHigh = true,
+  accent,
   display,
 }: BarRowProps) {
   const v = clamp01(value);
-  // For "good-high" metrics, color by threshold; for others, neutral.
-  let barColor = 'bg-teal-20';
-  if (goodHigh) {
-    if (v < 0.2) barColor = 'bg-[#FD4E4E]';
-    else if (v < 0.5) barColor = 'bg-[#F2BD57]';
-    else barColor = 'bg-teal-20';
-  }
-
   return (
     <div>
-      <div className="flex items-baseline justify-between gap-3 mb-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-3 mb-3">
         <div className="min-w-0">
           <p className="text-sm font-gilroy-semibold text-fg-primary truncate">{label}</p>
-          <p className="text-xs text-fg-muted truncate">{description}</p>
+          <p className="text-xs text-fg-muted">{description}</p>
         </div>
         <p className="text-sm font-gilroy-semibold text-fg-primary tabular-nums shrink-0">
           {display}
         </p>
       </div>
-      <div className="h-1.5 w-full rounded-full bg-gray-700 overflow-hidden">
+      <div className="h-1.5 w-full rounded-full bg-surface-border overflow-hidden">
         <div
-          className={clsx('h-full rounded-full transition-[width]', barColor)}
-          style={{ width: `${(v * 100).toFixed(1)}%` }}
+          className="h-full rounded-full"
+          style={{ backgroundColor: 'var(--dash-' + accent + ')', width: display === '—' ? 0 : `${(v * 100).toFixed(1)}%` }}
         />
       </div>
     </div>
@@ -112,7 +102,7 @@ function BarRow({
 function LoadingBar({ label }: { label: string }) {
   return (
     <div>
-      <div className="flex items-baseline justify-between gap-3 mb-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-3 mb-3">
         <p className="text-sm font-gilroy-semibold text-fg-primary truncate">{label}</p>
         <div className="h-4 w-12 rounded bg-dark-20/60 animate-pulse" />
       </div>
@@ -157,32 +147,32 @@ export function EfficiencyReport({
       ) : (
         <div className="space-y-5">
           <BarRow
-            label="Correlation efficiency"
-            description="Alerts produced per correlation instance"
+            accent="correlation" label="Correlation efficiency"
+            description="Correlation instances per event of interest"
             value={data.correlation_efficiency}
-            display={fmtPct(data.correlation_efficiency)}
+            display={data.events_of_interest > 0 ? fmtPct(data.correlation_efficiency) : '—'}
           />
           <BarRow
-            label="Alert yield"
+            accent="volume" label="Alert yield"
             description="Alerts produced per event of interest"
             value={data.alert_yield}
-            display={fmtPct(data.alert_yield)}
+            display={data.events_of_interest > 0 ? fmtPct(data.alert_yield) : '—'}
           />
           <BarRow
-            label="MITRE coverage"
+            accent="mitre" label="MITRE coverage"
             description="Tactic + technique IDs surfaced by your alerts"
             value={
-              data.mitre_coverage.total > 0
+              data.mitre_coverage?.total > 0
                 ? data.mitre_coverage.covered / data.mitre_coverage.total
                 : 0
             }
             display={fmtCoverage(
-              data.mitre_coverage.covered,
-              data.mitre_coverage.total,
+              data.mitre_coverage?.covered,
+              data.mitre_coverage?.total,
             )}
           />
           <BarRow
-            label="Triage automation"
+            accent="healthy" label="Triage automation"
             description="Repeat alerts answered from cache instead of a new LLM triage"
             value={data.triage?.dedup_rate ?? 0}
             display={
