@@ -1,3 +1,4 @@
+import { layoutGraph, layouts, seed } from './graphLayouts';
 import { compactName, compactRelation, categories, relations, nodeVisual } from './graphVisuals';
 import cytoscape from 'cytoscape';
 import { fireEvent, render, screen } from '@testing-library/react';
@@ -165,6 +166,44 @@ describe('KnowledgeCanvas Cytoscape model', () => {
       expect(cy.edges('.connected')).toHaveLength(4);
       highlightGraph(cy, null, null);
       expect(cy.elements('.muted,.connected,.focused')).toHaveLength(0);
+    } finally { cy.destroy(); }
+  });
+
+  it('uses stable unique seeds and preserves parallel edges in all layouts', () => {
+    const points = Array.from({ length: 1000 }, (_, i) => seed(i));
+    expect(new Set(points.map(p => JSON.stringify(p))).size).toBe(1000);
+    expect(seed(45)).toEqual(points[45]);
+    const cy = cytoscape({ headless: true });
+    try {
+      updateGraph(cy, sample(10));
+      for (const mode of layouts) {
+        layoutGraph(cy, mode, 'n3');
+        expect(cy.nodes()).toHaveLength(10);
+        expect(cy.edges()).toHaveLength(20);
+        expect(cy.nodes().toArray().every(n => Number.isFinite(n.position('x') + n.position('y')))).toBe(true);
+      }
+      expect(cy.getElementById('n3').position()).toEqual({ x: 0, y: 0 });
+      const radius = (id: string) => Math.hypot(cy.$id(id).position('x'), cy.$id(id).position('y'));
+      expect(radius('n2')).toBeCloseTo(radius('n4'));
+      expect(radius('n1')).toBeGreaterThan(radius('n2'));
+    } finally { cy.destroy(); }
+  });
+
+  it('places additions near existing peers and keeps isolated additions separate', () => {
+    const cy = cytoscape({ headless: true });
+    try {
+      updateGraph(cy, sample(3));
+      cy.$id('n0').position({ x: 900, y: 200 });
+      cy.$id('n1').position({ x: 1100, y: 200 });
+      const next = sample(5);
+      next.edges = ['n0', 'n1'].map((source, i) => ({ ...next.edges[i], source, target: 'n3' }));
+      updateGraph(cy, next);
+      expect(cy.$id('n0').position()).toEqual({ x: 900, y: 200 });
+      expect(cy.$id('n3').position()).toEqual({ x: 1054, y: 200 });
+      expect(cy.$id('n4').position('x')).toBeGreaterThan(1100);
+      layoutGraph(cy, 'Radial');
+      expect(cy.$id('n3').position()).toEqual({ x: 0, y: 0 });
+      expect(Math.hypot(cy.$id('n4').position('x'), cy.$id('n4').position('y'))).toBeCloseTo(282);
     } finally { cy.destroy(); }
   });
 });

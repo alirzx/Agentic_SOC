@@ -125,8 +125,9 @@ flowchart LR
 
 The collapsible legend uses the workspace ontology and visible counts. Selecting a type
 uses the existing local filter. The selected entity stays in view. Loaded counts and
-KB totals are separate. Circle and square markers retain suitable ontology colors.
-Fallback colors adjust to the product theme.
+KB totals are separate. Circle and rounded-square markers share the legend palette.
+MITRE techniques use rose to identify the type, independent of severity.
+Custom types retain suitable ontology colors.
 
 | Entity family | Fallback | Relationship family | Stroke |
 | --- | --- | --- | --- |
@@ -136,6 +137,15 @@ Fallback colors adjust to the product theme.
 | Detection and intelligence | Indigo | Evidence | Slate |
 | Investigation | Emerald | Investigation | Teal |
 | Evidence and artifacts | Warm gray | Identity and time | Blue violet |
+
+Force starts from a stable spiral and runs a bounded COSE layout. Circular orders
+nodes by ID. Grouped arranges each type together. Radial uses shortest hop distance
+in either direction from the selected entity or a high-degree anchor. A separate
+outer ring holds unreachable nodes. Layout changes use only loaded relationships.
+
+Refresh preserves dragged positions and places new nodes near known neighbors.
+Reset layout recomputes the current arrangement. Fit graph adjusts the camera.
+Focus selected centers the selection. Clear visual focus keeps the inspector open.
 
 Overview offers 50, 150 (default), 300, 500, 750 or 1,000 nodes. Neighborhood
 remains limited to 300 nodes and two hops. Smart labels prioritize a few entities

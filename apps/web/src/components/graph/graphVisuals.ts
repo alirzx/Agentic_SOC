@@ -3,12 +3,12 @@ import { displayGraphName, type KnowledgeNode } from '@/lib/tkgGraph';
 type Theme = 'light' | 'dark';
 type Family = readonly [string, string, string, string];
 export const categories: Family[] = [
-  ['Infrastructure', '#285C99', '#5288C4', 'host ip_address network'],
-  ['Identity', '#6545A4', '#9478C4', 'user_account'],
+  ['Infrastructure', '#2563AB', '#60A5E8', 'host ip_address network'],
+  ['Identity', '#7046B8', '#AC91ED', 'user_account'],
   ['Security activity', '#475569', '#718096', 'security_event security_alert splunk_notable'],
-  ['Detection and intelligence', '#514B96', '#827BC1', 'detection_rule mitre_technique indicator'],
-  ['Investigation', '#0F766E', '#3E9F91', 'incident soc_case investigation_run triage_decision'],
-  ['Evidence and artifacts', '#57534E', '#8C8780', 'report evidence_reference ticket'],
+  ['Detection and intelligence', '#4338CA', '#9295F5', 'detection_rule mitre_technique indicator'],
+  ['Investigation', '#047857', '#34C99A', 'incident soc_case investigation_run triage_decision'],
+  ['Evidence and artifacts', '#57534E', '#A8A29E', 'report evidence_reference ticket'],
 ];
 export const relations: Family[] = [
   ['Observation', '#37749b', '#80bde3', 'observed_on host_observed originated_from involves_user destination_address'],
@@ -28,9 +28,10 @@ export function tone(group: Family | undefined, theme: Theme) {
 }
 
 const accents = new Map([
-  ['ip_address', ['#0E7490', '#3995AD']],
-  ['network', ['#36546E', '#6085A3']],
-  ['mitre_technique', ['#794589', '#A875B5']],
+  ['indicator', ['#B45309', '#F2AE55']],
+  ['ip_address', ['#087F8C', '#36C4D5']],
+  ['network', ['#315C80', '#739BC4']],
+  ['mitre_technique', ['#BE185D', '#F472B6']],
 ]);
 
 export function isActivity(key: string | null) {

@@ -12,6 +12,7 @@ import {
 } from './toolbarStyles';
 import { useTenant } from '@/components/layout/TenantProvider';
 import { GraphLegend, Swatch } from './GraphLegend';
+import type { Layout } from './graphLayouts';
 import { nodeLabel } from './graphVisuals';
 import { useGraphRequestScope } from './useGraphRequestScope';
 import { ApiError, AUTH_SESSION_EVENT, AUTH_TOKEN_KEY } from '@/lib/api';
@@ -83,7 +84,7 @@ function displayFactValue(value: unknown): string {
 }
 
 function EvidenceList({ evidence }: { evidence: GraphEvidence[] }) {
-  if (evidence.length === 0) return <p className="text-sm text-fg-muted">No linked evidence is available.</p>;
+  if (evidence.length === 0) return <p className="text-sm text-fg-muted">No evidence recorded.</p>;
   return <ul className="space-y-2">{evidence.map((item, index) => (
     <li key={index} className="rounded-xl border border-surface-border bg-surface-hover/50 p-3 text-sm">
       <p className="break-words font-gilroy-semibold text-fg-primary">{item.filename} · v{item.doc_version}</p>
@@ -200,7 +201,7 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
           {data.facts.filter(fact => validAt === null ||
             ((!fact.holds_from || Date.parse(fact.holds_from) <= validAt) &&
               (!fact.holds_to || Date.parse(fact.holds_to) > validAt))).map(fact => <li key={fact.id} className="border-b border-surface-border pb-3 last:border-0 last:pb-0">
-            <p className="font-gilroy-semibold text-fg-primary">{fact.direction === 'out' ? '→' : '←'} {fact.predicate_label ?? fact.predicate_key ?? 'Related'}</p>
+            <p className="font-gilroy-semibold text-fg-primary">{fact.direction === 'out' ? 'Outgoing →' : 'Incoming ←'} {fact.predicate_label ?? fact.predicate_key ?? 'Related'}</p>
             {fact.other_id ? <button type="button" className={`${GRAPH_LINK} mt-1 break-words`} onClick={() => onNode(fact.other_id!)}>
               {displayGraphName(fact.other_name)}</button> : <p className="mt-1 whitespace-pre-wrap text-fg-secondary">{displayFactValue(fact.object_value)}</p>}
             {(fact.holds_from || fact.holds_to) && <p className="mt-2 text-xs leading-relaxed text-fg-muted">
@@ -255,9 +256,12 @@ function Inspector({ entity, selectedEdge, read, asOf, at, onNode, graph }: {
       <h3 className="text-[17px] font-gilroy-semibold text-fg-primary">{selectedEdge ? (selectedProof.kind === 'facts' ? 'Evidence' : 'Proof') : selectedProof.label}</h3>
       {evidence.isLoading && <p role="status" className={GRAPH_NOTICE}>Loading evidence…</p>}
       {evidence.error && <p role="alert" className={GRAPH_ERROR}>{errorText(evidence.error)}</p>}
-      {evidenceRows && <EvidenceList evidence={evidenceRows} />}
-      {steps && steps.length > 0 && <ProofSteps steps={steps} />}
-      {evidence.data && !evidenceRows && !steps?.length && <p className={GRAPH_NOTICE}>No proof is available.</p>}
+      {!evidence.error && evidenceRows && <>
+        {evidenceRows.length > 0 && <p className="text-xs text-fg-muted">Evidence available · {evidenceRows.length} linked</p>}
+        <EvidenceList evidence={evidenceRows} />
+      </>}
+      {!evidence.error && steps && steps.length > 0 && <ProofSteps steps={steps} />}
+      {!evidence.error && evidence.data && !evidenceRows && !steps?.length && <p className={GRAPH_NOTICE}>No proof is available.</p>}
     </section>}
   </aside>;
 }
@@ -268,6 +272,7 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
   const [entity, setEntity] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdge] = useState<string | null>(null);
   const [hops, setHops] = useState(1);
+  const [layout, setLayout] = useState<Layout>('Force');
   const [limit, setLimit] = useState(150);
   const [filtersOpen, setFiltersOpen] = useState(true);
   const [kind, setKind] = useState('');
@@ -497,7 +502,7 @@ function WorkspaceGraph({ workspace, workspaceName, binding, read }: {
             <IconBadge accent="slate" size={48}><Network className="h-6 w-6" strokeWidth={1.5} /></IconBadge>
             <p className="text-sm text-fg-muted">No nodes match this view.</p>
           </Card> :
-            <KnowledgeCanvas graph={displayed} selected={entity} selectedEdge={selectedEdge?.id ?? null}
+            <KnowledgeCanvas key={JSON.stringify(graphKey)} layout={layout} onLayout={setLayout} graph={displayed} selected={entity} selectedEdge={selectedEdge?.id ?? null}
               onNode={choose} onEdge={edge => setSelectedEdge(edge.id)} />}
 
           <details className={GRAPH_DETAILS}>
