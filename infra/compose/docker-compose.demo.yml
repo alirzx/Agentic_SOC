@@ -181,6 +181,7 @@ services:
       AISOC_PRIVACY_REMOTE_TIMEOUT_SECONDS: ${AISOC_PRIVACY_REMOTE_TIMEOUT_SECONDS:-30}
       AISOC_PRIVACY_CONTEXT_TTL_SECONDS: ${AISOC_PRIVACY_CONTEXT_TTL_SECONDS:-3600}
       AISOC_AGENTS_TENANT_SIGNING_KEY: ${AISOC_AGENTS_TENANT_SIGNING_KEY:-}
+      AISOC_INTERNAL_TOKEN: ${AISOC_INTERNAL_TOKEN:-}
       SSL_CERT_FILE: ${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
@@ -310,12 +311,14 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       DATABASE_URL: postgresql+asyncpg://aisoc:aisoc_dev_secret@postgres:5432/aisoc
       API_SERVICE_URL: http://api:8000
-      AISOC_GRAPH_ENABLED: ${AISOC_GRAPH_ENABLED:-false}
+      AISOC_CORRELATION_NEO4J_PROJECTION_ENABLED: ${AISOC_CORRELATION_NEO4J_PROJECTION_ENABLED:-false}
       AISOC_CORRELATION_OWNER: graph_engine
       AISOC_CORRELATION_THETA: ${AISOC_CORRELATION_THETA:-3}
       AISOC_CORRELATION_POLL_SECONDS: ${AISOC_CORRELATION_POLL_SECONDS:-60}
       AISOC_CORRELATION_LOOKBACK_HOURS: ${AISOC_CORRELATION_LOOKBACK_HOURS:-72}
-      AISOC_CORRELATION_API_TOKEN: ${AISOC_CORRELATION_API_TOKEN:-}
+      # Shared service credential. Tenant scope is sent per request via
+      # X-Tenant-Id; no tenant-specific API key is required.
+      AISOC_INTERNAL_TOKEN: ${AISOC_INTERNAL_TOKEN:-}
     networks:
       - aisoc-demo
     restart: unless-stopped
@@ -372,7 +375,7 @@ services:
       REDIS_URL: redis://:redis_dev_secret@redis:6379/1
       LOG_LEVEL: info
       JWT_SECRET: ${SECRET_KEY:-dev_secret_key_change_in_production}
-      AISOC_GRAPH_ENABLED: "false"
+      AISOC_INGEST_NEO4J_GRAPH_ENABLED: "false"
     networks:
       - aisoc-demo
     restart: unless-stopped

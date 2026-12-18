@@ -6,6 +6,7 @@ AiSOC — open-source AI Security Operations Center (MIT License)
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -14,6 +15,7 @@ from sqlalchemy import text
 
 from app.api.v1.deps import CurrentUser, DBSession, get_current_user
 from app.services import graph_service
+from app.services.case_entity_rollup import load_case_entity_rollup
 
 logger = logging.getLogger(__name__)
 
@@ -155,8 +157,34 @@ class UpsertCaseGraphRequest(BaseModel):
 # ─── Endpoints ────────────────────────────────────────────────────────────────
 
 
+async def _resolve_attack_path_case_id(
+    db: Any,
+    tenant_id: uuid.UUID,
+    case_id: str,
+) -> uuid.UUID:
+    value = (case_id or "").strip()
+    if not value:
+        raise HTTPException(status_code=404, detail="Case not found.")
+    try:
+        return uuid.UUID(value)
+    except (ValueError, AttributeError):
+        row = (
+            await db.execute(
+                text(
+                    "SELECT id FROM aisoc_cases "
+                    "WHERE tenant_id = :tenant_id AND case_number = :case_number "
+                    "ORDER BY created_at DESC LIMIT 1"
+                ).bindparams(tenant_id=tenant_id, case_number=value)
+            )
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Case not found.") from None
+        return row.id
+
+
 async def _attack_path_from_relational(
     db: Any,
+    tenant_id: uuid.UUID,
     case_id: str,
 ) -> dict[str, Any] | None:
     """Reconstruct an attack path graph from the relational case row.
@@ -166,15 +194,19 @@ async def _attack_path_from_relational(
     that don't ship a graph database. Returns ``None`` if the case can't be
     located so the caller can decide whether to 404.
     """
+    resolved_id = await _resolve_attack_path_case_id(db, tenant_id, case_id)
     row = (
         await db.execute(
-            text("SELECT id, title, severity, mitre_techniques, alert_ids FROM aisoc_cases WHERE id = CAST(:cid AS UUID)").bindparams(
-                cid=case_id
-            )
+            text(
+                "SELECT id, title, severity, mitre_techniques "
+                "FROM aisoc_cases WHERE id = :cid AND tenant_id = :tenant_id"
+            ).bindparams(cid=resolved_id, tenant_id=tenant_id)
         )
     ).fetchone()
     if not row:
         return None
+
+    entity_rollup = await load_case_entity_rollup(db, tenant_id=tenant_id, case_id=resolved_id)
 
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
@@ -213,19 +245,41 @@ async def _attack_path_from_relational(
             }
         )
 
-    for alert_id in row.alert_ids or []:
-        alert_node_id = f"alert:{alert_id}"
+    alert_nodes: dict[str, dict[str, Any]] = {}
+    for entity in entity_rollup:
+        entity_type = str(entity["entity_type"])
+        display_value = str(entity["display_value"])
+        entity_node_id = f"{entity_type}:{entity['normalized_value']}"
         nodes.append(
             {
-                "id": alert_node_id,
-                "label": "Alert",
-                "properties": {"alert_id": str(alert_id)},
+                "id": entity_node_id,
+                "label": entity_type.title(),
+                "properties": {
+                    "value": display_value,
+                    "entity_type": entity_type,
+                    "alert_count": int(entity["alert_count"]),
+                    "observation_count": int(entity["observation_count"]),
+                    "source": "case_entity_projection",
+                },
             }
         )
-        edges.append({"source": case_node_id, "target": alert_node_id, "type": "INCLUDES"})
-        # Best-effort attribution: each alert links to all case techniques.
+        edges.append({"source": case_node_id, "target": entity_node_id, "type": "INCLUDES_ENTITY"})
+
+        for alert_id in entity["alert_ids"]:
+            alert_node_id = f"alert:{alert_id}"
+            if alert_node_id not in alert_nodes:
+                alert_nodes[alert_node_id] = {
+                    "id": alert_node_id,
+                    "label": "Alert",
+                    "properties": {"alert_id": str(alert_id)},
+                }
+            edges.append({"source": alert_node_id, "target": entity_node_id, "type": "USES_ENTITY"})
+
+    nodes.extend(alert_nodes.values())
+    for alert_node in alert_nodes.values():
+        alert_id = str(alert_node["properties"]["alert_id"])
         for tnid in technique_node_ids:
-            edges.append({"source": alert_node_id, "target": tnid, "type": "USES_TECHNIQUE"})
+            edges.append({"source": f"alert:{alert_id}", "target": tnid, "type": "USES_TECHNIQUE"})
 
     return {
         "case_id": str(row.id),
@@ -255,11 +309,17 @@ async def get_attack_path(
     when the Neo4j graph backend is offline so the demo Attack Path UI
     keeps working without a graph database deployed.
     """
+    resolved_case_id = await _resolve_attack_path_case_id(
+        db,
+        tenant_id=current_user.tenant_id,
+        case_id=case_id,
+    )
+
     data: dict[str, Any] | None = None
     graph_offline = False
     try:
         data = await graph_service.get_attack_path(
-            case_id=case_id,
+            case_id=str(resolved_case_id),
             tenant_id=str(current_user.tenant_id),
             max_depth=max_depth,
         )
@@ -277,7 +337,11 @@ async def get_attack_path(
         graph_offline = True
 
     if graph_offline or not data or not data.get("nodes"):
-        fallback = await _attack_path_from_relational(db, case_id)
+        fallback = await _attack_path_from_relational(
+            db,
+            tenant_id=current_user.tenant_id,
+            case_id=str(resolved_case_id),
+        )
         if fallback is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

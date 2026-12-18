@@ -16,6 +16,7 @@ from app.services.candidate_discovery import (
     filter_candidates,
     observation_tokens,
     payload_rule_title,
+    payload_search_name,
 )
 
 
@@ -180,6 +181,41 @@ def test_payload_rule_title_falls_back_to_title_template():
     assert payload_rule_title(payload, "ESCU - Rule") == "Human Title"
 
 
+def test_payload_rule_title_reads_json_string_and_orig_rule_title():
+    payload = (
+        '{"rule_name":"ESCU - Rule","rule":{"title":"ESCU - Rule",'
+        '"title_template":"Potential LSASS access observed on $dest$"},'
+        '"orig_rule_title":"Potential LSASS access observed on $dest$"}'
+    )
+    assert (
+        payload_rule_title(payload, "ESCU - Rule")
+        == "Potential LSASS access observed on $dest$"
+    )
+
+
+def test_payload_rule_title_supports_direct_rule_title_aliases():
+    payload = {
+        "rule_name": "ESCU - Rule",
+        "rule_title": "Direct human analytic title",
+    }
+    assert payload_rule_title(payload, "ESCU - Rule") == "Direct human analytic title"
+
+
+def test_payload_search_name_prefers_payload_and_database_names():
+    assert (
+        payload_search_name(
+            {"rule_name": "ESCU - Windows - Rule"},
+            "Fallback title",
+            "Database rule name",
+        )
+        == "ESCU - Windows - Rule"
+    )
+    assert (
+        payload_search_name(None, "Fallback title", "Database rule name")
+        == "Database rule name"
+    )
+
+
 def test_payload_rule_title_is_none_without_new_information():
     # Missing / malformed payloads and payloads that merely echo the search name
     # must not produce a duplicate line in the UI.
@@ -207,6 +243,19 @@ def _observation(key: str, *, hosts=(), users=(), ips=(), domains=()) -> Observa
 def test_entity_tokens_are_kind_scoped_and_case_insensitive():
     obs = _observation("a", hosts=["WIN-DC01"], users=["Administrator"], ips=["10.0.0.5"])
     assert entity_tokens(obs) == {"host:win-dc01", "user:administrator", "ip:10.0.0.5"}
+
+
+def test_entity_tokens_include_typed_security_content_artifacts():
+    obs = _observation("a")
+    obs.entity_artifacts = {
+        "user_agent": ["Curl/8.1"],
+        "cloud_resource": ["arn:aws:s3:::Sensitive-Bucket"],
+    }
+
+    assert entity_tokens(obs) == {
+        "user_agent:curl/8.1",
+        "cloud_resource:arn:aws:s3:::sensitive-bucket",
+    }
 
 
 def test_l3_fires_on_a_path_through_a_third_observation():

@@ -77,6 +77,63 @@ def test_detail_model_carries_the_scope_echo() -> None:
     assert model.scope.dropped[0].alert_id == "a1"
 
 
+def test_detail_model_preserves_timeline_rule_fields() -> None:
+    now = datetime.now(UTC)
+    model = _detail_model(
+        {
+            "score": 5,
+            "alert_count": 1,
+            "alert_ids": ["a1"],
+            "entities": {},
+            "techniques": [],
+            "time_first": now,
+            "time_last": now,
+            "timeline": [{
+                "alert_id": "a1",
+                "title": "ESCU - Test - Rule",
+                "rule_name": "ESCU - Test - Rule",
+                "search_name": "ESCU - Test - Rule",
+                "payload_title": "Test human analytic title",
+                "severity": "high",
+                "time": now,
+                "techniques": ["T1059"],
+            }],
+        },
+        candidate_key="case:123",
+        campaign_theme="Case title",
+    )
+    event = model.timeline[0]
+    assert event.title == "ESCU - Test - Rule"
+    assert event.rule_name == "ESCU - Test - Rule"
+    assert event.search_name == "ESCU - Test - Rule"
+    assert event.payload_title == "Test human analytic title"
+
+
+def test_detail_model_preserves_rules_and_rule_alert_ids() -> None:
+    now = datetime.now(UTC)
+    model = _detail_model(
+        {
+            "score": 5,
+            "evidence_score": 5,
+            "pair_count": 1,
+            "alert_count": 1,
+            "member_alert_count": 1,
+            "alert_ids": ["a1"],
+            "entities": {"hosts": ["host-a"]},
+            "techniques": [],
+            "time_first": now,
+            "time_last": now,
+            "severity": "high",
+            "rules": {"ESCU - Rule": 1},
+            "rule_alert_ids": {"ESCU - Rule": ["a1"]},
+        },
+        candidate_key="case:123",
+        campaign_theme="Case title",
+    )
+    assert model.rules == {"ESCU - Rule": 1}
+    assert model.rule_alert_ids == {"ESCU - Rule": ["a1"]}
+
+
 def test_empty_component_is_serialisable() -> None:
     """A case whose evidence no longer scores must still return 200.
 

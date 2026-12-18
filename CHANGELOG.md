@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Safe case-member Remove duplicates with a witness ledger.** Remove duplicates
+  now deduplicates exact duplicates inside the same Case (same logical key and
+  window) without merging two Cases or mixing cased and uncased alerts. Losers
+  keep `case_id`, leave `aisoc_cases.alert_ids`, move to
+  `funnel_stage='deduplicated'` with a `canonical_alert_id`, and are recorded in
+  the new `case_dedup_witnesses` table (migrations `116`–`119`). No Case is
+  deleted and `case_id` is never cleared. The legacy
+  `correlation_state='deduplicated'` / `deduplicated_into_case` values were
+  retired and cleaned up by migration `120`. Case `alert_ids` caches and the
+  Cases list `alert_count` now count canonical members only, and deduplicated
+  alerts are hidden from the default Alerts list so the Funnel, Cases, and
+  Alerts surfaces agree on the same counts.
+- **Manual Case creation.** The Cases workspace and alert surfaces can now open
+  a canonical, tenant-scoped manual Case transactionally from one or more uncased
+  alerts. Merge/Split rule metrics are live counts and no longer use raw
+  occurrence totals as rule counts.
+- **Correlation busy polling.** `AISOC_CORRELATION_BUSY_POLL_SECONDS` now drives
+  a 5-second cadence while rebuild, reassessment, entity-projection, or alert
+  work is queued, and the idle cadence remains configurable through
+  `AISOC_CORRELATION_POLL_SECONDS`.
+- **Splunk rule browser and persistent rule context.** Splunk connector cards now
+  expose persisted saved-search status and scheduling context in a browser modal;
+  the scheduler refreshes stale context and hot polls use one tenant-scoped batch
+  loader instead of live REST lookups.
+- **Auditable case merge / split workflow.** The Cases console now has a
+  `Merge / Split` queue backed by reversible, tenant-scoped transactions for
+  canonical alert membership. Local merge/split suggestions work without TKG;
+  optional read-only TKG `paths_between` evidence is capped to selected anchors
+  and remains analyst-reviewed. Migration `103` adds operation audit ledgers,
+  tombstone state, split ancestry, dismissals, and evidence provenance.
 - **Rule identity registry for correlation.** Migrations `090`/`091` add
   `correlation_rule_identity_maps` (tenant rows override global rows; exact
   match beats tenant pattern, which beats global pattern, which beats the
@@ -27,6 +57,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (default `false`) gates fusion incident grouping. `services/correlation` is
   the only path that creates cases, through `POST
   /api/v1/cases/from-correlation`.
+- **Correlation worker outages are now observable.** Migration
+  `102_correlation_worker_status.sql` persists instance and per-tenant cycle
+  health. Required database operations fail explicitly instead of returning
+  empty tenant lists or false write success. `/readyz`, Docker healthchecks,
+  pipeline health, and `/cases` now distinguish healthy, starting, degraded,
+  stopped, disabled, stale, and unknown correlation states.
 - **Graph correlation engine v2.0** (`services/correlation`) — a second,
   independent case-creation path running in parallel with the legacy
   agentic-funnel promoter. It reads `alerts.llm_payload` only, extracts a closed
@@ -38,7 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which writer produced it (`creation_method`). Reference:
   `docs/architecture/correlation-engine.md`; case object:
   `docs/architecture/case-lifecycle.md`; approved design:
-  `docs/plans/case/2.0.md`.
+  [`docs/architecture/correlation-engine.md`](docs/architecture/correlation-engine.md).
 - **One correlation view for candidates and cases.** `CorrelationInspectModal`
   is fed by an identical payload from `GET /cases/candidates/{key}` and
   `GET /cases/{id}/correlation`: scored graph, L1/L2/L3 reasoning, link
@@ -101,6 +137,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Correlation modal hides duplicates in every tab.** The `Hide dedup` toggle
+  now filters deduplicated alerts in the Timeline and Observations tabs as well
+  as Alerts and Graph, with a hidden-count summary and an empty state when a
+  tab contains only duplicates. Entity labels in the graph entity panel wrap
+  to at most two lines without changing the hover actions (`D`, focus, hide).
+- **Cases table title is easier to read.** The first column now places the case
+  title inline after the case ID with a tab-sized gap, wraps up to two lines,
+  and shows the full title as a tooltip on hover. The sortable Created and
+  Updated headers now show a pointer cursor.
 - **Maximising the correlation graph no longer drops the 3D view back to 2D.**
   The CSS full-screen overlay rendered the graph panel through
   `createPortal(..., document.body)`, and moving a portal to another DOM parent
@@ -211,6 +256,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Correlation graph rendering performance is improved.** Graph construction,
+  observation filtering, and dedup filtering are memoized, so panning, zooming,
+  size changes, and toggling hidden duplicates avoid unnecessary graph
+  recomputation and re-renders on large campaigns.
 - **The 3D correlation graph opens with names off.** The label layer used to
   default to on, which turned a campaign with dedup shown into a wall of text
   sprites over the marks. The toolbar's **Labels** button turns them back on for
@@ -436,6 +485,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (stable UUID, regardless of its current slug) or the sole tenant in a
   single-tenant install. A genuinely unresolvable tenant now logs at `warning`
   with the run/case id, not `debug`.
+
+### Added
+
+- **One hub per action label in the correlation graph.** The graph Settings
+  popover gained **Merge identical actions**, on by default in *Actions as
+  nodes* mode: every observation that carries the same role label
+  (`c2:cobaltstrike`, `general:intrusion`, `credential_access`, …) is drawn as a
+  single node, with the links of all its members rolled up onto it. A campaign
+  that used to show three copies of the same action now shows one; on the
+  401-alert seed case this took the canvas from 504 to 299 nodes. Display only —
+  the payload, the alerts, the ledger and the graph store are untouched, and
+  switching the toggle back off restores one node per observation.
+
+### Changed
+
+- **Process-name nodes are squares now, not bars.** The kind used a wide flat
+  plate silhouette (`32×24`, with the outline filling about 60% of the height),
+  so a process name read as a bar sitting next to the square process-GUID tile.
+  The silhouette is a square stencil with clipped corners and the kind's minimum
+  box went from `32×24` to `32×32`; the 3D mark is sized from the same height, so
+  it squares up and grows with it.
+- **A focused cluster takes the canvas, and its names stop growing past a
+  ceiling.** Focus on the Clusters tab now uses the same fit as the auto tour —
+  solved against the bubble's own extent plus its plate — instead of a fixed
+  `radius × 1.9`, and both paths frame the bubble's diameter rather than leaving
+  it in the middle third of the canvas. Names are capped at 15% of the viewport
+  height per frame, so a close frame no longer paints a node name over the
+  toolbar or runs it off the edge.
+- **Auto-rotate's cluster stages now fit the bubble they enter.** The tour
+  dollied to 48% of the framing distance for every stage, so a bubble of three
+  nodes and one of a hundred both landed at ~2× the overview: the quiet ones
+  stayed a speck in the middle of an empty canvas, with their names too small to
+  read. Each stage now solves for the distance at which that bubble — marks
+  included — fills the frame, so a tour of the campaign reads each cluster in
+  turn instead of showing every cluster at the same depth.
+- **The node inspector keeps one height.** The Details panel was capped
+  (`max-h-[38vh]`) instead of sized, so the box grew and shrank with whatever
+  node was selected last: a host with seven alerts and a process with one moved
+  the canvas by a different amount on every click. It is now a fixed `23vh`
+  panel, and both of its columns scroll inside it.
+- **The correlation modal's ATT&CK / kill-chain strip stands down while a
+  node's Details panel is open.** The inspector is a tall panel of its own, and
+  keeping the strip beneath it cost the canvas that height for coverage the
+  analyst was not looking at in that moment; the strip comes back when the
+  details are dismissed.
+
+### Fixed
+
+- **3D node names are white in the dark theme.** The ink was picked against the
+  node's own fill, which is right for the 2D view where the name sits inside the
+  silhouette — but a 3D name hangs beside a small mark on the canvas, so the
+  bright fills won the contrast check and every name came out near-black with a
+  light halo, a block of white outline on a near-black scene. Names now take the
+  theme's ink in the dark theme (white with the dark halo) and keep the per-fill
+  pick in the light one, where a white name would have nothing to sit against.
+- **The 3D view's names no longer print through the nodes in front of them.**
+  Node, edge and cluster-plate sprites were created with `depthTest: false`, so a
+  label behind a node (or an edge's role/score name behind a node's name) drew
+  straight over whatever was nearer, which is what made the orbit view hard to
+  read. All three name layers are now depth-tested, and a leaf name is nudged
+  toward the camera by 0.2% of the view distance so its own node mark cannot
+  punch a hole through it.
+- **Node names stay readable in the dark theme.** The label halo was taken from
+  the theme surface while the ink is chosen against the node's own fill, so the
+  dark theme drew a near-black outline around near-black names — the label
+  disappeared into the canvas in both the 2D and the 3D projection, while the
+  light theme (white halo) looked fine. The halo now follows the ink
+  (`labelHaloFor`): the 2D canvas outlines with `data(labelHalo)` instead of
+  `palette.surface`, and the 3D name sprite strokes with the same halo.
+- **The correlation modal's 3D view draws its links again.** `Graph3DView` was
+  handed the raw candidate graph while its visibility sets
+  (`drawnNodeIds` / `drawnEdgeIds`) come from the display projection the 2D
+  canvas draws, where identical observations are folded into one hub and every
+  link id is rebuilt from the folded endpoints. No id matched, so the orbit view
+  showed nodes with no connections between them. It now receives that same
+  projected graph, and the links are drawn with a fat-line material at a real
+  pixel width instead of the one-pixel `LineSegments` that vanished at the
+  palette's link alpha (link picking widens the hit width for the raycast only).
 
 ## [7.7.0] — 2026-08-04
 
@@ -765,7 +892,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Phase B2 — connector credentials now reach the SOAR executors, and the autonomy policy governs every real execution.** Two wiring gaps closed. (1) Executors read vendor-prefixed parameter keys (`cs_client_id`, `okta_domain`, `splunk_url` …) but connectors store schema field names (`client_id`, `domain`, `base_url` …) — nothing translated, so even fully-configured credentials never reached an executor and every action fell back to simulation. New `services/actions/app/services/credential_resolver.py` pins the per-vendor translation (15 vendors, connector-id aliases like `aws_security_hub`→`aws_security_groups`, `azure_defender`→`defender`; unknown fields dropped, never blindly forwarded), and `LiveActionRequest.auth_config` lets callers pass connector-style creds that the dispatcher resolves at the boundary. (2) The Phase 9a `autonomy_safety.decide()` policy existed but was never called on the live path (the 9b gap) — now every dispatch whose capability maps to an `ActionType` is governed **before** the executor is invoked: above-tier ⇒ downgraded to a dry-run preview; with dry-run disabled ⇒ `PENDING_APPROVAL` (executor never invoked); tier L0 ⇒ `BLOCKED`; explicit dry-run honoured unchanged; governance verdict attached to the result for the audit trail. Deployment tier via `AISOC_MATURITY_TIER` (default L1 — copilot). Also registers ten previously-missing vendor adapters (SentinelOne isolate, Entra/GWS disable-user, PAN-OS/FortiGate/Cloudflare block-ip, Jira/ServiceNow/PagerDuty create-ticket, Slack notify) so the agent can plan against them (19→29 builtins). 29 new/updated tests; full actions suite 224 passed at 64% coverage. Claim-to-gate matrix +1 GATED (21 GATED / 10 PARTIAL / 1 NO GATE).
 - **Phase B1 — the agent now auto-triages every alert off the stream (copilot default).** The core autonomy gap: investigations were manual/API-only — nothing consumed `aisoc.alerts.fused`, so "an agent that triages every alert" wasn't true out of the box. New `services/agents/app/workers/fused_alert_consumer.py` (`FusedAlertTriageWorker`) subscribes to the fused-alert topic and auto-triages each alert. **Copilot / dry-run is the default**: triage is read-only — it classifies (verdict + calibrated confidence), records the reasoning to the Investigation Ledger (best-effort), and **never dispatches a response** (proposed actions carry `requires_approval=True`; `response_dispatched` is always `False`). Tier selection is cost- and determinism-aware: cost-governor `DEDUPLICATED` reuses the cached verdict (a flood of identical alerts costs one triage), `CIRCUIT_OPEN`/`AISOC_DETERMINISTIC`/no-LLM-key falls to deterministic heuristic triage (`run_triage` — the air-gapped/CI default), otherwise LLM auto-triage with a deterministic fallback on failure. Wired into the agents lifespan (off unless `KAFKA_BOOTSTRAP_SERVERS` is set) + compose (`depends_on: kafka`). 9 unit tests (`test_fused_alert_worker.py`, added to the CI agents gate; the job now also installs `langgraph`). Claim-to-gate matrix adds a GATED row "Agent auto-triages every alert" (20 GATED / 10 PARTIAL / 1 NO GATE).
 - **Phase A4 — the behavioral (UEBA) model now feeds alert scoring in production (the three-model story is real).** `services/ueba` continuously scored every entity and emitted `ueba.anomalies`, but fusion never consumed them — so the Semantic-graph / Behavioral-UEBA / Knowledge-LLM story was only two models live. New `services/fusion/app/services/ueba_signal.py`: the fusion consumer subscribes to `ueba.anomalies` and caches the latest per-`(tenant, entity_type, entity_id)` anomaly in Redis with a TTL (behavioral signal is time-decaying); during `FusionEngine.process`, an alert looks up the highest anomaly across its own entities (username→user, hostname→device, src/dst IP→ip) and `apply_ueba_boost` raises the alert's confidence (risk-scaled, label recomputed) and anomaly score, recording an explainable `ueba_anomaly` factor. Fail-soft throughout (Redis miss/outage or malformed message ⇒ no boost, no raise). 10 fusion unit tests; full fusion suite 122 passed at 64% coverage. Claim-to-gate matrix adds a GATED row "Three-model AI: behavioral (UEBA) model feeds alert scoring" (19 GATED / 10 PARTIAL / 1 NO GATE).
-- **Phase A3 — the default cold-boot stack is complete ("just works").** A plain `docker compose up` previously started the core services but left the connector runtime behind a `connectors` profile and graph-at-ingest OFF, so a fresh install wasn't the full spine. Now `docker-compose.yml` ships the connector runtime in the default profile (it idles harmlessly with no configured instances) and enables graph-at-ingest by default on `ingest-worker` (`AISOC_GRAPH_ENABLED=true` + Neo4j env + `depends_on`; the writer soft-fails if Neo4j is unreachable, so it never blocks ingest). `integration.yml` gains a Phase A3 gate asserting the default boot ships the connectors service **and** ingest enabled the graph writer **and** the Neo4j graph has nodes after the spine flowed — so combined with A1 (lake) and A2 (detection), a cold `up` is proven end-to-end: ingest → OCSF normalize → Kafka → ClickHouse lake + entity graph + detection engine → fused alert row. Claim-to-gate matrix: "`pnpm aisoc:demo` boots the real stack" PARTIAL → GATED (18 GATED / 10 PARTIAL / 1 NO GATE).
+- **Phase A3 — the default cold-boot stack is complete ("just works").** A plain `docker compose up` previously started the core services but left the connector runtime behind a `connectors` profile and graph-at-ingest OFF, so a fresh install wasn't the full spine. Now `docker-compose.yml` ships the connector runtime in the default profile (it idles harmlessly with no configured instances) and enables graph-at-ingest by default on `ingest-worker` (`AISOC_INGEST_NEO4J_GRAPH_ENABLED=true` + Neo4j env + `depends_on`; the writer soft-fails if Neo4j is unreachable, so it never blocks ingest). `integration.yml` gains a Phase A3 gate asserting the default boot ships the connectors service **and** ingest enabled the graph writer **and** the Neo4j graph has nodes after the spine flowed — so combined with A1 (lake) and A2 (detection), a cold `up` is proven end-to-end: ingest → OCSF normalize → Kafka → ClickHouse lake + entity graph + detection engine → fused alert row. Claim-to-gate matrix: "`pnpm aisoc:demo` boots the real stack" PARTIAL → GATED (18 GATED / 10 PARTIAL / 1 NO GATE).
 - **Phase A2 — the executable detection corpus now fires on the live event stream.** The reality audit's second SIEM gap: ~939 executable rules existed but only ran in CI fixture-replay — nothing evaluated them against ingested events, so any telemetry that wasn't a vendor-asserted finding (the promoter's job) never became an alert. New `services/fusion/app/services/detection_engine.py` loads the native corpus exported to `app/data/detection_ruleset.json` (817 rules, by `scripts/export_detection_ruleset.py`) and evaluates each ingested event's connector-normalized fields — recovered from `ocsf_event["raw_data"]`, the shape the specs were authored against — via a **vendored, parity-gated** copy of the canonical `match_when` matcher (`app/services/detection_matcher.py`; `test_detection_matcher_parity.py` asserts byte-for-behaviour agreement with `scripts/generate_detections.py` over every committed fixture). Each firing rule becomes a `RawAlert` routed through the normal fusion dedup/correlate/persist pipeline. Product routing is fuzzy (correctness-first: unknown product ⇒ evaluate all). Gates: `integration.yml` posts an event matching `aws-root-account-login` and asserts the alert appears; `validate-detections.yml` drift-checks the exported ruleset; 16 fusion unit tests. Claim-to-gate matrix adds a GATED row "Detection rules fire on the live event stream" (17 GATED / 11 PARTIAL / 1 NO GATE).
 - **Phase A1 — the ClickHouse event lake is now populated from the live stream.** The reality audit's central SIEM gap: the `aisoc.raw_events` lake table and its `/api/v1/lake/sql` read API existed with **no writer**, so every hunt/query ran against an empty warehouse. New `services/fusion/app/services/lake_writer.py` (`LakeWriter`) archives every normalized OCSF event from the `aisoc.raw_events` Kafka topic into ClickHouse — mapping the OCSF envelope to the lake columns (IPv4→IPv4-mapped-IPv6 coercion, `DateTime64` binding, MITRE/IOC extraction), batched by size **or** age, and **fail-soft** (a ClickHouse outage drops the batch and logs, never crashes the consumer). Archival is independent of promotion (a non-promoted Medium event is still queryable), and a background periodic-flush ticker guarantees a low-traffic batch is never stranded. Wired into the fusion consumer + lifespan; `docker-compose.yml` fusion service gets ClickHouse env + `depends_on`. `integration.yml` gains a Phase A1 gate asserting `SELECT count() FROM aisoc.raw_events > 0` after the spine ingests, against a live ClickHouse container (verified locally: a real INSERT round-trips). Claim-to-gate matrix adds a GATED row "Ingested events land in the queryable ClickHouse lake" (16 GATED / 11 PARTIAL / 1 NO GATE). At-least-once with a deterministic `event_id` (MergeTree does not dedup; the gate asserts queryability, not exact-once).
 

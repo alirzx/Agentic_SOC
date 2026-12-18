@@ -19,8 +19,17 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+
+# Python 3.13 on Windows has an assertion in SelectorSocketTransport callbacks
+# after an HTTP socket buffer drains. Proactor is the native loop for network
+# transports on Windows. Linux/containers remain on the platform default loop.
+if sys.platform == "win32":  # pragma: no cover
+    import asyncio
+
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware

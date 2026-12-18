@@ -2,13 +2,25 @@ import { describe, expect, it } from 'vitest';
 import { killChainCoverage, normalisePhase, techniqueChips, techniqueName } from './attackCoverage';
 
 describe('techniqueName', () => {
-  it('resolves a curated name and falls back to the parent technique', () => {
+  it('resolves a curated name and exact subtechniques first', () => {
     expect(techniqueName('T1003')).toBe('OS Credential Dumping');
-    expect(techniqueName('T1003.001')).toBe('OS Credential Dumping');
+    expect(techniqueName('T1003.001')).toBe('LSASS Memory');
   });
 
   it('is null for a technique outside the shipped catalog', () => {
     expect(techniqueName('T9999.999')).toBeNull();
+  });
+
+  it('resolves domain policy and kerberoasting subtechniques exactly', () => {
+    expect(techniqueName('T1484')).toBe('Domain Policy Modification');
+    expect(techniqueName('T1484.002')).toBe('Domain Trust Modification');
+    expect(techniqueName('T1558.003')).toBe('Kerberoasting');
+  });
+
+  it('uses exact subtechnique names instead of parent names', () => {
+    expect(techniqueName('T1003.001')).toBe('LSASS Memory');
+    expect(techniqueName('T1021.001')).toBe('Remote Desktop Protocol');
+    expect(techniqueName('T1059.001')).toBe('PowerShell');
   });
 });
 

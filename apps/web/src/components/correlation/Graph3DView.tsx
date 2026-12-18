@@ -3,6 +3,9 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
+import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
 
 import {
   CLUSTER_COLORS,
@@ -10,8 +13,27 @@ import {
   describeCluster,
   type ClusterSummary,
 } from '@/lib/graphCommunities';
-import { estimateNodeSpacing, fitCameraDistance, layoutGraph3D } from '@/lib/graph3dLayout';
+import {
+  capLabelWorldSize,
+  edge3DLabelPoint,
+  estimateNodeSpacing,
+  fitCameraDistance,
+  graph3DLabelCounts,
+  is3DPanPointer,
+  label3DWorldHeight,
+  labelPolicyFor3DView,
+  layoutGraph3D,
+  resolve3DLabelRects,
+  type Graph3DLabelRect,
+  node3DLabelSize,
+} from '@/lib/graph3dLayout';
 import { graphPalette, useGraphTheme, type GraphPalette } from '@/lib/graphTheme';
+import { formatSearchWindowNodeLabel } from '@/lib/graphVisuals';
+import {
+  floatingLabelInkFor,
+  labelHaloFor,
+  wrapNodeLabel,
+} from '@/lib/graphNodeLabel';
 import type { CandidateGraph, CandidateGraphNode } from '@/hooks/useCaseCandidates';
 
 /**
@@ -40,19 +62,37 @@ export interface Graph3DHandle {
   snapshot: () => string | null;
 }
 
+export type Graph3DAutoRotateMode = 'calm' | 'clusterZoom';
+
 interface Graph3DViewProps {
   graph: CandidateGraph;
   hiddenIds: ReadonlySet<string>;
   removedIds: ReadonlySet<string>;
   /** Kind → colour, from the same KIND_META the 2D canvas uses. */
   colorFor: (kind: string) => string;
+  /** Observation node / role → colour, shared with the 2D node projection. */
+  nodeColorFor?: (kind: string, label?: string | null) => string;
+  /** Action / correlation / entity edge → colour, shared with the 2D canvas. */
+  edgeColorFor?: (
+    kind: string,
+    role?: string | null,
+    entityKind?: string | null,
+    correlationColor?: string,
+  ) => string;
   /**
    * Kind → the outline the 2D canvas draws for it (`points` in the same −1..1
    * box, or `round` for the ellipse kinds). Passed in rather than duplicated so
    * the two projections cannot drift apart.
    */
-  shapeFor?: (kind: string) => { points?: number[]; round?: boolean; height: number };
+  shapeFor?: (kind: string) => {
+    points?: number[];
+    round?: boolean;
+    clock?: boolean;
+    height: number;
+  };
   onSelectNode?: (node: CandidateGraphNode | null) => void;
+  /** Open details explicitly without changing the graph's Auto Details setting. */
+  onOpenDetails?: (node: CandidateGraphNode) => void;
   /**
    * Edge tapped in the scene. It carries the same id the 2D canvas emits, so the
    * panel below the canvas and the highlight describe the same object.
@@ -84,6 +124,8 @@ interface Graph3DViewProps {
   /** Names for nodes and links. Off by default in 3D; the toolbar turns them on. */
   showLabels?: boolean;
   onToggleLabels?: () => void;
+  /** Motion selected for the 3D Auto-rotate control. */
+  autoRotateMode?: Graph3DAutoRotateMode;
   /**
    * Receives the camera commands for as long as the scene is mounted. The view
    * is loaded through `next/dynamic`, which does not forward refs, so the
@@ -99,6 +141,20 @@ interface Graph3DViewProps {
 }
 
 const EMPTY_CLUSTERS: ReadonlySet<string> = new Set();
+
+/**
+ * Drawn width of one link, in pixels.
+ *
+ * A plain `LineSegments` is one pixel wide whatever `linewidth` says, and a
+ * single pixel at the palette's link alpha vanished into the dark surface: the
+ * campaign read as loose clouds of nodes with no connections between them. The
+ * fat-line material honours the width, so the links are the web the analyst
+ * expects. Picking widens it further for the hit test only (see `pickEdge`).
+ */
+const LINK_WIDTH_PX = 2.4;
+
+/** The selected / hovered link sits on top of the web, so it is wider still. */
+const LINK_HIGHLIGHT_PX = 3.6;
 
 interface Hovered3D {
   x: number;
@@ -158,7 +214,11 @@ function markWorldSize(
  * node as the same square of colour. The sprite is white so the per-vertex
  * colour still supplies the kind's colour.
  */
-function makeShapeTexture(shape: { points?: number[]; round?: boolean }): THREE.Texture {
+function makeShapeTexture(shape: {
+  points?: number[];
+  round?: boolean;
+  clock?: boolean;
+}): THREE.Texture {
   const size = 64;
   const canvas = document.createElement('canvas');
   canvas.width = size;
@@ -178,6 +238,21 @@ function makeShapeTexture(shape: { points?: number[]; round?: boolean }): THREE.
         else ctx.lineTo(x, y);
       }
       ctx.closePath();
+    } else if (shape.clock) {
+      ctx.arc(size / 2, size / 2, size * 0.42, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(size / 2, size / 2);
+      ctx.lineTo(size / 2, size * 0.24);
+      ctx.moveTo(size / 2, size / 2);
+      ctx.lineTo(size * 0.70, size * 0.62);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.fillStyle = '#78350f';
+      ctx.arc(size / 2, size / 2, size * 0.045, 0, Math.PI * 2);
+      ctx.fill();
     } else if (shape.round) {
       ctx.arc(size / 2, size / 2, size * 0.42, 0, Math.PI * 2);
     } else {
@@ -263,12 +338,12 @@ function makeLabelSprite(
     ctx.fillStyle = color;
     ctx.fill();
 
-    ctx.font = '600 34px ui-sans-serif, system-ui, -apple-system, sans-serif';
+    ctx.font = '600 40px ui-sans-serif, system-ui, -apple-system, sans-serif';
     ctx.fillStyle = palette.ink;
     ctx.textBaseline = 'middle';
     ctx.fillText(fitText(ctx, title, width - 64), 52, 44);
 
-    ctx.font = '24px ui-sans-serif, system-ui, -apple-system, sans-serif';
+    ctx.font = '26px ui-sans-serif, system-ui, -apple-system, sans-serif';
     ctx.fillStyle = palette.inkMuted;
     ctx.fillText(fitText(ctx, subtitle, width - 44), 22, 96);
   }
@@ -276,9 +351,18 @@ function makeLabelSprite(
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   const sprite = new THREE.Sprite(
-    new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false })
+    new THREE.SpriteMaterial({
+      map: texture,
+      transparent: true,
+      // Depth-tested like every other name: a plate behind the sphere a camera is
+      // orbiting inside must not print through the nodes in front of it.
+      depthTest: true,
+      depthWrite: false,
+    })
   );
-  sprite.scale.set((worldHeight * width) / height, worldHeight, 1);
+  sprite.renderOrder = 5;
+  sprite.scale.set((worldHeight * width) / height, worldHeight * 1.12, 1);
+  sprite.userData.labelSize = { width: sprite.scale.x, height: sprite.scale.y };
   return sprite;
 }
 
@@ -290,12 +374,67 @@ function makeLabelSprite(
  * the only thing that gets a plate; everything else is text with a dark halo so
  * it stays readable over nodes and links.
  */
+function makeNodeLabelSprite(text: string, markHeight: number, ink: string): THREE.Sprite {
+  const lines = wrapNodeLabel(text, 10, 3);
+  const safeLines = lines.length > 0 ? lines : [''];
+  const width = 210;
+  const height = 126;
+  const ratio = 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = width * ratio;
+  canvas.height = height * ratio;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.scale(ratio, ratio);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 24px ui-sans-serif, system-ui, -apple-system, sans-serif';
+    ctx.lineJoin = 'round';
+    const lineHeight = 30;
+    const startY = height / 2 - ((safeLines.length - 1) * lineHeight) / 2;
+    // The halo follows the ink (see `labelHaloFor`): a theme-coloured halo is
+    // the same polarity as the ink in one theme, which erased dark names on the
+    // dark surface. The 3D names have no plate behind them, so this outline is
+    // what keeps them readable over the canvas. The ink itself comes from the
+    // theme (`floatingLabelInkFor`), not from the node's fill.
+    ctx.strokeStyle = labelHaloFor(ink);
+    ctx.fillStyle = ink;
+    safeLines.forEach((line, index) => {
+      const y = startY + index * lineHeight;
+      ctx.lineWidth = 3;
+      ctx.strokeText(line, width / 2, y);
+      ctx.fillText(line, width / 2, y);
+    });
+  }
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(
+    new THREE.SpriteMaterial({
+      map: texture,
+      transparent: true,
+      // Depth-tested: a name belongs to the node it is drawn for, so a node in
+      // front has to hide it instead of letting the two names overlay. The
+      // node's own mark is avoided by nudging the name toward the camera (see
+      // the bias in the render loop).
+      depthTest: true,
+      depthWrite: false,
+    })
+  );
+  const size = node3DLabelSize(markHeight, safeLines.length);
+  sprite.scale.set(size.width, size.height, 1);
+  sprite.userData.labelSize = { width: size.width, height: size.height };
+  return sprite;
+}
+
 function makeTextSprite(
   text: string,
   worldHeight: number,
-  palette: GraphPalette
+  palette: GraphPalette,
+  canvasWidth = 384,
+  textColor = palette.ink
 ): THREE.Sprite {
-  const width = 384;
+  const width = canvasWidth;
   const height = 96;
   const ratio = 2;
   const canvas = document.createElement('canvas');
@@ -304,24 +443,33 @@ function makeTextSprite(
   const ctx = canvas.getContext('2d');
   if (ctx) {
     ctx.scale(ratio, ratio);
-    ctx.font = '600 30px ui-sans-serif, system-ui, -apple-system, sans-serif';
+    ctx.font = '600 24px ui-sans-serif, system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const fitted = fitText(ctx, text, width - 20);
-    ctx.lineWidth = 6;
+    ctx.lineWidth = 5;
     ctx.lineJoin = 'round';
     ctx.strokeStyle = palette.halo;
     ctx.strokeText(fitted, width / 2, height / 2);
-    ctx.fillStyle = palette.ink;
+    ctx.fillStyle = textColor;
     ctx.fillText(fitted, width / 2, height / 2);
   }
 
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   const sprite = new THREE.Sprite(
-    new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false })
+    new THREE.SpriteMaterial({
+      map: texture,
+      transparent: true,
+      // An edge's name is part of the edge, so a node in front of that midpoint
+      // has to cover it. Without the depth test, role and score names printed
+      // straight through the front node's silhouette.
+      depthTest: true,
+      depthWrite: false,
+    })
   );
   sprite.scale.set((worldHeight * width) / height, worldHeight, 1);
+  sprite.userData.labelSize = { width: sprite.scale.x, height: sprite.scale.y };
   return sprite;
 }
 
@@ -330,8 +478,11 @@ export function Graph3DView({
   hiddenIds,
   removedIds,
   colorFor,
+  nodeColorFor,
+  edgeColorFor,
   shapeFor,
   onSelectNode,
+  onOpenDetails,
   onSelectEdge,
   selectedEdgeId = null,
   onClose,
@@ -346,16 +497,19 @@ export function Graph3DView({
   activeId = null,
   showLabels = false,
   onToggleLabels,
+  autoRotateMode = 'clusterZoom',
   onClearView,
 }: Graph3DViewProps) {
   // three.js paints outside the stylesheet: the scene, the name plates and the
   // selection rings take their colours from the palette, not from a class.
-  const palette = graphPalette(useGraphTheme());
+  const graphTheme = useGraphTheme();
+  const palette = graphPalette(graphTheme);
   const containerRef = useRef<HTMLDivElement>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
-  /** Left-drag pans instead of orbiting. Also available as Shift+drag. */
+  /** Left-drag pans instead of orbiting. Also available as Shift/Ctrl+drag. */
   const [panMode, setPanMode] = useState(false);
   const panModeRef = useRef(false);
+  const showLabelsRef = useRef(showLabels);
   const resetViewRef = useRef<(() => void) | null>(null);
   const zoomByRef = useRef<((factor: number) => void) | null>(null);
   const focusNodeRef = useRef<((id: string) => void) | null>(null);
@@ -373,10 +527,12 @@ export function Graph3DView({
   const labelDataRef = useRef<{
     group: THREE.Group;
     height: number;
+    edgeHeight: number;
     positions: Map<string, { x: number; y: number; z: number }>;
-    nodes: { id: string; text: string; color: string; degree: number }[];
-    links: { x: number; y: number; z: number; text: string; weight: number }[];
+    nodes: { id: string; text: string; color: string; kind: string; degree: number; height: number; community: string }[];
+    links: { x: number; y: number; z: number; text: string; weight: number; community: string; color: string }[];
   } | null>(null);
+  const clusterLabelGroupRef = useRef<THREE.Group | null>(null);
   const [labelEpoch, setLabelEpoch] = useState(0);
   // Rings for the members of a focused bubble. Lives outside the scene build
   // for the same reason the node halo does: changing the focus must not reset
@@ -400,12 +556,15 @@ export function Graph3DView({
     target: THREE.Vector3;
   } | null>(null);
   const selectRef = useRef(onSelectNode);
+  const openDetailsRef = useRef(onOpenDetails);
   const edgeSelectRef = useRef(onSelectEdge);
   const selectedEdgeRef = useRef<string | null>(selectedEdgeId ?? null);
   const [autoRotate, setAutoRotate] = useState(true);
   // The scene is rebuilt on filter/collapse changes and used to hard-wire
   // rotation back on; the ref carries the current answer into that build.
   const autoRotateRef = useRef(true);
+  const autoRotateModeRef = useRef<Graph3DAutoRotateMode>(autoRotateMode);
+  const cameraSequenceResetRef = useRef<(() => void) | null>(null);
   const [hovered, setHovered] = useState<Hovered3D | null>(null);
   // Kept in a ref: the scene rebuild should not re-register a new callback as
   // a reason to run again.
@@ -414,6 +573,10 @@ export function Graph3DView({
   useEffect(() => {
     selectRef.current = onSelectNode;
   }, [onSelectNode]);
+
+  useEffect(() => {
+    openDetailsRef.current = onOpenDetails;
+  }, [onOpenDetails]);
 
   useEffect(() => {
     edgeSelectRef.current = onSelectEdge;
@@ -446,29 +609,71 @@ export function Graph3DView({
       }
     };
     clear();
-    if (!showLabels) return;
 
-    // One texture per name: a 900-node campaign cannot afford all of them, so
-    // the busiest leaves and the strongest links are the ones that get labelled.
-    const NODE_CAP = 150;
-    const LINK_CAP = 120;
-    const busiest = [...data.nodes]
-      .sort((a, b) => b.degree - a.degree || a.id.localeCompare(b.id))
-      .slice(0, NODE_CAP);
-    for (const node of busiest) {
+    // Automatic mode prioritises the busiest names. Manual Labels mode builds
+    // every node and edge name and lets the animate loop show the complete set.
+    const counts = graph3DLabelCounts(data.nodes.length);
+    const nodeCandidates = showLabels
+      ? [...data.nodes]
+      : [...data.nodes]
+          .sort((a, b) => b.degree - a.degree || a.id.localeCompare(b.id))
+          .slice(0, counts.nodeCap);
+    for (const node of nodeCandidates) {
       const point = data.positions.get(node.id);
       if (!point) continue;
-      const sprite = makeTextSprite(node.text, data.height, palette);
-      sprite.position.set(point.x, point.y + data.height * 0.9, point.z);
+      const sprite = makeNodeLabelSprite(
+        node.text,
+        node.height,
+        floatingLabelInkFor(graphTheme, node.color)
+      );
+      sprite.position.set(point.x, point.y, point.z);
+      sprite.userData.labelKind = 'node';
+      sprite.userData.labelId = `node:${node.id}`;
+      sprite.userData.community = node.community;
+      sprite.renderOrder = 4;
       group.add(sprite);
     }
-    const strongest = [...data.links].sort((a, b) => b.weight - a.weight).slice(0, LINK_CAP);
-    for (const link of strongest) {
-      const sprite = makeTextSprite(link.text, data.height * 0.7, palette);
-      sprite.position.set(link.x, link.y, link.z);
+
+    const edgeCandidates = showLabels
+      ? [...data.links]
+      : [...data.links].sort((a, b) => b.weight - a.weight).slice(0, counts.linkCap);
+    for (const link of edgeCandidates) {
+      const point = { x: link.x, y: link.y, z: link.z };
+      if (!showLabels) {
+        const collidesWithNode = data.nodes.some((node) => {
+          const nodePoint = data.positions.get(node.id);
+          if (!nodePoint) return false;
+          const distance = Math.hypot(
+            point.x - nodePoint.x,
+            point.y - nodePoint.y,
+            point.z - nodePoint.z
+          );
+          return distance < node.height * 0.65;
+        });
+        if (collidesWithNode) continue;
+      }
+      const sprite = makeTextSprite(link.text, data.edgeHeight, palette, 260, link.color);
+      sprite.position.set(point.x, point.y, point.z);
+      sprite.userData.labelKind = 'edge';
+      sprite.userData.labelId = `edge:${link.x}:${link.y}:${link.z}:${link.text}`;
+      sprite.userData.community = link.community;
+      sprite.renderOrder = 3;
       group.add(sprite);
     }
-  }, [showLabels, labelEpoch, graph, palette]);
+  }, [showLabels, labelEpoch, graph, palette, graphTheme]);
+
+  useEffect(() => {
+    showLabelsRef.current = showLabels;
+  }, [showLabels]);
+
+  useEffect(() => {
+    if (clusterLabelGroupRef.current) {
+      clusterLabelGroupRef.current.visible = true;
+      for (const child of [...clusterLabelGroupRef.current.children]) {
+        if (child instanceof THREE.Sprite) child.visible = true;
+      }
+    }
+  }, [showLabels, labelEpoch]);
 
   // Follow the entity list selection without rebuilding the scene, so the
   // camera the row click just moved stays where it is.
@@ -586,12 +791,11 @@ export function Graph3DView({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
-    controls.autoRotate = autoRotateRef.current;
-    controls.autoRotateSpeed = 0.6;
+    controls.autoRotate = false;
     // Looking at another part of the scene was a right-drag away, which is
     // either impossible (trackpad) or undiscoverable, and left-drag is always
-    // orbit. Shift turns the same drag into a pan, and the toolbar's `Pan`
-    // button does it without a keyboard.
+    // orbit. Shift or Ctrl turns the same drag into a pan, and the toolbar's
+    // `Pan` button does it without a keyboard.
     controls.mouseButtons = {
       LEFT: THREE.MOUSE.ROTATE,
       MIDDLE: THREE.MOUSE.DOLLY,
@@ -604,7 +808,9 @@ export function Graph3DView({
     controlsRef.current = controls;
     const onPointerDownCapture = (event: PointerEvent) => {
       controls.mouseButtons.LEFT =
-        panModeRef.current || event.shiftKey ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
+        is3DPanPointer(panModeRef.current, event.shiftKey, event.ctrlKey, event.metaKey)
+          ? THREE.MOUSE.PAN
+          : THREE.MOUSE.ROTATE;
     };
     renderer.domElement.addEventListener('pointerdown', onPointerDownCapture, true);
 
@@ -624,6 +830,17 @@ export function Graph3DView({
      * Just under 1 keeps the outline of the outermost bubble from being clipped.
      */
     const FRAME_FILL = 0.92;
+    /**
+     * Most of the viewport height one name may take.
+     *
+     * A name's world size is fixed when it is built, so entering a small bubble
+     * at the tour's fit distance multiplied it on screen until the text ran off
+     * the canvas and over the toolbar. Every name is capped against this share
+     * of the frustum instead, per frame.
+     */
+    const LABEL_SCREEN_SHARE = 0.15;
+    /** Scratch vector for that per-frame cap — no allocation inside the loop. */
+    const labelCapPoint = new THREE.Vector3();
     // Half the largest mark: a node's *centre* may not sit at the frame edge, or
     // its silhouette is cut in half (the 31-node campaign showed exactly that
     // before this was added).
@@ -653,6 +870,39 @@ export function Graph3DView({
         fill: FRAME_FILL,
         pad: markRadius,
       });
+    /**
+     * Distance at which a bubble of `radius` fills the frame.
+     *
+     * Auto-rotate used to dolly in by a fixed factor (half the framing
+     * distance), so every stage of the tour landed at the same depth: a bubble
+     * of a hundred nodes and one of three were both shown at ~2× the overview,
+     * and the quiet ones stayed a speck in the middle of an empty canvas. This
+     * solves the same projection `frameDistance` solves, for the bubble's own
+     * extent, so the cluster the camera enters takes the room it has.
+     */
+    const clusterFitDistance = (radius: number) => {
+      // The mark is drawn around the node's centre, so the frame has to hold
+      // half a mark past the outermost one.
+      // Floor the extent at a couple of marks so a one-node bubble is not blown
+      // up to fill the screen on its own, then add one mark of padding for the
+      // silhouette past the outermost node's centre and the bubble's plate,
+      // which sits a plate-height above the shell (framing the nodes alone cut
+      // the bubble's name off the top of the canvas).
+      const padded =
+        Math.max(radius, markRadius * 2.5) +
+        markRadius +
+        label3DWorldHeight(sphere.radius, nodes.length, 'cluster');
+      const halfVertical = (camera.fov * Math.PI) / 360;
+      const halfHorizontal = Math.atan(Math.tan(halfVertical) * Math.max(0.2, camera.aspect));
+      const half = Math.max(0.08, Math.min(halfVertical, halfHorizontal));
+      // `tan`, not `sin`: the frame's half-height at the target plane is
+      // `distance * tan(half)`, so a lateral offset `padded` covers
+      // `padded / (distance * tan(half))` of it. Solving that for `FRAME_FILL` is
+      // what makes the bubble actually land in the frame instead of in the
+      // middle third of it.
+      return padded / (Math.tan(half) * FRAME_FILL);
+    };
+
     const applyFrame = (distance: number) => {
       camera.position.copy(sphere.center).addScaledVector(EYE_DIRECTION, distance);
       controls.target.copy(sphere.center);
@@ -665,20 +915,55 @@ export function Graph3DView({
     // analyst has not touched the camera, a resize re-frames the scene; after
     // that it only corrects the aspect, so a deliberate zoom is never undone.
     let cameraMoved = false;
+    let manualCameraOverride = false;
+    let introductionComplete = false;
+    let manualOrbitPauseUntil = 0;
+    let autoOrbitElapsed = 0;
+    let lastAutoOrbitTime = performance.now();
+    let autoOrbitStageIndex = -1;
+    let autoZoomStageIndex = -1;
+    let autoOrbitFromDirection: THREE.Vector3 | null = null;
+    // One full overview turn is deliberately slow; the cluster-zoom stage keeps
+    // its own timing and does not inherit this slower introductory pace.
+    const introductionDurationSeconds = 60;
+    const initialPolarAngle = new THREE.Spherical().setFromVector3(EYE_DIRECTION).phi;
     const onControlsStart = () => {
       cameraMoved = true;
+      manualCameraOverride = true;
+      introductionComplete = true;
+      manualOrbitPauseUntil = performance.now() + 1400;
+      autoOrbitStageIndex = -1;
+      autoZoomStageIndex = -1;
+      autoOrbitFromDirection = null;
     };
     controls.addEventListener('start', onControlsStart);
-    const resetView = () => {
+    const resetView = (fromToolbar = false) => {
       applyFrame(frameDistance());
       cameraMoved = false;
+      if (fromToolbar) {
+        manualCameraOverride = true;
+        introductionComplete = true;
+      }
     };
-    resetViewRef.current = resetView;
+    resetViewRef.current = () => resetView(true);
+
+    const resetCameraSequence = () => {
+      manualCameraOverride = false;
+      introductionComplete = false;
+      autoOrbitElapsed = 0;
+      autoOrbitStageIndex = -1;
+      autoZoomStageIndex = -1;
+      autoOrbitFromDirection = null;
+      resetView(false);
+    };
+    cameraSequenceResetRef.current = resetCameraSequence;
 
     const remembered = cameraStateRef.current;
     if (remembered && remembered.graph === graph) {
       camera.position.copy(remembered.position);
       controls.target.copy(remembered.target);
+      manualCameraOverride = true;
+      introductionComplete = true;
       controls.minDistance = Math.max(0.4, sphere.radius * 0.004);
       controls.maxDistance = Math.max(
         sphere.radius * 4,
@@ -698,6 +983,8 @@ export function Graph3DView({
     // frame. The limits themselves are set by `applyFrame`.
     const zoomBy = (factor: number) => {
       cameraMoved = true;
+      manualCameraOverride = true;
+      introductionComplete = true;
       const offset = camera.position.clone().sub(controls.target);
       const distance = offset.length();
       if (distance === 0) return;
@@ -758,7 +1045,9 @@ export function Graph3DView({
         coords[index * 3] = position.x;
         coords[index * 3 + 1] = position.y;
         coords[index * 3 + 2] = position.z;
-        const color = new THREE.Color(colorFor(node.kind) || '#64748b');
+        const color = new THREE.Color(
+          nodeColorFor?.(node.kind, node.label) || colorFor(node.kind) || '#64748b'
+        );
         colors[index * 3] = color.r;
         colors[index * 3 + 1] = color.g;
         colors[index * 3 + 2] = color.b;
@@ -769,7 +1058,11 @@ export function Graph3DView({
       const meta = shapeFor?.(kind);
       const size = markWorldSize(kind, meta?.height, sphere.radius, nodeGap, nodes.length);
       const material = new THREE.PointsMaterial({
-        map: makeShapeTexture({ points: meta?.points, round: meta?.round }),
+        map: makeShapeTexture({
+          points: meta?.points,
+          round: meta?.round,
+          clock: meta?.clock,
+        }),
         size,
         // Cut the transparent border out of the depth buffer as well, or every
         // square sprite hides the marks behind it.
@@ -798,8 +1091,15 @@ export function Graph3DView({
     // Picking a link needs the object handle and its id order (two vertices per
     // edge), and the selected edge is drawn again in a bright colour because a
     // 1px line among hundreds cannot be "highlighted" by width.
-    let linkLines: THREE.LineSegments | null = null;
+    let linkLines: LineSegments2 | null = null;
     const linkFor = new Map<string, [THREE.Vector3, THREE.Vector3]>();
+    // Fat lines are sized in pixels, so every material needs the canvas size.
+    // The renderer is resized by the observer below; this list is what lets the
+    // same observer keep the drawn widths honest after Maximise or full screen.
+    const lineMaterials: LineMaterial[] = [];
+    const setResolution = (width: number, height: number) => {
+      for (const material of lineMaterials) material.resolution.set(width, height);
+    };
     if (links.length > 0) {
       const coords = new Float32Array(links.length * 6);
       const colors = new Float32Array(links.length * 6);
@@ -821,38 +1121,74 @@ export function Graph3DView({
         const targetKind = kindOf.get(edge.target);
         const entityKind = sourceKind === 'observation' ? targetKind : sourceKind;
         const color = new THREE.Color(
-          clusterColor.get(membership.get(edge.source) ?? '') ??
-            (edge.kind === 'CORRELATION'
-              ? palette.scoreLine
-              : colorFor(String(entityKind ?? '')) || '#64748b')
+          edge.kind === 'CORRELATION' || edge.kind === 'OBSERVATION'
+            ? edgeColorFor?.(
+                edge.kind,
+                edge.role,
+                String(entityKind ?? ''),
+                palette.scoreLine,
+              ) ??
+              (edge.kind === 'CORRELATION'
+                ? palette.scoreLine
+                : '#64748b')
+            : (clusterColor.get(membership.get(edge.source) ?? '') ??
+              (edgeColorFor?.(
+                edge.kind,
+                edge.role,
+                String(entityKind ?? ''),
+                palette.scoreLine,
+              ) ??
+              (colorFor(String(entityKind ?? '')) || '#64748b')))
         );
         colors.set([color.r, color.g, color.b, color.r, color.g, color.b], index * 6);
       });
-      const geometry = new THREE.BufferGeometry();
-      geometry.setAttribute('position', new THREE.BufferAttribute(coords, 3));
-      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-      linkLines = new THREE.LineSegments(
-        geometry,
-        new THREE.LineBasicMaterial({
-          vertexColors: true,
-          transparent: true,
-          opacity: palette.linkOpacity,
-        })
+      const geometry = new LineSegmentsGeometry();
+      geometry.setPositions(coords);
+      geometry.setColors(colors);
+      const material = new LineMaterial({
+        linewidth: LINK_WIDTH_PX,
+        vertexColors: true,
+        transparent: true,
+        opacity: palette.linkOpacity,
+        // The web must not write depth: a link crossing a node would otherwise
+        // punch a one-pixel hole in the sprite stacked on top of it.
+        depthWrite: false,
+      });
+      material.resolution.set(
+        container.clientWidth || 800,
+        container.clientHeight || 600
       );
+      lineMaterials.push(material);
+      linkLines = new LineSegments2(geometry, material);
       linkLines.userData.ids = links.map((edge) => edge.id);
       scene.add(linkLines);
     }
     // One object serves both link states: the selection is teal, the link under
     // the pointer is a light neutral, so "what I picked" and "what I am touching"
     // never look the same.
-    const edgeHighlight = new THREE.LineSegments(
-      new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
-      new THREE.LineBasicMaterial({ color: palette.selectionBorder, transparent: true, opacity: 1 })
+    const highlightMaterial = new LineMaterial({
+      color: palette.selectionBorder,
+      linewidth: LINK_HIGHLIGHT_PX,
+      transparent: true,
+      opacity: 1,
+      depthWrite: false,
+    });
+    highlightMaterial.resolution.set(
+      container.clientWidth || 800,
+      container.clientHeight || 600
+    );
+    lineMaterials.push(highlightMaterial);
+    const edgeHighlight = new LineSegments2(
+      new LineSegmentsGeometry().setPositions([0, 0, 0, 0, 0, 0]),
+      highlightMaterial
     );
     edgeHighlight.visible = false;
     edgeHighlight.renderOrder = 2;
     scene.add(edgeHighlight);
     let hoveredEdgeId: string | null = null;
+    // The link the highlight geometry currently holds. Endpoints never move, so
+    // the per-frame loop rewrites the geometry only when the marked link changes.
+    let paintedEdgeId: string | null = null;
 
     // ── bubble geometry, names and the legend ────────────────────────────────
     // Each community's centre and extent are needed three times (shell, label,
@@ -910,9 +1246,12 @@ export function Graph3DView({
       const direction = camera.position.clone().sub(controls.target);
       if (direction.lengthSq() === 0) direction.set(0.45, 0.35, 1);
       direction.normalize();
+      // The same fit the auto tour uses: a fixed multiple of the radius left a
+      // small bubble a speck while a wide one could end up further away than the
+      // overview, so Focus now lands the bubble in the frame it is given.
       const distance = Math.min(
         controls.maxDistance,
-        Math.max(controls.minDistance, Math.max(bubble.radius * 1.9, sphere.radius * 0.05))
+        Math.max(controls.minDistance, clusterFitDistance(bubble.radius))
       );
       controls.target.copy(bubble.centre);
       camera.position.copy(bubble.centre).add(direction.multiplyScalar(distance));
@@ -927,7 +1266,23 @@ export function Graph3DView({
     // switch: leaf names are plain text and a bubble is a plate, so the two
     // read as different things and the plate stays put.
     const clusterLabelGroup = new THREE.Group();
+    clusterLabelGroup.visible = true;
+    clusterLabelGroupRef.current = clusterLabelGroup;
     scene.add(clusterLabelGroup);
+    const clusterLabelCommunities = new Set(
+      bubbles.map((entry) => entry.community)
+    );
+    const clusterLabelHeight = label3DWorldHeight(sphere.radius, nodes.length, 'cluster');
+    clusterLabelGroup.userData.clusterCandidates = [...bubbles]
+      .filter((bubble) => clusterLabelCommunities.has(bubble.community))
+      .map((bubble) => ({
+        community: bubble.community,
+        x: bubble.centre.x,
+        y: bubble.centre.y,
+        z: bubble.centre.z,
+        radius: bubble.radius,
+      }));
+    clusterLabelGroup.userData.nodeCount = nodes.length;
     for (const bubble of bubbles) {
       // A faint halo marks the community shell without adding geometry per node.
       if (!bubble.isCollapsed && bubble.members.length >= 4) {
@@ -967,22 +1322,26 @@ export function Graph3DView({
 
       // The 2D pill truncates its title to 22 characters; using the same cut
       // here keeps the two views naming a bubble the same way.
+      if (!clusterLabelCommunities.has(bubble.community)) continue;
       const label = makeLabelSprite(
         shortLabel(bubble.title, 22),
         bubble.isCollapsed
           ? `${bubble.members.length} nodes · collapsed`
           : bubble.subtitle,
         bubble.color,
-        labelHeight,
+        clusterLabelHeight,
         palette
       );
       label.userData.community = bubble.community;
+      label.userData.labelKind = 'cluster';
+      label.renderOrder = 5;
+      label.userData.labelId = `cluster:${bubble.community}`;
       labelTargets.push(label);
       // Above the bubble, and nudged outward so the name sits on the side the
       // camera sees first rather than inside the sphere of nodes.
       label.position
         .copy(bubble.centre)
-        .add(new THREE.Vector3(0, bubble.radius + labelHeight * 0.8, 0));
+        .add(new THREE.Vector3(0, bubble.radius + clusterLabelHeight * 1.0, 0));
       clusterLabelGroup.add(label);
     }
 
@@ -1040,27 +1399,67 @@ export function Graph3DView({
     }
     labelDataRef.current = {
       group: labelGroup,
-      height: Math.max(10, Math.min(30, sphere.radius * 0.035)),
+      height: label3DWorldHeight(sphere.radius, nodes.length, 'leaf'),
+      edgeHeight: label3DWorldHeight(sphere.radius, nodes.length, 'edge'),
       positions,
-      nodes: nodes.map((node) => ({
-        id: node.id,
-        text: shortLabel(node.label, 26),
-        color: colorFor(node.kind) || '#94a3b8',
-        degree: nodeDegree.get(node.id) ?? 0,
-      })),
+      nodes: nodes.map((node) => {
+        const markSize = markWorldSize(
+          node.kind,
+          shapeFor?.(node.kind)?.height,
+          sphere.radius,
+          nodeGap,
+          nodes.length
+        );
+        return {
+          id: node.id,
+          text:
+            node.kind === 'time_window'
+              ? formatSearchWindowNodeLabel(node.earliest, node.latest)
+              : shortLabel(node.label, 26),
+          color: nodeColorFor?.(node.kind, node.label) || colorFor(node.kind) || '#94a3b8',
+          kind: node.kind,
+          degree: nodeDegree.get(node.id) ?? 0,
+          height: Math.max(4, Math.min(markSize * 0.82, label3DWorldHeight(sphere.radius, nodes.length, 'leaf'))),
+          community: membership.get(node.id) ?? 'h:isolated',
+        };
+      }),
       links: links.map((edge) => {
         const from = positions.get(edge.source)!;
         const to = positions.get(edge.target)!;
+        const midpoint = edge3DLabelPoint(from, to);
         return {
-          x: (from.x + to.x) / 2,
-          y: (from.y + to.y) / 2,
-          z: (from.z + to.z) / 2,
+          x: midpoint.x,
+          y: midpoint.y,
+          z: midpoint.z,
           text: shortLabel(edge.role ?? String(edge.weight ?? ''), 18),
           weight: Number(edge.weight ?? 1),
+          community: membership.get(edge.source) ?? 'h:isolated',
+          color: (() => {
+            const sourceKind = kindOf.get(edge.source);
+            const targetKind = kindOf.get(edge.target);
+            const entityKind = sourceKind === 'observation' ? targetKind : sourceKind;
+            if (edge.kind === 'CORRELATION' || edge.kind === 'OBSERVATION') {
+              return edgeColorFor?.(
+                edge.kind,
+                edge.role,
+                String(entityKind ?? ''),
+                palette.scoreLine,
+              ) ??
+                (edge.kind === 'CORRELATION' ? palette.scoreLine : '#64748b');
+            }
+            return (clusterColor.get(membership.get(edge.source) ?? '') ??
+              (edgeColorFor?.(
+                edge.kind,
+                edge.role,
+                String(entityKind ?? ''),
+                palette.scoreLine,
+              ) ??
+              (colorFor(String(entityKind ?? '')) || '#64748b')));
+          })(),
         };
       }),
     };
-    setLabelEpoch((value) => value + 1);
+    queueMicrotask(() => setLabelEpoch((value) => value + 1));
 
     clustersRef.current?.(
       bubbles
@@ -1087,13 +1486,18 @@ export function Graph3DView({
       pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
-      // A line has no thickness to hit: the threshold is in world units and has
-      // to grow with the scene, or a 900-node campaign is unclickable.
-      raycaster.params.Line!.threshold = Math.max(0.4, sphere.radius * 0.008);
+      // The fat-line raycast measures against the material's own width, which is
+      // the drawn hairline — a click would have to land on one pixel row. Widen
+      // it for the test only, then put it back before the next frame draws.
+      const material = linkLines.material as LineMaterial;
+      const drawnWidth = material.linewidth;
+      material.linewidth = LINK_HIGHLIGHT_PX * 3;
       const hit = raycaster.intersectObject(linkLines, false)[0];
-      if (!hit || hit.index === undefined) return null;
+      material.linewidth = drawnWidth;
+      const segment = hit?.faceIndex;
+      if (segment === undefined || segment === null) return null;
       const ids = linkLines.userData.ids as string[];
-      return ids[Math.floor(hit.index / 2)] ?? null;
+      return ids[segment] ?? null;
     };
 
     const pick = (event: PointerEvent) => {
@@ -1175,14 +1579,45 @@ export function Graph3DView({
       edgeSelectRef.current?.(null);
       selectRef.current?.(null);
     };
+    const openNodeDetails = (event: MouseEvent) => {
+      const node = pick(event as unknown as PointerEvent);
+      if (!node) return false;
+      edgeSelectRef.current?.(null);
+      selectRef.current?.(node);
+      openDetailsRef.current?.(node);
+      return true;
+    };
+    const onDoubleClick = (event: MouseEvent) => {
+      if (openNodeDetails(event)) event.preventDefault();
+    };
+    let rightPointerStart: { x: number; y: number } | null = null;
+    const onRightPointerDown = (event: PointerEvent) => {
+      rightPointerStart = event.button === 2
+        ? { x: event.clientX, y: event.clientY }
+        : null;
+    };
+    const onContextMenu = (event: MouseEvent) => {
+      const moved = rightPointerStart
+        ? Math.hypot(event.clientX - rightPointerStart.x, event.clientY - rightPointerStart.y)
+        : 0;
+      rightPointerStart = null;
+      if (moved > 6) return;
+      if (openNodeDetails(event)) event.preventDefault();
+    };
     renderer.domElement.addEventListener('pointermove', onPointerMove);
     renderer.domElement.addEventListener('pointerleave', onPointerLeave);
+    renderer.domElement.addEventListener('pointerdown', onRightPointerDown);
     renderer.domElement.addEventListener('click', onClick);
+    renderer.domElement.addEventListener('dblclick', onDoubleClick);
+    renderer.domElement.addEventListener('contextmenu', onContextMenu);
 
     const resize = () => {
       const width = container.clientWidth || 800;
       const height = container.clientHeight || 600;
       renderer.setSize(width, height);
+      // Fat lines are rasterised against the drawing buffer, so a resized canvas
+      // needs the new resolution or every link changes width on Maximise.
+      setResolution(width, height);
       camera.aspect = width / height;
       camera.updateProjectionMatrix();
       // A fit solved against the wrong aspect is the reason the campaign used to
@@ -1198,21 +1633,344 @@ export function Graph3DView({
     const animate = () => {
       frame = requestAnimationFrame(animate);
       controls.update();
+
+      if (autoRotateRef.current && performance.now() >= manualOrbitPauseUntil) {
+        const now = performance.now();
+        const delta = Math.min(0.05, (now - lastAutoOrbitTime) / 1000);
+        lastAutoOrbitTime = now;
+        autoOrbitElapsed += delta;
+
+        const offset = camera.position.clone().sub(controls.target);
+        const radius = offset.length();
+        if (radius > 0) {
+          const clusterCandidates = (clusterLabelGroupRef.current?.userData.clusterCandidates as
+            | Array<{ community: string; x: number; y: number; z: number; radius: number }>
+            | undefined) ?? [];
+          const orderedClusters = [...clusterCandidates].sort((a, b) =>
+            a.community.localeCompare(b.community)
+          );
+
+          if (orderedClusters.length > 0) {
+            if (autoRotateModeRef.current === 'clusterZoom') {
+              if (!manualCameraOverride && !introductionComplete) {
+                if (autoOrbitElapsed >= introductionDurationSeconds) {
+                  introductionComplete = true;
+                } else {
+                  controls.target.copy(sphere.center);
+                  const spherical = new THREE.Spherical().setFromVector3(offset);
+                  spherical.theta += delta * ((Math.PI * 2) / introductionDurationSeconds);
+                  spherical.phi = THREE.MathUtils.clamp(
+                    initialPolarAngle + Math.sin(autoOrbitElapsed * 0.18) * 0.08,
+                    0.35,
+                    Math.PI - 0.35
+                  );
+                  camera.position.copy(sphere.center).add(
+                    offset.setFromSpherical(spherical).setLength(frameDistance())
+                  );
+                }
+              }
+
+              if (!manualCameraOverride && introductionComplete) {
+                const clusterZoomElapsed = Math.max(0, autoOrbitElapsed - introductionDurationSeconds);
+                const stageDurationZoom = 30;
+                const zoomIndex = Math.floor(clusterZoomElapsed / stageDurationZoom) % orderedClusters.length;
+                if (zoomIndex !== autoZoomStageIndex) {
+                  autoOrbitFromDirection = offset.clone().normalize();
+                  autoZoomStageIndex = zoomIndex;
+                }
+                const zoomCluster = orderedClusters[zoomIndex];
+                const nextCluster = orderedClusters[(zoomIndex + 1) % orderedClusters.length];
+                const stagePhase = (clusterZoomElapsed % stageDurationZoom) / stageDurationZoom;
+
+                let zoomAmount = 0;
+                if (stagePhase < 0.18) {
+                  zoomAmount = THREE.MathUtils.smoothstep(stagePhase, 0, 0.18);
+                } else if (stagePhase < 0.68) {
+                  zoomAmount = 1;
+                } else {
+                  zoomAmount = 1 - THREE.MathUtils.smoothstep(stagePhase, 0.68, 1);
+                }
+
+                const clusterVector = new THREE.Vector3(zoomCluster.x, zoomCluster.y, zoomCluster.z)
+                  .sub(sphere.center);
+                const nextVector = new THREE.Vector3(nextCluster.x, nextCluster.y, nextCluster.z)
+                  .sub(sphere.center);
+                if (clusterVector.lengthSq() > 0.0001) {
+                  const clusterDirection = clusterVector.normalize().multiplyScalar(-1);
+                  const nextDirection = nextVector.lengthSq() > 0.0001
+                    ? nextVector.normalize().multiplyScalar(-1)
+                    : clusterDirection;
+                  const fromDirection = autoOrbitFromDirection ?? offset.clone().normalize();
+
+                  const enter = THREE.MathUtils.smoothstep(stagePhase, 0, 0.18);
+                  let trackedDirection = fromDirection.clone().lerp(clusterDirection, enter).normalize();
+                  if (stagePhase >= 0.68) {
+                    const leave = THREE.MathUtils.smoothstep(stagePhase, 0.68, 1);
+                    trackedDirection = clusterDirection.clone().lerp(nextDirection, leave).normalize();
+                  }
+
+                  const target = sphere.center.clone().lerp(
+                    new THREE.Vector3(zoomCluster.x, zoomCluster.y, zoomCluster.z),
+                    zoomAmount
+                  );
+                  const fullDistance = frameDistance();
+                  // Fit the bubble the stage is entering rather than dollying by
+                  // a constant. A floor keeps a one-node bubble from filling the
+                  // screen with a single mark. `maxDistance` still caps the far
+                  // end, so a wide bubble can never end up further than the
+                  // overview the stage came from.
+                  const zoomDistance = THREE.MathUtils.clamp(
+                    clusterFitDistance(zoomCluster.radius),
+                    Math.max(controls.minDistance, fullDistance * 0.06),
+                    fullDistance
+                  );
+                  const cameraDistance = THREE.MathUtils.lerp(fullDistance, zoomDistance, zoomAmount);
+
+                  const spherical = new THREE.Spherical().setFromVector3(trackedDirection);
+                  spherical.theta += delta * 0.012;
+                  spherical.phi = THREE.MathUtils.clamp(
+                    spherical.phi + Math.sin(clusterZoomElapsed * 0.08) * delta * 0.008,
+                    0.35,
+                    Math.PI - 0.35
+                  );
+                  const driftDirection = new THREE.Vector3().setFromSpherical(spherical).normalize();
+                  controls.target.copy(target);
+                  camera.position.copy(target).add(driftDirection.multiplyScalar(cameraDistance));
+                }
+              }
+
+              if (manualCameraOverride) {
+                const spherical = new THREE.Spherical().setFromVector3(offset);
+                spherical.theta += delta * 0.012;
+                spherical.phi = THREE.MathUtils.clamp(
+                  spherical.phi + Math.sin(autoOrbitElapsed * 0.08) * delta * 0.008,
+                  0.35,
+                  Math.PI - 0.35
+                );
+                camera.position.copy(controls.target).add(offset.setFromSpherical(spherical));
+              }
+            } else {
+              const stageDuration = 24;
+              const stageIndex = Math.floor(autoOrbitElapsed / stageDuration) % orderedClusters.length;
+              if (stageIndex !== autoOrbitStageIndex) {
+                autoOrbitFromDirection = offset.clone().normalize();
+                autoOrbitStageIndex = stageIndex;
+              }
+              const cluster = orderedClusters[stageIndex];
+              const clusterVector = new THREE.Vector3(cluster.x, cluster.y, cluster.z)
+                .sub(controls.target);
+              if (clusterVector.lengthSq() > 0.0001) {
+                const targetDirection = clusterVector.normalize().multiplyScalar(-1);
+                const fromDirection = autoOrbitFromDirection ?? offset.clone().normalize();
+                const stagePhase = (autoOrbitElapsed % stageDuration) / stageDuration;
+                const transition = THREE.MathUtils.smoothstep(stagePhase, 0.04, 0.42);
+                const trackedDirection = fromDirection.clone().lerp(targetDirection, transition).normalize();
+
+                // Never hold the camera on a fixed direction: once a cluster is
+                // brought forward, retain a tiny azimuth and polar drift around it.
+                const spherical = new THREE.Spherical().setFromVector3(trackedDirection);
+                spherical.theta += delta * 0.018;
+                spherical.phi = THREE.MathUtils.clamp(
+                  spherical.phi + Math.sin(autoOrbitElapsed * 0.10) * delta * 0.014,
+                  0.35,
+                  Math.PI - 0.35
+                );
+                camera.position.copy(controls.target).add(offset.setFromSpherical(spherical));
+              }
+            }
+          } else {
+            const spherical = new THREE.Spherical().setFromVector3(offset);
+            spherical.theta += delta * 0.035;
+            spherical.phi = THREE.MathUtils.clamp(
+              initialPolarAngle + Math.sin(autoOrbitElapsed * 0.10) * 0.20,
+              0.35,
+              Math.PI - 0.35
+            );
+            camera.position.copy(controls.target).add(offset.setFromSpherical(spherical));
+          }
+        }
+        controls.update();
+      } else {
+        lastAutoOrbitTime = performance.now();
+      }
+
+      // Cluster plates are a campaign-wide name layer: every cluster remains
+      // labelled while Labels is enabled. Node and edge names are a nearer,
+      // zoom-aware leaf layer and are sorted by actual camera distance.
+      const clusterGroup = clusterLabelGroupRef.current;
+      const leafGroup = labelDataRef.current?.group ?? null;
+      // Every name is depth-tested, so a node's own centre is also its own
+      // mark's exact depth — the mark would punch a hole in the middle of the
+      // name. Each leaf name is nudged toward the camera instead; the bias is a
+      // fraction of the view distance, far too small to lift a name over a node
+      // that is genuinely nearer.
+      if (leafGroup && labelDataRef.current) {
+        const nameData = labelDataRef.current;
+        const bias = Math.max(0.05, camera.position.distanceTo(controls.target) * 0.002);
+        for (const child of leafGroup.children) {
+          if (!(child instanceof THREE.Sprite)) continue;
+          if (child.userData.labelKind !== 'node') continue;
+          const point = nameData.positions.get(
+            String(child.userData.labelId ?? '').slice('node:'.length)
+          );
+          if (!point) continue;
+          const dx = camera.position.x - point.x;
+          const dy = camera.position.y - point.y;
+          const dz = camera.position.z - point.z;
+          const length = Math.hypot(dx, dy, dz) || 1;
+          child.position.set(
+            point.x + (dx / length) * bias,
+            point.y + (dy / length) * bias,
+            point.z + (dz / length) * bias
+          );
+        }
+      }
+      const clusterCount = clusterGroup
+        ? [...clusterGroup.children].filter((child) => child instanceof THREE.Sprite).length
+        : 0;
+      const nodeCount = Number(clusterGroup?.userData.nodeCount ?? 0);
+      const cameraDistance = camera.position.distanceTo(controls.target);
+      // Names stop growing once they are this share of the viewport tall, so a
+      // close frame shows a readable name instead of one that overflows the
+      // canvas. Applied before the collision pass below, which measures the
+      // rectangles these sprites actually cover.
+      const capLabelLayer = (group: THREE.Group | null) => {
+        if (!group) return;
+        for (const child of group.children) {
+          if (!(child instanceof THREE.Sprite)) continue;
+          const base = child.userData.labelSize as { width: number; height: number } | undefined;
+          if (!base) continue;
+          const capped = capLabelWorldSize(
+            base,
+            camera.position.distanceTo(child.getWorldPosition(labelCapPoint)),
+            camera.fov,
+            LABEL_SCREEN_SHARE
+          );
+          child.scale.set(capped.width, capped.height, 1);
+        }
+      };
+      capLabelLayer(leafGroup);
+      capLabelLayer(clusterGroup);
+      const zoomRatio = frameDistance() / Math.max(0.01, cameraDistance);
+      const policy = labelPolicyFor3DView({
+        autoRotate: autoRotateRef.current,
+        zoomRatio,
+        nodeCount,
+        clusterCount,
+      });
+
+      if (clusterGroup) {
+        clusterGroup.visible = true;
+        for (const child of [...clusterGroup.children]) {
+          if (!(child instanceof THREE.Sprite)) continue;
+          child.visible = true;
+        }
+      }
+      if (leafGroup) {
+        leafGroup.visible = showLabelsRef.current || leafGroup.children.length > 0;
+        if (showLabelsRef.current) {
+          for (const child of [...leafGroup.children]) {
+            if (child instanceof THREE.Sprite) child.visible = true;
+          }
+        } else {
+          const nodeCandidates = [...leafGroup.children]
+            .filter((child): child is THREE.Sprite =>
+              child instanceof THREE.Sprite && child.userData.labelKind === 'node'
+            )
+            .sort((a, b) =>
+              camera.position.distanceTo(a.getWorldPosition(new THREE.Vector3())) -
+              camera.position.distanceTo(b.getWorldPosition(new THREE.Vector3()))
+            );
+          const edgeCandidates = [...leafGroup.children]
+            .filter((child): child is THREE.Sprite =>
+              child instanceof THREE.Sprite && child.userData.labelKind === 'edge'
+            )
+            .sort((a, b) =>
+              camera.position.distanceTo(a.getWorldPosition(new THREE.Vector3())) -
+              camera.position.distanceTo(b.getWorldPosition(new THREE.Vector3()))
+            );
+
+          for (const [index, child] of nodeCandidates.entries()) {
+            child.visible = index < policy.leafLabelCount;
+          }
+          for (const [index, child] of edgeCandidates.entries()) {
+            child.visible = index < policy.edgeLabelCount;
+          }
+
+          if (nodeCount >= 40) {
+            const rects: Graph3DLabelRect[] = [];
+            const rectForSprite = (sprite: THREE.Sprite): Graph3DLabelRect | null => {
+              if (!sprite.visible) return null;
+              const world = sprite.getWorldPosition(new THREE.Vector3());
+              const projected = world.clone().project(camera);
+              if (projected.z < -1 || projected.z > 1) return null;
+              const width = container.clientWidth || renderer.domElement.clientWidth || 800;
+              const height = container.clientHeight || renderer.domElement.clientHeight || 600;
+              const x = (projected.x * 0.5 + 0.5) * width;
+              const y = (-projected.y * 0.5 + 0.5) * height;
+              const distance = camera.position.distanceTo(world);
+              const halfVertical = Math.tan((camera.fov * Math.PI) / 360);
+              const rectWidth = (sprite.scale.x / (distance * 2 * halfVertical * camera.aspect)) * width;
+              const rectHeight = (sprite.scale.y / (distance * 2 * halfVertical)) * height;
+              const kind = sprite.userData.labelKind as Graph3DLabelRect['kind'] | undefined;
+              const id = String(sprite.userData.labelId ?? '');
+              if (!kind || !id) return null;
+              return {
+                id,
+                kind,
+                community: String(sprite.userData.community ?? ''),
+                x,
+                y,
+                width: rectWidth,
+                height: rectHeight,
+                distance,
+              };
+            };
+
+            const allSprites = [
+              ...(clusterGroup?.children ?? []),
+              ...(leafGroup?.children ?? []),
+            ].filter((child): child is THREE.Sprite => child instanceof THREE.Sprite);
+            for (const sprite of allSprites) {
+              const rect = rectForSprite(sprite);
+              if (rect) rects.push(rect);
+            }
+            if (rects.length > 0) {
+              const visibleRects = resolve3DLabelRects(rects, 3);
+              for (const sprite of allSprites) {
+                const kind = String(sprite.userData.labelKind ?? '');
+                const id = String(sprite.userData.labelId ?? '');
+                if (kind !== 'cluster' && id) {
+                  sprite.visible = visibleRects.get(id) === true;
+                }
+              }
+            }
+          }
+        }
+      }
+
+
       // The selected link is re-drawn brighter. It follows the camera for free
       // because the endpoints are model positions, not screen pixels.
       const selected = selectedEdgeRef.current;
       const marked = selected ?? hoveredEdgeId;
       const pair = marked ? linkFor.get(marked) : undefined;
       if (pair) {
-        const attribute = edgeHighlight.geometry.getAttribute('position') as THREE.BufferAttribute;
-        attribute.setXYZ(0, pair[0].x, pair[0].y, pair[0].z);
-        attribute.setXYZ(1, pair[1].x, pair[1].y, pair[1].z);
-        attribute.needsUpdate = true;
-        (edgeHighlight.material as THREE.LineBasicMaterial).color.set(
-          selected ? palette.selectionBorder : palette.hover
-        );
+        if (marked !== paintedEdgeId) {
+          edgeHighlight.geometry.setPositions([
+            pair[0].x,
+            pair[0].y,
+            pair[0].z,
+            pair[1].x,
+            pair[1].y,
+            pair[1].z,
+          ]);
+          paintedEdgeId = marked;
+        }
+        highlightMaterial.color.set(selected ? palette.selectionBorder : palette.hover);
         edgeHighlight.visible = true;
       } else {
+        paintedEdgeId = null;
         edgeHighlight.visible = false;
       }
       renderer.render(scene, camera);
@@ -1225,7 +1983,10 @@ export function Graph3DView({
       renderer.domElement.removeEventListener('pointerdown', onPointerDownCapture, true);
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerleave', onPointerLeave);
+      renderer.domElement.removeEventListener('pointerdown', onRightPointerDown);
       renderer.domElement.removeEventListener('click', onClick);
+      renderer.domElement.removeEventListener('dblclick', onDoubleClick);
+      renderer.domElement.removeEventListener('contextmenu', onContextMenu);
       cameraStateRef.current = {
         graph,
         position: camera.position.clone(),
@@ -1236,8 +1997,10 @@ export function Graph3DView({
       controlsRef.current = null;
       resetViewRef.current = null;
       zoomByRef.current = null;
+      cameraSequenceResetRef.current = null;
       focusNodeRef.current = null;
       focusClusterRef.current = null;
+      clusterLabelGroupRef.current = null;
       if (labelDataRef.current) {
         for (const child of labelDataRef.current.group.children) {
           const material = (child as THREE.Sprite).material as THREE.SpriteMaterial;
@@ -1285,21 +2048,18 @@ export function Graph3DView({
 
   useEffect(() => {
     autoRotateRef.current = autoRotate;
-    if (controlsRef.current) controlsRef.current.autoRotate = autoRotate;
+    if (controlsRef.current) controlsRef.current.autoRotate = false;
+    if (autoRotate) cameraSequenceResetRef.current?.();
   }, [autoRotate]);
 
   useEffect(() => {
     panModeRef.current = panMode;
   }, [panMode]);
 
-  // Switching from 2D to 3D should give one slow reveal, not a carousel: the
-  // orbit runs for five seconds and stops so the scene can be read. Only the
-  // Auto-rotate button starts it again (and then it keeps running until the
-  // analyst stops it).
   useEffect(() => {
-    const timer = window.setTimeout(() => setAutoRotate(false), 5000);
-    return () => window.clearTimeout(timer);
-  }, []);
+    autoRotateModeRef.current = autoRotateMode;
+    cameraSequenceResetRef.current?.();
+  }, [autoRotateMode]);
 
   return (
     <div className="relative min-h-0 flex-1 bg-dark-80">
@@ -1322,7 +2082,7 @@ export function Graph3DView({
           counts at the bottom — the same place the 2D canvas puts them. Sharing
           the top row made a narrow canvas run the buttons through the words. */}
       <p className="pointer-events-none absolute bottom-2 left-3 text-[11px] text-gray-600">
-        drag to orbit · shift+drag or Pan to move · scroll to zoom · click a node or a link
+        drag to orbit · shift/Ctrl+drag or Pan to move · scroll to zoom · click a node or a link
         to inspect
       </p>
 
@@ -1331,7 +2091,9 @@ export function Graph3DView({
           type="button"
           onClick={onToggleLabels}
           aria-pressed={showLabels}
-          title="Show or hide names for nodes and links (up to 150 nodes and 120 links in 3D; the busiest ones win). Clicking a link opens the same inspector the 2D canvas opens."
+          title={showLabels
+            ? 'Force every cluster, node, and edge name to show; camera distance and overlap filtering are ignored.'
+            : 'Automatic mode: nearby nodes and links appear during orbit and zoom.'}
           className={
             showLabels
               ? 'rounded border border-teal-500/40 bg-teal-500/10 px-2 py-1 text-teal-200'
@@ -1344,7 +2106,7 @@ export function Graph3DView({
           type="button"
           onClick={() => setPanMode((value) => !value)}
           aria-pressed={panMode}
-          title="Left-drag moves the scene instead of orbiting it. Shift+drag does the same without the toggle."
+          title="Left-drag moves the scene instead of orbiting it. Shift/Ctrl+drag does the same without the toggle."
           className={
             panMode
               ? 'rounded border border-teal-500/40 bg-teal-500/10 px-2 py-1 text-teal-200'

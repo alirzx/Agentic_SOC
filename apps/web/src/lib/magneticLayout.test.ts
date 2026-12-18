@@ -15,9 +15,9 @@ const distance = (
 const linked: MagneticEdge[] = [{ source: 'host:a', target: 'user:b', weight: 6 }];
 
 const nodes = (): MagneticNode[] => [
-  { id: 'host:a', x: 0, y: 0 },
-  { id: 'user:b', x: 300, y: 0 },
-  { id: 'ip:1', x: 4, y: 0 },
+  { id: 'host:a', x: 0, y: 0, width: 100, height: 44 },
+  { id: 'user:b', x: 300, y: 0, width: 90, height: 50 },
+  { id: 'ip:1', x: 4, y: 0, width: 90, height: 36 },
 ];
 
 describe('applyMagnetism', () => {
@@ -32,41 +32,69 @@ describe('applyMagnetism', () => {
   it('keeps a strong link shorter than a weak one', () => {
     const strong = applyMagnetism(nodes(), [{ source: 'host:a', target: 'user:b', weight: 12 }], {
       iterations: 30,
-      targetLength: 200,
+      targetLength: 260,
     });
     const weak = applyMagnetism(nodes(), [{ source: 'host:a', target: 'user:b', weight: 0 }], {
       iterations: 30,
-      targetLength: 200,
+      targetLength: 260,
     });
     expect(distance(strong, 'host:a', 'user:b')).toBeLessThan(
       distance(weak, 'host:a', 'user:b')
     );
   });
 
-  it('pushes two unlinked leaves out of the padding', () => {
+  it('pushes two unlinked leaves out of the gap', () => {
     const after = applyMagnetism(
       [
-        { id: 'ip:1', x: 0, y: 0 },
-        { id: 'ip:2', x: 2, y: 0 },
+        { id: 'ip:1', x: 0, y: 0, width: 30, height: 30 },
+        { id: 'ip:2', x: 2, y: 0, width: 30, height: 30 },
       ],
       [],
-      { iterations: 20, padding: 20 }
+      { iterations: 20, gap: 20 }
     );
-    expect(distance(after, 'ip:1', 'ip:2')).toBeGreaterThan(10);
+    expect(distance(after, 'ip:1', 'ip:2')).toBeGreaterThan(30);
   });
 
-  it('leaves a linked pair alone even inside the padding', () => {
+  it('keeps two nodes apart by their outlines, not by a constant', () => {
+    const at = (width: number) =>
+      applyMagnetism(
+        [
+          { id: 'a', x: 0, y: 0, width, height: 40 },
+          { id: 'b', x: 2, y: 0, width, height: 40 },
+        ],
+        [],
+        { iterations: 30, gap: 10 }
+      );
+    const narrow = distance(at(20), 'a', 'b');
+    const wide = distance(at(160), 'a', 'b');
+    // Half of each node plus the gap: the wide pair must end up further apart.
+    expect(wide).toBeGreaterThan(narrow + 60);
+    expect(wide).toBeGreaterThanOrEqual(160 + 10 - 1);
+  });
+
+  it('does not let a linked pair be drawn inside each other', () => {
     const after = applyMagnetism(
       [
-        { id: 'host:a', x: 0, y: 0 },
-        { id: 'user:b', x: 2, y: 0 },
+        { id: 'host:a', x: 0, y: 0, width: 120, height: 50 },
+        { id: 'user:b', x: 2, y: 0, width: 120, height: 50 },
       ],
-      // Very weak link: the spring wants a long edge, but the point of this test
-      // is that adjacency suppresses repulsion entirely.
+      // The spring wants a long edge; repulsion still owns the overlap.
       [{ source: 'host:a', target: 'user:b', weight: 0 }],
-      { iterations: 1, padding: 20, attraction: 0, repulsion: 0.5 }
+      { iterations: 40, gap: 10, attraction: 0.1 }
     );
-    expect(distance(after, 'host:a', 'user:b')).toBe(2);
+    expect(distance(after, 'host:a', 'user:b')).toBeGreaterThan(60);
+  });
+
+  it('leaves a linked pair at rest length alone', () => {
+    const after = applyMagnetism(
+      [
+        { id: 'host:a', x: 0, y: 0, width: 40, height: 40 },
+        { id: 'user:b', x: 128, y: 0, width: 40, height: 40 },
+      ],
+      [{ source: 'host:a', target: 'user:b', weight: 0 }],
+      { iterations: 5, gap: 10, targetLength: 128 }
+    );
+    expect(distance(after, 'host:a', 'user:b')).toBeCloseTo(128, 1);
   });
 
   it('never moves a node further than the per-iteration cap', () => {
@@ -82,6 +110,19 @@ describe('applyMagnetism', () => {
     for (const node of nodes()) {
       expect(first.get(node.id)).toEqual(second.get(node.id));
     }
+  });
+
+  it('does not pull the strongest link inside its own outlines', () => {
+    // A host and the domain of the same name are the strongest pair in the
+    // graph; their rest length is far shorter than the two labels are wide.
+    const pair: MagneticNode[] = [
+      { id: 'host:a', x: 0, y: 0, width: 180, height: 60 },
+      { id: 'domain:a', x: 30, y: 0, width: 180, height: 60 },
+    ];
+    const after = applyMagnetism(pair, [{ source: 'host:a', target: 'domain:a', weight: 40 }], {
+      iterations: 40,
+    });
+    expect(distance(after, 'host:a', 'domain:a')).toBeGreaterThanOrEqual(180);
   });
 
   it('handles empty input', () => {

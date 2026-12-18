@@ -172,19 +172,21 @@ async def upsert_case_node(
 
     async with get_session() as s:
         await s.run(
-            "MERGE (c:Case {id: $id}) SET c += $props",
+            "MERGE (c:Case {id: $id, tenant_id: $tenant_id}) SET c += $props",
             id=case_id,
+            tenant_id=tenant_id,
             props=case_props,
         )
 
         for alert_id in alert_ids or []:
             await s.run(
                 """
-                MATCH (c:Case {id: $case_id})
-                MERGE (a:Alert {id: $alert_id})
+                MATCH (c:Case {id: $case_id, tenant_id: $tenant_id})
+                MERGE (a:Alert {id: $alert_id, tenant_id: $tenant_id})
                 MERGE (c)-[:CONTAINS_ALERT]->(a)
                 """,
                 case_id=case_id,
+                tenant_id=tenant_id,
                 alert_id=alert_id,
             )
 
@@ -281,10 +283,12 @@ async def _attack_path_fallback(case_id: str, tenant_id: str) -> dict[str, Any]:
         # Alerts
         r2 = await s.run(
             """
-            MATCH (c:Case {id: $id})-[:CONTAINS_ALERT]->(a:Alert)
+            MATCH (c:Case {id: $id, tenant_id: $tid})-[:CONTAINS_ALERT]->
+                  (a:Alert {tenant_id: $tid})
             RETURN a
             """,
             id=case_id,
+            tid=tenant_id,
         )
         alert_ids = []
         async for record in r2:
@@ -297,10 +301,12 @@ async def _attack_path_fallback(case_id: str, tenant_id: str) -> dict[str, Any]:
         for aid in alert_ids:
             r3 = await s.run(
                 """
-                MATCH (a:Alert {id: $aid})-[rel]->(n)
+                MATCH (a:Alert {id: $aid, tenant_id: $tid})-[rel]->(n)
+                WHERE n.tenant_id = $tid OR n.tenant_id IS NULL
                 RETURN n, type(rel) AS rel_type, labels(n)[0] AS label
                 """,
                 aid=aid,
+                tid=tenant_id,
             )
             async for record in r3:
                 n = dict(record["n"])

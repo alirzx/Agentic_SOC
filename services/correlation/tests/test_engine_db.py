@@ -35,19 +35,59 @@ import os
 import re
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 import pytest_asyncio
+from app.core.config import settings
 from app.normalizer.extract_keys import Key
+from app.normalizer.spl_schema import RuleSchema
+from app.scripts.reindex_observations import reindex_one_tenant
 from app.services import diagnostics
+from app.services.active_case_candidates import (
+    CaseCandidate,
+    find_active_case_candidates,
+)
+from app.services.candidates import CandidateSet
+from app.services.decision_log import record_correlation_decision
 from app.services.engine import CorrelationEngine
 from app.services.observations import Observation
+from app.services.reassessment_queue import (
+    claim_reassessments,
+    schedule_reassessments,
+    schedule_version_reassessments,
+)
+from app.services.rule_schema_resolver import RuleSchemaResolver
+
 
 #: Real tables the cloned schema and the engine's SQL depend on. The last two
 #: are optional for the write-path tests but let a full cycle run without its
 #: best-effort except branches (frequency rollup, role overrides).
+class _CandidateGraph:
+    enabled = True
+
+    def __init__(self) -> None:
+        self.projected: list[str] = []
+        self.reads = 0
+
+    async def upsert_observation(self, tenant_id: str, observation: Observation) -> bool:
+        del tenant_id
+        self.projected.append(observation.key)
+        return True
+
+    async def discover_candidates(
+        self,
+        tenant_id: str,
+        observation_keys: list[str],
+        *,
+        include_cross_cycle_pivots: bool,
+    ) -> CandidateSet:
+        del tenant_id, observation_keys, include_cross_cycle_pivots
+        self.reads += 1
+        return CandidateSet.empty()
+
+
 _CLONED_TABLES = (
     "alerts",
     "aisoc_cases",
@@ -55,6 +95,12 @@ _CLONED_TABLES = (
     "value_frequency",
     "correlation_rule_roles",
     "correlation_rule_resolution_audits",
+    "correlation_rule_catalog",
+    "correlation_observation_token_index",
+    "correlation_reassessment_queue",
+    "correlation_decisions",
+    "case_observation_members",
+    "case_dedup_witnesses",
 )
 
 
@@ -120,6 +166,8 @@ def observation(
     role: str = "credential_access:lsass",
     first_seen: datetime | None = None,
     last_seen: datetime | None = None,
+    time_quality: str = "first_event",
+    normalizer_version: str = "2.1.0",
     tokens: tuple[Key, ...] | None = None,
 ) -> Observation:
     keys = list(tokens) if tokens is not None else [Key("host", host, 2), Key("user", "administrator", 2)]
@@ -135,9 +183,59 @@ def observation(
         role=role,
         first_seen=first_seen or datetime(2026, 11, 11, 9, 0, tzinfo=UTC),
         last_seen=last_seen or datetime(2026, 11, 11, 9, 30, tzinfo=UTC),
-        time_quality="first_event",
-        normalizer_version="2.0.0",
+        time_quality=time_quality,
+        normalizer_version=normalizer_version,
     )
+
+
+@pytest.mark.asyncio
+async def test_runtime_rule_schema_persistence_upserts_typed_schema(db):
+    tenant = db["tenant"]
+    schema = RuleSchema(
+        rule_name="Tenant - Runtime Typed Rule - Rule",
+        output_fields=("dest", "process_name", "http_user_agent"),
+        field_kinds={
+            "dest": "host",
+            "process_name": "process_name",
+            "http_user_agent": "user_agent",
+        },
+        observation_shape="process_exec",
+        observation_key_columns=("dest", "process_name"),
+        key_columns_by_kind={
+            "host": ("dest",),
+            "process_name": ("process_name",),
+            "user_agent": ("http_user_agent",),
+        },
+        output_fields_known=True,
+        derived_from="spl",
+        source="runtime",
+        catalog_version="3",
+        schema_hash="b" * 64,
+        source_version="2.2.0",
+    )
+    resolver = RuleSchemaResolver(db["pool"], learning_enabled=True)
+
+    persisted = await resolver._persist(
+        schema,
+        {
+            "alert_id": str(uuid.uuid4()),
+            "security_domain": "endpoint",
+        },
+        tenant_id=str(tenant),
+    )
+
+    assert persisted is True
+    row = await db["admin"].fetchrow(
+        f'SELECT rule_name, field_kinds, observation_shape, catalog_version '
+        f'FROM "{db["schema"]}".correlation_rule_catalog '
+        "WHERE tenant_id = $1 AND rule_name = $2",
+        tenant,
+        schema.rule_name,
+    )
+    assert row is not None
+    assert json.loads(row["field_kinds"])["http_user_agent"] == "user_agent"
+    assert row["observation_shape"] == "process_exec"
+    assert row["catalog_version"] == "3"
 
 
 @pytest.mark.asyncio
@@ -154,6 +252,15 @@ async def test_observation_upsert_unions_alert_ids_across_cycles(db):
     tenant = db["tenant"]
     key = "entity|T1003.001|a1b2c3"
     cycle_one, cycle_two = uuid.uuid4(), uuid.uuid4()
+    await db["admin"].executemany(
+        f'INSERT INTO "{db["schema"]}".alerts '
+        "(id, tenant_id, title, severity, status, funnel_stage) "
+        "VALUES ($1, $2, $3, 'medium', 'new', 'triaged')",
+        [
+            (cycle_one, tenant, "first observation alert"),
+            (cycle_two, tenant, "second observation alert"),
+        ],
+    )
 
     first = observation(
         key,
@@ -200,6 +307,79 @@ async def test_observation_upsert_unions_alert_ids_across_cycles(db):
     assert sorted(after) == sorted({cycle_one, cycle_two}), "ARRAY(... SELECT DISTINCT ...) dedupes"
 
 
+@pytest.mark.asyncio
+async def test_observation_upsert_persists_typed_entity_artifacts(db):
+    engine = CorrelationEngine(db["pool"])
+    tenant = db["tenant"]
+    key = "entity|typed-artifacts"
+    row = observation(key, alert_ids=[uuid.uuid4()])
+    row.entity_artifacts = {
+        "user_agent": ["curl/8.1"],
+        "signature": ["ET TEST SIGNATURE"],
+        "cloud_resource": ["arn:aws:s3:::bucket"],
+    }
+
+    await engine._persist_observations(tenant, [row])
+
+    stored = await db["admin"].fetchval(
+        f'SELECT entity_artifacts FROM "{db["schema"]}".correlation_observations '
+        "WHERE tenant_id = $1 AND observation_key = $2",
+        tenant,
+        key,
+    )
+    parsed = json.loads(stored) if isinstance(stored, str) else stored
+    assert parsed == row.entity_artifacts
+
+
+@pytest.mark.asyncio
+async def test_observation_upsert_keeps_first_event_boundaries_over_fallback(db):
+    engine = CorrelationEngine(db["pool"])
+    tenant = db["tenant"]
+    key = "entity|T1003.001|quality-precedence"
+    fallback_id, confirmed_id = uuid.uuid4(), uuid.uuid4()
+    await db["admin"].executemany(
+        f'INSERT INTO "{db["schema"]}".alerts '
+        "(id, tenant_id, title, severity, status, funnel_stage) "
+        "VALUES ($1, $2, $3, 'medium', 'new', 'triaged')",
+        [
+            (fallback_id, tenant, "fallback-time alert"),
+            (confirmed_id, tenant, "confirmed-time alert"),
+        ],
+    )
+
+    fallback = observation(
+        key,
+        alert_ids=[fallback_id],
+        first_seen=datetime(2026, 11, 12, 12, tzinfo=UTC),
+        last_seen=datetime(2026, 11, 30, 20, tzinfo=UTC),
+        time_quality="alert_time_fallback",
+    )
+    confirmed = observation(
+        key,
+        alert_ids=[confirmed_id],
+        first_seen=datetime(2026, 11, 29, 10, tzinfo=UTC),
+        last_seen=datetime(2026, 11, 29, 11, tzinfo=UTC),
+        time_quality="first_event",
+    )
+
+    await engine._persist_observations(tenant, [fallback])
+    await engine._persist_observations(tenant, [confirmed])
+
+    row = await db["admin"].fetchrow(
+        'SELECT alert_ids, first_seen, last_seen, time_quality '
+        f'FROM "{db["schema"]}".correlation_observations '
+        "WHERE tenant_id = $1 AND observation_key = $2",
+        tenant,
+        key,
+    )
+
+    assert row is not None
+    assert set(row["alert_ids"]) == {fallback_id, confirmed_id}
+    assert row["time_quality"] == "first_event"
+    assert row["first_seen"] == confirmed.first_seen
+    assert row["last_seen"] == confirmed.last_seen
+
+
 def _tenant_domain_payload(index: int) -> dict[str, Any]:
     """An alert whose only shared value is the tenant's own domain.
 
@@ -210,6 +390,9 @@ def _tenant_domain_payload(index: int) -> dict[str, Any]:
 
     return {
         "rule_name": "ESCU - Suspicious File Write - Rule",
+        "rule": {
+            "spl": "| makeresults | table file_hash",
+        },
         "severity": "medium",
         "event_time_source": "first_event",
         "event_time": f"2026-11-12T10:{index:02d}:00+0330",
@@ -218,6 +401,376 @@ def _tenant_domain_payload(index: int) -> dict[str, Any]:
             "file_hash": hashlib.sha256(f"sample-{index}".encode()).hexdigest(),
         },
     }
+
+
+@pytest.mark.asyncio
+async def test_active_case_lookup_uses_token_and_membership_indexes(db):
+    tenant = db["tenant"]
+    case_id = uuid.uuid4()
+    anchor_alert = uuid.uuid4()
+    anchor = observation(
+        "active|case|anchor",
+        alert_ids=[anchor_alert],
+        first_seen=datetime(2026, 12, 12, 7, 0, tzinfo=UTC),
+        last_seen=datetime(2026, 12, 12, 7, 5, tzinfo=UTC),
+        tokens=(Key("host", "srv1", 2), Key("ip", "10.0.0.5", 3)),
+    )
+    engine = CorrelationEngine(db["pool"])
+    await db["admin"].execute(
+        f'INSERT INTO "{db["schema"]}".alerts '
+        "(id, tenant_id, title, severity, status, funnel_stage, llm_payload) "
+        "VALUES ($1, $2, $3, 'high', 'new', 'cased', '{}'::jsonb)",
+        anchor_alert,
+        tenant,
+        "active case anchor alert",
+    )
+    await db["admin"].execute(
+        f'INSERT INTO "{db["schema"]}".aisoc_cases '
+        "(id, tenant_id, title, status, alert_ids, created_by, merge_state) "
+        "VALUES ($1, $2, $3, 'new', $4::uuid[], 'correlation-engine', 'active')",
+        case_id,
+        tenant,
+        "active target",
+        [anchor_alert],
+    )
+    await engine._persist_observations(tenant, [anchor])
+    await db["admin"].execute(
+        f'INSERT INTO "{db["schema"]}".case_observation_members '
+        "(tenant_id, case_id, observation_key, alert_id) VALUES ($1, $2, $3, $4)",
+        tenant,
+        case_id,
+        anchor.key,
+        anchor_alert,
+    )
+    await db["admin"].executemany(
+        f'INSERT INTO "{db["schema"]}".correlation_observation_token_index '
+        "(tenant_id, token, observation_key, alert_count, first_seen, last_seen, normalizer_version) "
+        "VALUES ($1, $2, $3, 1, $4, $5, $6)",
+        [
+            (tenant, key.token, anchor.key, anchor.first_seen, anchor.last_seen, settings.normalizer_version)
+            for key in anchor.keys
+        ],
+    )
+
+    incoming = observation(
+        "new|active|candidate",
+        alert_ids=[uuid.uuid4()],
+        first_seen=datetime(2026, 12, 12, 8, 0, tzinfo=UTC),
+        last_seen=datetime(2026, 12, 12, 8, 5, tzinfo=UTC),
+        tokens=(Key("host", "srv1", 2), Key("ip", "10.0.0.5", 3)),
+    )
+    candidates = await find_active_case_candidates(
+        db["pool"],
+        tenant,
+        incoming,
+        max_candidates=10,
+        max_anchors_per_case=10,
+    )
+
+    assert candidates
+    assert candidates[0].case_id == case_id
+    assert candidates[0].score >= settings.theta
+    assert "ip:10.0.0.5" in candidates[0].shared_tokens
+
+
+@pytest.mark.asyncio
+async def test_decision_log_persists_active_case_candidate(db):
+    tenant = db["tenant"]
+    alert_id = uuid.uuid4()
+    case_id = uuid.uuid4()
+    await db["admin"].execute(
+        f'INSERT INTO "{db["schema"]}".alerts '
+        "(id, tenant_id, title, severity, status, funnel_stage, llm_payload) "
+        "VALUES ($1, $2, $3, 'high', 'new', 'triaged', '{}'::jsonb)",
+        alert_id,
+        tenant,
+        "decision log alert",
+    )
+    candidate = CaseCandidate(
+        case_id=case_id,
+        score=5,
+        l1=4,
+        l2=1,
+        l3=0,
+        shared_tokens=("host:srv1", "ip:10.0.0.5"),
+        evidence_groups=("host", "ip"),
+        anchor_observation_keys=("anchor",),
+        age_seconds=60,
+        veto=None,
+    )
+
+    success = await record_correlation_decision(
+        db["pool"],
+        tenant_id=tenant,
+        alert_id=alert_id,
+        observation_key="new-observation",
+        lane="active_case",
+        mode="shadow",
+        decision="candidate",
+        tier="weak",
+        candidates=[candidate],
+        winner=candidate,
+        reason_code="candidate_weak",
+        event_time_source="row_first_time",
+        normalizer_version=settings.normalizer_version,
+        catalog_version="2026-12-12",
+        evidence_fingerprint="f" * 64,
+        worker_id="test-worker",
+    )
+
+    assert success is True
+    stored = await db["admin"].fetchrow(
+        f'SELECT alert_id, target_case_id, score, reason_code '
+        f'FROM "{db["schema"]}".correlation_decisions WHERE tenant_id = $1',
+        tenant,
+    )
+    assert stored["alert_id"] == alert_id
+    assert stored["target_case_id"] == case_id
+    assert stored["score"] == 5
+    assert stored["reason_code"] == "candidate_weak"
+
+
+@pytest.mark.asyncio
+async def test_unlimited_reassessment_queues_old_no_case_by_token(db):
+    tenant = db["tenant"]
+    old_alert = uuid.uuid4()
+    old_observation = observation(
+        "old|no-case|token-match",
+        alert_ids=[old_alert],
+        first_seen=datetime(2025, 1, 1, 8, 0, tzinfo=UTC),
+        last_seen=datetime(2025, 1, 1, 8, 5, tzinfo=UTC),
+        tokens=(Key("host", "srv-old", 2), Key("ip", "10.20.30.40", 3)),
+    )
+    engine = CorrelationEngine(db["pool"])
+    await db["admin"].execute(
+        f'INSERT INTO "{db["schema"]}".alerts '
+        "(id, tenant_id, title, severity, status, disposition, funnel_stage, llm_payload, correlation_state) "
+        "VALUES ($1, $2, $3, 'critical', 'new', 'true_positive', 'triaged', '{}'::jsonb, 'no_case')",
+        old_alert,
+        tenant,
+        "old retained no_case",
+    )
+    await engine._persist_observations(tenant, [old_observation])
+    await db["admin"].execute(
+        f'INSERT INTO "{db["schema"]}".correlation_observation_token_index '
+        "(tenant_id, token, observation_key, alert_count, first_seen, last_seen, normalizer_version) "
+        "VALUES ($1, 'ip:10.20.30.40', $2, 1, $3, $4, $5)",
+        tenant,
+        old_observation.key,
+        old_observation.first_seen,
+        old_observation.last_seen,
+        settings.normalizer_version,
+    )
+
+    trigger = observation(
+        "new|trigger|token-match",
+        alert_ids=[uuid.uuid4()],
+        first_seen=datetime(2026, 12, 12, 8, 0, tzinfo=UTC),
+        last_seen=datetime(2026, 12, 12, 8, 5, tzinfo=UTC),
+        tokens=(Key("ip", "10.20.30.40", 3), Key("hash", "abc123", 3)),
+    )
+    scheduled = await schedule_reassessments(
+        db["pool"],
+        tenant,
+        trigger,
+        normalizer_version=settings.normalizer_version,
+        max_candidates=25,
+        triage_grace_seconds=1800,
+    )
+    claimed = await claim_reassessments(
+        db["pool"],
+        tenant,
+        owner="test-worker",
+        limit=10,
+        claim_ttl_minutes=15,
+        triage_grace_seconds=1800,
+    )
+
+    assert scheduled == 1
+    assert [item.alert_id for item in claimed] == [old_alert]
+    assert claimed[0].trigger_observation_key == trigger.key
+
+
+@pytest.mark.asyncio
+async def test_run_once_shadow_backfills_and_reviews_without_mutating_case(db, monkeypatch):
+    monkeypatch.setattr(settings, "streaming_correlation_mode", "shadow")
+    tenant = db["tenant"]
+    alert_id = uuid.uuid4()
+    await db["admin"].execute(
+        f'INSERT INTO "{db["schema"]}".alerts '
+        "(id, tenant_id, title, severity, status, disposition, funnel_stage, llm_payload, "
+        "correlation_state, correlation_evidence_version) "
+        "VALUES ($1, $2, $3, 'high', 'new', 'needs_review', 'triaged', $4::jsonb, 'no_case', '2.4.0')",
+        alert_id,
+        tenant,
+        "shadow review alert",
+        json.dumps(_tenant_domain_payload(9)),
+    )
+
+    result = await CorrelationEngine(db["pool"]).run_once(tenant)
+
+    alert = await db["admin"].fetchrow(
+        f'SELECT case_id, correlation_state, correlation_evidence_version '
+        f'FROM "{db["schema"]}".alerts WHERE id = $1',
+        alert_id,
+    )
+    decisions = await db["admin"].fetchval(
+        f'SELECT count(*) FROM "{db["schema"]}".correlation_decisions '
+        "WHERE tenant_id = $1 AND alert_id = $2",
+        tenant,
+        alert_id,
+    )
+    assert alert["case_id"] is None
+    assert alert["correlation_state"] == "no_case"
+    assert alert["correlation_evidence_version"] == settings.normalizer_version
+    assert decisions == 1
+    assert result.errors == 0
+    assert any(note.startswith("observation_backfilled=1") for note in result.notes)
+
+
+@pytest.mark.asyncio
+async def test_version_mismatch_schedules_retained_no_case_once(db):
+    tenant = db["tenant"]
+    alert_id = uuid.uuid4()
+    old = observation(
+        "old|version|mismatch",
+        alert_ids=[alert_id],
+        tokens=(Key("host", "legacy-host", 2),),
+    )
+    await db["admin"].execute(
+        f'INSERT INTO "{db["schema"]}".alerts '
+        "(id, tenant_id, title, severity, status, disposition, funnel_stage, llm_payload, "
+        "correlation_state, correlation_evidence_version) "
+        "VALUES ($1, $2, $3, 'high', 'new', 'needs_review', 'triaged', '{}'::jsonb, 'no_case', '2.4.0')",
+        alert_id,
+        tenant,
+        "stale version no_case",
+    )
+    await CorrelationEngine(db["pool"])._persist_observations(tenant, [old])
+
+    first = await schedule_version_reassessments(
+        db["pool"],
+        tenant,
+        normalizer_version=settings.normalizer_version,
+        max_candidates=25,
+        triage_grace_seconds=1800,
+    )
+    second = await schedule_version_reassessments(
+        db["pool"],
+        tenant,
+        normalizer_version=settings.normalizer_version,
+        max_candidates=25,
+        triage_grace_seconds=1800,
+    )
+    queued = await db["admin"].fetchrow(
+        f'SELECT alert_id, state FROM "{db["schema"]}".correlation_reassessment_queue '
+        "WHERE tenant_id = $1",
+        tenant,
+    )
+
+    assert first == 1
+    assert second == 1
+    assert queued["alert_id"] == alert_id
+    assert queued["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_backfill_observes_missing_retained_alerts(db):
+    tenant = db["tenant"]
+    schema = db["schema"]
+    alert_id = uuid.uuid4()
+    await db["admin"].execute(
+        f'INSERT INTO "{schema}".alerts '
+        "(id, tenant_id, title, severity, status, funnel_stage, llm_payload, correlation_state) "
+        "VALUES ($1, $2, $3, 'medium', 'new', 'triaged', $4::jsonb, 'no_case')",
+        alert_id,
+        tenant,
+        "retained no_case alert",
+        json.dumps(_tenant_domain_payload(4)),
+    )
+
+    covered = await CorrelationEngine(db["pool"])._backfill_missing_observations(
+        tenant, limit=25
+    )
+
+    assert covered == 1
+    state = await db["admin"].fetchval(
+        f'SELECT correlation_state FROM "{schema}".alerts WHERE id = $1', alert_id
+    )
+    assert state == "no_case"
+    ledger = await db["admin"].fetchval(
+        f'SELECT count(*) FROM "{schema}".correlation_observations '
+        "WHERE tenant_id = $1 AND $2 = ANY(alert_ids)",
+        tenant,
+        alert_id,
+    )
+    assert ledger == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "expected_reads"), (("off", 0), ("shadow", 1)))
+async def test_neo4j_candidate_mode_only_reads_in_shadow(db, monkeypatch, mode, expected_reads):
+    monkeypatch.setattr(settings, "neo4j_candidate_mode", mode)
+    tenant = db["tenant"]
+    schema = db["schema"]
+    await db["admin"].execute(
+        f'INSERT INTO "{schema}".alerts '
+        "(tenant_id, title, severity, status, funnel_stage, llm_payload) "
+        "VALUES ($1, $2, 'medium', 'new', 'ingested', $3::jsonb)",
+        tenant,
+        "candidate mode alert",
+        json.dumps(_tenant_domain_payload(1)),
+    )
+    graph = _CandidateGraph()
+    engine = CorrelationEngine(db["pool"], graph=graph)
+
+    result = await engine.run_once(tenant)
+
+    assert result.candidate_mode == mode
+    assert graph.reads == expected_reads
+    assert result.components == 0
+    assert result.cases_created == 0
+
+
+@pytest.mark.asyncio
+async def test_reindex_replaces_stale_observation_only_after_alert_coverage(db):
+    tenant = db["tenant"]
+    schema = db["schema"]
+    alert_id = uuid.uuid4()
+    stale_key = "stale|observation|quality"
+    payload = _tenant_domain_payload(1)
+
+    await db["admin"].execute(
+        f'INSERT INTO "{schema}".alerts '
+        "(id, tenant_id, title, severity, status, funnel_stage, llm_payload) "
+        "VALUES ($1, $2, $3, 'medium', 'new', 'ingested', $4::jsonb)",
+        alert_id,
+        tenant,
+        "stale observation payload",
+        json.dumps(payload),
+    )
+    await db["admin"].execute(
+        f'INSERT INTO "{schema}".correlation_observations '
+        "(tenant_id, observation_key, alert_ids, time_quality, normalizer_version) "
+        "VALUES ($1, $2, $3::uuid[], 'alert_time_fallback', '1.0.0')",
+        tenant,
+        stale_key,
+        [alert_id],
+    )
+
+    result = await reindex_one_tenant(db["pool"], tenant)
+
+    rows = await db["admin"].fetch(
+        f'SELECT observation_key, alert_ids, normalizer_version '
+        f'FROM "{schema}".correlation_observations WHERE tenant_id = $1',
+        tenant,
+    )
+    assert result["covered_alerts"] == 1
+    assert result["deleted_stale_rows"] >= 1
+    assert stale_key not in {row["observation_key"] for row in rows}
+    covering = [row for row in rows if alert_id in row["alert_ids"]]
+    assert covering
+    assert all(row["normalizer_version"] == settings.normalizer_version for row in covering)
 
 
 @pytest.mark.asyncio
@@ -392,10 +945,11 @@ async def test_case_link_reconcile_rebuilds_case_membership_from_ownership(db):
     )
     await db["admin"].execute(
         f'INSERT INTO "{schema}".alerts '
-        "(id, tenant_id, title, severity, status, funnel_stage, tags) "
-        "VALUES ($1, $2, 'dedup loser', 'high', 'new', 'ingested', '[]'::jsonb)",
+        "(id, tenant_id, title, severity, status, funnel_stage, correlation_state, canonical_alert_id, tags) "
+        "VALUES ($1, $2, 'dedup loser', 'high', 'new', 'deduplicated', NULL, $3, '[]'::jsonb)",
         dedup_loser,
         tenant,
+        new_member,
     )
 
     await engine._link_case(
@@ -432,7 +986,17 @@ async def test_case_link_reconcile_rebuilds_case_membership_from_ownership(db):
         f'SELECT case_id, correlation_state FROM "{schema}".alerts WHERE id = $1', dedup_loser
     )
     assert loser["case_id"] is None, "a soft-dedup loser is consumed, never a case member"
-    assert loser["correlation_state"] == "deduplicated_into_case"
+    assert loser["correlation_state"] is None
+
+    witness = await db["admin"].fetchrow(
+        f'SELECT case_id, alert_id, canonical_alert_id FROM "{schema}".case_dedup_witnesses '
+        "WHERE tenant_id = $1 AND alert_id = $2",
+        tenant,
+        dedup_loser,
+    )
+    assert witness is not None, "dedup loser is linked to the Case as a witness"
+    assert witness["case_id"] == case_id
+    assert witness["canonical_alert_id"] == new_member
 
     # The member linked earlier keeps its own state: reconcile only rewrites the
     # cache row, it does not re-stamp every member (and must not erase them).
@@ -470,6 +1034,8 @@ async def test_claim_never_resurrects_consumed_or_terminal_alerts(db):
     stale_in_flight = uuid.uuid4()
     fresh_in_flight = uuid.uuid4()
     untouched = uuid.uuid4()
+    no_case_owner_stale = uuid.uuid4()
+    no_case_owner_released = uuid.uuid4()
 
     # (id, funnel_stage, owner, correlation_state, claimed_minutes_ago)
     rows: list[tuple[uuid.UUID, str, str | None, str | None, int | None]] = [
@@ -479,6 +1045,8 @@ async def test_claim_never_resurrects_consumed_or_terminal_alerts(db):
         (stale_in_flight, "triaged", "graph_engine", "claimed", 240),
         (fresh_in_flight, "triaged", "graph_engine", "claimed", 5),
         (untouched, "ingested", None, None, None),
+        (no_case_owner_stale, "triaged", "graph_engine", "no_case", 240),
+        (no_case_owner_released, "triaged", None, "no_case", None),
     ]
 
     for alert_id, stage, owner, state, minutes in rows:
@@ -508,6 +1076,8 @@ async def test_claim_never_resurrects_consumed_or_terminal_alerts(db):
     assert cased_without_case_id not in claimed, "a terminal state must never be re-claimed"
     assert dedup_never_claimed not in claimed, "a dedup loser is skipped before it is ever owned"
     assert fresh_in_flight not in claimed, "the TTL only retries claims that expired"
+    assert no_case_owner_stale not in claimed, "terminal no_case with stale ownership is never reclaimed"
+    assert no_case_owner_released not in claimed, "terminal no_case never becomes new work"
 
     states = {
         row["id"]: (row["funnel_stage"], row["correlation_owner"], row["correlation_state"])
@@ -527,3 +1097,62 @@ async def test_claim_never_resurrects_consumed_or_terminal_alerts(db):
     # And the two it accepted are stamped as claimed/owned.
     assert states[stale_in_flight][2] == "claimed"
     assert states[untouched][1:] == ("graph_engine", "claimed")
+    assert states[no_case_owner_stale][1:] == ("graph_engine", "no_case")
+    assert states[no_case_owner_released][1:] == (None, "no_case")
+
+
+@pytest.mark.asyncio
+async def test_claim_waits_for_untriaged_alerts_and_falls_back_after_grace(db):
+    engine = CorrelationEngine(db["pool"])
+    tenant = db["tenant"]
+    schema = db["schema"]
+
+    young_untriaged = uuid.uuid4()
+    old_untriaged = uuid.uuid4()
+    young_true_positive = uuid.uuid4()
+    young_false_positive = uuid.uuid4()
+    young_benign = uuid.uuid4()
+    young_benign_true_positive = uuid.uuid4()
+
+    now = datetime.now(UTC)
+    rows = (
+        (young_untriaged, None, now - timedelta(minutes=5)),
+        (old_untriaged, None, now - timedelta(minutes=31)),
+        (young_true_positive, "true_positive", now - timedelta(minutes=5)),
+        (young_false_positive, "false_positive", now - timedelta(minutes=5)),
+        (young_benign, "benign", now - timedelta(minutes=5)),
+        (young_benign_true_positive, "benign_true_positive", now - timedelta(minutes=5)),
+    )
+
+    for alert_id, disposition, created_at in rows:
+        await db["admin"].execute(
+            f'INSERT INTO "{schema}".alerts '
+            "(id, tenant_id, title, severity, status, funnel_stage, disposition, "
+            " llm_payload, created_at) "
+            "VALUES ($1, $2, $3, 'medium', 'new', 'ingested', $4, $5::jsonb, $6)",
+            alert_id,
+            tenant,
+            f"{disposition or 'untriaged'} alert",
+            disposition,
+            json.dumps(_tenant_domain_payload(1)),
+            created_at,
+        )
+
+    claimed = set(await engine._claim(tenant, 100))
+
+    assert young_untriaged not in claimed
+    assert old_untriaged in claimed
+    assert young_true_positive in claimed
+    assert young_false_positive not in claimed
+    assert young_benign not in claimed
+    assert young_benign_true_positive not in claimed
+
+    context = await engine._load_context(tenant)
+    context_ids = {str(row["id"]) for row in context}
+
+    assert str(young_untriaged) not in context_ids
+    assert str(old_untriaged) in context_ids
+    assert str(young_true_positive) in context_ids
+    assert str(young_false_positive) not in context_ids
+    assert str(young_benign) not in context_ids
+    assert str(young_benign_true_positive) not in context_ids

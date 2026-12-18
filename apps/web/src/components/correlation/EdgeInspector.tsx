@@ -149,7 +149,7 @@ export function EdgeInspector({
   })();
 
   return (
-    <div className="max-h-[280px] overflow-y-auto border-t border-[#374151]/60 bg-dark-70 px-5 py-3">
+    <div className="h-[23vh] overflow-y-auto border-t border-[#374151]/60 bg-dark-70 px-5 py-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
         <span
           className={clsx(

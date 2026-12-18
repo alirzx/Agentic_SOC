@@ -93,6 +93,8 @@ class AlertResponse(BaseModel):
     connector_id: uuid.UUID | None = None
     connector_name: str | None = None
     source: str | None = None
+    rule_name: str | None = None
+    rule_title: str | None = None
     ai_score: float | None
     ai_summary: str | None
     ai_recommendations: list
@@ -159,10 +161,15 @@ def _to_alert_response(
     names = connector_names or {}
     connector_name = names.get(alert.connector_id) if alert.connector_id else None
     payload = AlertResponse.model_validate(alert)
+    llm_payload = alert.llm_payload if isinstance(alert.llm_payload, dict) else {}
+    rule_payload = llm_payload.get("rule") if isinstance(llm_payload.get("rule"), dict) else {}
+    rule_title = rule_payload.get("title") or rule_payload.get("title_template")
     return payload.model_copy(
         update={
             "connector_id": alert.connector_id,
             "connector_name": connector_name,
+            "rule_name": alert.rule_name,
+            "rule_title": str(rule_title).strip() if rule_title else None,
             "source": _alert_source_label(
                 connector_name=connector_name,
                 connector_type=alert.connector_type,
@@ -258,12 +265,29 @@ class AlertSnoozeRequest(BaseModel):
     reason: str | None = None
 
 
+class AlertFacet(BaseModel):
+    value: str
+    label: str
+    count: int
+    triage_waiting: int = 0
+    true_positive: int = 0
+    false_positive: int = 0
+    benign: int = 0
+    escalate: int = 0
+
+
+class AlertFacets(BaseModel):
+    rule_names: list[AlertFacet] = []
+    connectors: list[AlertFacet] = []
+
+
 class AlertListResponse(BaseModel):
     items: list[AlertResponse]
     total: int
     page: int
     page_size: int
     pages: int
+    facets: AlertFacets = AlertFacets()
 
     @computed_field
     @property
@@ -754,7 +778,7 @@ async def list_alerts(
     current_user: Annotated[AuthUser, Depends(require_permission("alerts:read"))],
     db: TenantDBSession,
     page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=25, ge=1, le=200),
+    page_size: int = Query(default=25, ge=1, le=500),
     severity: str | None = Query(default=None),
     status: str | None = Query(default=None),
     category: str | None = Query(default=None),
@@ -764,8 +788,16 @@ async def list_alerts(
     confidence_label: str | None = Query(default=None),
     funnel_stage: str | None = Query(default=None),
     disposition: str | None = Query(default=None),
+    case_state: Literal["uncased"] | None = None,
+    rule_names: list[str] | None = Query(default=None),
+    connector_ids: list[uuid.UUID] | None = Query(default=None),
+    include_facets: bool = False,
 ) -> AlertListResponse:
     """List alerts for the current tenant with filtering and pagination.
+
+    `case_state=uncased` restricts the result to canonical alerts that are not
+    owned by a case. Manual case creation uses this bounded, server-side view so
+    the picker never receives deduplicated or already-owned evidence.
 
     `min_confidence` / `confidence_label` let the queue workbench (PR-5) and
     /alerts page filter on the fusion-emitted confidence signal (W3). Alerts
@@ -794,8 +826,14 @@ async def list_alerts(
     if search:
         needle = search.strip()
         if needle:
-            escaped = _escape_like(needle)
-            filters.append(Alert.title.ilike(f"%{escaped}%", escape="\\"))
+            escaped = f"%{_escape_like(needle)}%"
+            filters.append(
+                or_(
+                    Alert.title.ilike(escaped, escape="\\"),
+                    Alert.rule_name.ilike(escaped, escape="\\"),
+                    cast(Alert.llm_payload, String).ilike(escaped, escape="\\"),
+                )
+            )
     if min_confidence is not None:
         filters.append(Alert.confidence >= min_confidence)
     if confidence_label is not None:
@@ -819,7 +857,39 @@ async def list_alerts(
         # Default workbench: never surface soft-deduped copies.
         filters.append(Alert.funnel_stage.is_distinct_from(DEDUPLICATED))
     if disposition is not None:
-        filters.append(Alert.disposition == disposition.strip().lower())
+        disposition_value = disposition.strip().lower()
+        if disposition_value == "waiting":
+            filters.append(
+                or_(
+                    Alert.disposition.is_(None),
+                    func.btrim(Alert.disposition) == "",
+                )
+            )
+        else:
+            filters.append(Alert.disposition == disposition_value)
+    if case_state == "uncased":
+        filters.extend(
+            (
+                Alert.case_id.is_(None),
+                Alert.canonical_alert_id.is_(None),
+                Alert.funnel_stage.is_distinct_from(DEDUPLICATED),
+            )
+        )
+
+    raw_rule_names = rule_names if isinstance(rule_names, list) else []
+    raw_connector_ids = connector_ids if isinstance(connector_ids, list) else []
+    selected_rules = [name.strip() for name in raw_rule_names if name.strip()]
+    selected_connectors = list(raw_connector_ids)
+    rule_facet_filters = list(filters)
+    connector_facet_filters = list(filters)
+    if selected_rules:
+        rule_filter = Alert.rule_name.in_(selected_rules)
+        filters.append(rule_filter)
+        connector_facet_filters.append(rule_filter)
+    if selected_connectors:
+        connector_filter = Alert.connector_id.in_(selected_connectors)
+        filters.append(connector_filter)
+        rule_facet_filters.append(connector_filter)
 
     # Count
     count_result = await db.execute(select(func.count()).select_from(Alert).where(and_(*filters)))
@@ -831,12 +901,94 @@ async def list_alerts(
     alerts = list(result.scalars().all())
     items = await _alert_responses(db, alerts)
 
+    facets = AlertFacets()
+    if include_facets is True:
+        rule_rows = (
+            await db.execute(
+                select(Alert.rule_name, func.count(Alert.id))
+                .where(
+                    and_(
+                        *rule_facet_filters,
+                        Alert.rule_name.is_not(None),
+                        Alert.rule_name != "",
+                    )
+                )
+                .group_by(Alert.rule_name)
+                .order_by(func.count(Alert.id).desc(), Alert.rule_name.asc())
+            )
+        ).all()
+        connector_rows = (
+            await db.execute(
+                select(Connector.id, Connector.name, func.count(Alert.id))
+                .join(Alert, Alert.connector_id == Connector.id)
+                .where(
+                    and_(
+                        *connector_facet_filters,
+                        Connector.tenant_id == current_user.tenant_id,
+                    )
+                )
+                .group_by(Connector.id, Connector.name)
+                .order_by(func.count(Alert.id).desc(), Connector.name.asc())
+            )
+        ).all()
+        triage_rule_rows = (
+            await db.execute(
+                select(Alert.rule_name, Alert.disposition, func.count(Alert.id))
+                .where(
+                    and_(
+                        *rule_facet_filters,
+                        Alert.rule_name.is_not(None),
+                        Alert.rule_name != "",
+                    )
+                )
+                .group_by(Alert.rule_name, Alert.disposition)
+            )
+        ).all()
+        triage_counts: dict[str, dict[str, int]] = {}
+        for rule_name, disposition, count in triage_rule_rows:
+            key = str(rule_name)
+            bucket = triage_counts.setdefault(key, {})
+            normalized = str(disposition or "waiting").strip().lower()
+            if not normalized:
+                normalized = "waiting"
+            if normalized in {
+                "needs_review",
+                "needs-review",
+                "likely_tp",
+                "likely-tp",
+                "needs_triage",
+                "triage_waiting",
+            }:
+                normalized = "waiting"
+            bucket[normalized] = int(count)
+
+        facets = AlertFacets(
+            rule_names=[
+                AlertFacet(
+                    value=str(value),
+                    label=str(value),
+                    count=int(count),
+                    triage_waiting=int(triage_counts.get(str(value), {}).get("waiting", 0)),
+                    true_positive=int(triage_counts.get(str(value), {}).get("true_positive", 0)),
+                    false_positive=int(triage_counts.get(str(value), {}).get("false_positive", 0)),
+                    benign=int(triage_counts.get(str(value), {}).get("benign", 0)),
+                    escalate=int(triage_counts.get(str(value), {}).get("escalate", 0)),
+                )
+                for value, count in rule_rows
+            ],
+            connectors=[
+                AlertFacet(value=str(value), label=str(label), count=int(count))
+                for value, label, count in connector_rows
+            ],
+        )
+
     return AlertListResponse(
         items=items,
         total=total,
         page=page,
         page_size=page_size,
         pages=(total + page_size - 1) // page_size,
+        facets=facets,
     )
 
 
@@ -1485,6 +1637,13 @@ async def update_alert(
     if alert is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
 
+    previous = {
+        "status": getattr(alert, "status", None),
+        "priority": getattr(alert, "priority", None),
+        "tags": getattr(alert, "tags", None),
+        "assigned_to_id": getattr(alert, "assigned_to_id", None),
+        "case_id": getattr(alert, "case_id", None),
+    }
     updates: dict = {}
     now = datetime.now(UTC)
     if request.status is not None:

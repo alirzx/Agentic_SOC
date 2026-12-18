@@ -33,6 +33,14 @@ import fcose from 'cytoscape-fcose';
 
 import type { CandidateObservation, CandidateTimelineEvent } from '@/hooks/useCaseCandidates';
 import { edgeLengthFor, repulsionFor } from '@/lib/forceParams';
+import {
+  fitPadding,
+  frameFor,
+  readableEdgeAngle,
+  reframe,
+  type FrameTransform,
+} from '@/lib/graphFrame';
+import { labelHaloFor, labelInkFor, nodeLabelBox, nodeLabelMinFontSize } from '@/lib/graphNodeLabel';
 import { graphPalette, useGraphTheme, type GraphTheme } from '@/lib/graphTheme';
 import { expandRadii, MAX_EXPAND_LAYERS, selectBudgetedEdges } from '@/lib/graphBudget';
 import type { ClusterSummary } from '@/lib/graphCommunities';
@@ -46,7 +54,7 @@ import {
   separateCommunities,
 } from '@/lib/graphCommunities';
 import { caseGraphViewsApi } from '@/lib/api';
-import type { Graph3DHandle } from '@/components/correlation/Graph3DView';
+import type { Graph3DAutoRotateMode, Graph3DHandle } from '@/components/correlation/Graph3DView';
 import {
   GraphEntityPanel,
   type GraphEntityRow,
@@ -67,40 +75,46 @@ const Graph3DView = dynamic(
   }
 );
 import { clsx } from 'clsx';
-import type { CandidateGraph, CandidateGraphNode } from '@/hooks/useCaseCandidates';
+import type {
+  CandidateGraph,
+  CandidateGraphEdge,
+  CandidateGraphNode,
+} from '@/hooks/useCaseCandidates';
+import {
+  GRAPH_KIND_BY_NAME,
+  GRAPH_KIND_LABEL,
+  GRAPH_KIND_META,
+  SHAPE_POINTS,
+  FALLBACK_SHAPE_POINTS,
+  kindColorFor as sharedKindColorFor,
+  kindShapeFor as sharedKindShapeFor,
+  graphNodeVisualColor,
+  graphEdgeVisualColor,
+  metaForKind as sharedMetaForKind,
+  observationColor as sharedObservationColor,
+  formatSearchWindowNodeLabel as sharedFormatSearchWindowNodeLabel,
+  formatSearchWindowDetail as sharedFormatSearchWindowDetail,
+} from '@/lib/graphVisuals';
+import type { GraphKindMeta } from '@/lib/graphVisuals';
 
 if (typeof window !== 'undefined') {
   cytoscape.use(fcose);
   cytoscape.use(cola);
 }
 
-// Role → hue. Roles come from the normalizer as `family:detail`
-// (e.g. `credential_access:lsass`), so match on the family prefix.
-const ROLE_COLORS: Array<[RegExp, string]> = [
-  [/credential/i, '#e11d48'],
-  [/lateral/i, '#ea580c'],
-  [/execution|powershell|script/i, '#d97706'],
-  [/persist|registry/i, '#7c3aed'],
-  [/exfil|collection/i, '#0284c7'],
-  [/command|command_and_control|c2|beacon/i, '#db2777'],
-  [/discovery|recon/i, '#0d9488'],
-  // `general:intrusion` is the engine's catch-all role and by far the most
-  // common one. It used to fall through to an undocumented grey; giving it a
-  // declared entry keeps the canvas and the legend honest about every role the
-  // engine actually emits.
-  [/general|intrusion|impact/i, '#94a3b8'],
-];
-
-export function observationColor(role?: string | null): string {
-  if (!role) return '#64748b';
-  for (const [pattern, color] of ROLE_COLORS) {
-    if (pattern.test(role)) return color;
-  }
-  return '#64748b';
-}
-
-/** Cap on drawn observation↔observation edges (keeps fcose readable). */
-const MAX_PAIR_EDGES = 60;
+// Shared visual metadata is owned by graphVisuals.ts. Canonical kinds have
+// fixed silhouettes and colours; unknown kinds and roles receive stable
+// hash-derived fallbacks instead of being collapsed into general/grey.
+export const KIND_BY_NAME = GRAPH_KIND_BY_NAME;
+export const KIND_LABEL = GRAPH_KIND_LABEL;
+export const KIND_META = GRAPH_KIND_META;
+export const kindShapeFor = sharedKindShapeFor;
+export const kindColorFor = sharedKindColorFor;
+export const metaForKind = sharedMetaForKind;
+export const observationColor = sharedObservationColor;
+export const DEFAULT_MERGE_IDENTICAL_ACTIONS = true;
+export const formatSearchWindowNodeLabel = sharedFormatSearchWindowNodeLabel;
+export const formatSearchWindowDetail = sharedFormatSearchWindowDetail;
 
 /**
  * One fixed visual language for the graph: every kind has a stable colour AND a
@@ -114,129 +128,6 @@ const MAX_PAIR_EDGES = 60;
  * person for users. The legend chip draws that same silhouette, so the toolbar
  * and the canvas cannot disagree about what a kind looks like.
  */
-interface KindMeta {
-  kind: string;
-  label: string;
-  color: string;
-  hint: string;
-  shape: 'polygon' | 'hexagon' | 'diamond' | 'tag' | 'octagon' | 'ellipse';
-  points?: number[];
-  width: number;
-  height: number;
-}
-
-// Clockwise from the roof apex: eave right, wall right, base, wall left, eave left.
-const HOUSE_POINTS = [0, -1, 0.9, -0.22, 0.62, -0.22, 0.62, 1, -0.62, 1, -0.62, -0.22, -0.9, -0.22];
-
-// Head + shoulders as one silhouette (a person, not a blob).
-const PERSON_POINTS = [
-  0, -1, 0.3, -0.86, 0.44, -0.55, 0.34, -0.26, 0.22, -0.14, 0.58, -0.02, 0.86, 0.34, 0.96, 0.72,
-  0.96, 1, -0.96, 1, -0.96, 0.72, -0.86, 0.34, -0.58, -0.02, -0.22, -0.14, -0.34, -0.26, -0.44, -0.55,
-  -0.3, -0.86,
-];
-
-// Rectangle with cut corners (top-left, top-right, bottom-right, bottom-left).
-const CUT_RECTANGLE_POINTS = [
-  -0.8, -1, 0.8, -1, 1, -0.8, 1, 0.8, 0.8, 1, -0.8, 1, -1, 0.8, -1, -0.8,
-];
-
-// Normalized outlines (the −1..1 box the points above use) for the shapes
-// cytoscape has built in, so a legend chip can draw exactly what the canvas
-// draws for kinds that do not carry their own `points`.
-const SHAPE_POINTS: Record<string, number[]> = {
-  // Copied vertex-for-vertex from cytoscape's own node shapes (`hexagon` is a
-  // fitted 6-gon, `tag`/`diamond` are literal point lists) so a chip is the same
-  // outline the canvas paints, not an approximation of it.
-  hexagon: [-0.5, 1, -1, 0, -0.5, -1, 0.5, -1, 1, 0, 0.5, 1],
-  diamond: [0, 1, 1, 0, 0, -1, -1, 0],
-  tag: [-1, -1, 0.25, -1, 1, 0, 0.25, 1, -1, 1],
-  octagon: [0.414, 1, -0.414, 1, -1, 0.414, -1, -0.414, -0.414, -1, 0.414, -1, 1, -0.414, 1, 0.414],
-};
-const FALLBACK_SHAPE_POINTS = [0, -1, 1, 0, 0, 1, -1, 0];
-
-const KIND_META: KindMeta[] = [
-  {
-    kind: 'observation',
-    label: 'Observations',
-    color: '#e11d48',
-    hint: 'The attacker actions the engine deduplicated alerts into. Colour follows the ATT&CK role; the silhouette is always this hexagon. Hiding them leaves the entities and the shared-key links between them.',
-    shape: 'hexagon',
-    width: 52,
-    height: 40,
-  },
-  {
-    kind: 'host',
-    label: 'Host',
-    color: '#8b5cf6',
-    hint: 'Host the action was observed on (weight 2, or 1 for a hub).',
-    shape: 'polygon',
-    points: HOUSE_POINTS,
-    width: 36,
-    height: 36,
-  },
-  {
-    kind: 'user',
-    label: 'User',
-    color: '#ec4899',
-    hint: 'Account involved in the action (weight 2, or 1 for service/system accounts).',
-    shape: 'polygon',
-    points: PERSON_POINTS,
-    width: 34,
-    height: 34,
-  },
-  {
-    kind: 'ip',
-    label: 'IP',
-    color: '#3b82f6',
-    hint: 'Remote or source address (weight 3 public, 2 private).',
-    shape: 'diamond',
-    width: 28,
-    height: 28,
-  },
-  {
-    kind: 'domain',
-    label: 'Domain',
-    color: '#f59e0b',
-    hint: 'Domain or FQDN referenced by the action (weight 2, 1 when common).',
-    shape: 'tag',
-    width: 36,
-    height: 28,
-  },
-  {
-    kind: 'hash',
-    label: 'Hash',
-    color: '#22c55e',
-    hint: 'File hash (weight 3 for a rare file, 2 for a common one).',
-    shape: 'octagon',
-    width: 26,
-    height: 26,
-  },
-  {
-    kind: 'process_guid',
-    label: 'Process',
-    color: '#14b8a6',
-    hint: 'Host-scoped process GUID — the strongest key when it is shared.',
-    shape: 'polygon',
-    points: CUT_RECTANGLE_POINTS,
-    width: 32,
-    height: 24,
-  },
-  {
-    kind: 'key',
-    label: 'Other key',
-    color: '#94a3b8',
-    hint: 'A correlation key outside the entity buckets the console groups by.',
-    shape: 'ellipse',
-    width: 20,
-    height: 20,
-  },
-];
-
-// Exported so the edge inspector can draw the same chip and name the same kind
-// as the canvas; a second copy of this table would drift.
-export const KIND_BY_NAME: Record<string, KindMeta> = Object.fromEntries(
-  KIND_META.map((meta) => [meta.kind, meta])
-);
 
 /**
  * A link's colour pushed away from the canvas, for the hover tint.
@@ -262,25 +153,7 @@ function hoverTint(value: string, theme: GraphTheme): string {
   return `rgb(${mix[0]}, ${mix[1]}, ${mix[2]})`;
 }
 
-/**
- * Kind → outline for the 3D point sprites. It reads the same KIND_META the
- * canvas draws from, so a house stays a house and a tag stays a tag when the
- * analyst switches projection; only the rasterisation happens in 3D.
- */
-export function kindShapeFor(kind: string): {
-  points?: number[];
-  round?: boolean;
-  height: number;
-} {
-  const meta = KIND_BY_NAME[kind] ?? FALLBACK_KIND_META;
-  if (meta.points) return { points: meta.points, height: meta.height };
-  if (meta.shape === 'ellipse') return { round: true, height: meta.height };
-  return { points: SHAPE_POINTS[meta.shape] ?? FALLBACK_SHAPE_POINTS, height: meta.height };
-}
 
-export const KIND_LABEL: Record<string, string> = Object.fromEntries(
-  KIND_META.map((meta) => [meta.kind, meta.label])
-);
 
 /**
  * A node kind this build has no table entry for.
@@ -291,27 +164,6 @@ export const KIND_LABEL: Record<string, string> = Object.fromEntries(
  * paint a node the toolbar cannot name or switch off. Such a node falls back to
  * the matte grey circle, and `kindOptions` below mints it a chip.
  */
-const FALLBACK_KIND_META: KindMeta = {
-  kind: 'unknown',
-  label: 'Other',
-  color: '#64748b',
-  hint: 'A node kind this build has no shape for — drawn as a generic circle.',
-  shape: 'ellipse',
-  width: 24,
-  height: 24,
-};
-
-function humanizeKind(kind: string): string {
-  const words = kind.replace(/[_-]+/g, ' ').trim();
-  return words ? words.charAt(0).toUpperCase() + words.slice(1) : 'Other';
-}
-
-/** Table entry for a kind, minted from the fallback when the kind is new. */
-const kindColorFor = (kind: string): string => metaForKind(kind).color;
-
-export function metaForKind(kind: string): KindMeta {
-  return KIND_BY_NAME[kind] ?? { ...FALLBACK_KIND_META, kind, label: humanizeKind(kind) };
-}
 
 /**
  * Kind chip — the node silhouette, at 12×12, in the kind colour.
@@ -321,7 +173,24 @@ export function metaForKind(kind: string): KindMeta {
  * `Process` a plain teal cut-rectangle on the graph and a grid glyph in the
  * key. One shape per kind, drawn the same way in both places.
  */
-export function KindIcon({ meta, muted }: { meta: KindMeta; muted?: boolean }) {
+export function KindIcon({ meta, muted }: { meta: GraphKindMeta; muted?: boolean }) {
+  if (meta.shape === 'clock') {
+    const face = muted ? 'transparent' : meta.color;
+    return (
+      <svg viewBox="-1.25 -1.25 2.5 2.5" aria-hidden="true" className="h-3 w-3 shrink-0">
+        <circle r={1} fill={face} stroke={meta.color} strokeWidth={0.18} />
+        <path
+          d="M 0 -0.72 L 0 0 L 0.48 0.36"
+          fill="none"
+          stroke={muted ? meta.color : '#78350f'}
+          strokeWidth={0.16}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle r={0.09} fill={muted ? meta.color : '#78350f'} />
+      </svg>
+    );
+  }
   if (meta.shape === 'ellipse') {
     return (
       <svg viewBox="-1.25 -1.25 2.5 2.5" aria-hidden="true" className="h-3 w-3 shrink-0">
@@ -395,7 +264,8 @@ function shortLabel(value: string, max = 26): string {
 function spreadClusters(
   instance: Core,
   partition: ReadonlyMap<string, string>,
-  roomy: boolean
+  roomy: boolean,
+  nodeScale: 2 | 3 | 4 = 2
 ): void {
   const visibleNodes = instance.nodes().filter((node) => node.visible());
   if (visibleNodes.length < 40) return;
@@ -412,9 +282,10 @@ function spreadClusters(
       return [id, { x: point.x, y: point.y }] as const;
     })
   );
+  const edgeScale = nodeScale / 2;
   const spread = separateCommunities(positions, membership, {
-    gap: 60,
-    margin: 34,
+    gap: 68 * edgeScale,
+    margin: 38 * edgeScale,
     iterations: 240,
   });
   instance.batch(() => {
@@ -434,11 +305,13 @@ function spreadClusters(
     adjacency.get(source)!.push(target);
     adjacency.get(target)!.push(source);
   }
+  // Leaf spacing is the leaf's own width: a node now carries two or three
+  // lines of name inside it, so a ring packed at the old 54px would overlap.
   const arranged = arrangeStars(new Map(spread), adjacency, {
     minLeaves: roomy ? 6 : 5,
-    leafSpacing: roomy ? 54 : 40,
-    minRadius: roomy ? 64 : 48,
-    capGap: roomy ? 30 : 18,
+    leafSpacing: (roomy ? 96 : 74) * edgeScale,
+    minRadius: (roomy ? 82 : 62) * edgeScale,
+    capGap: (roomy ? 30 : 20) * edgeScale,
   });
   instance.batch(() => {
     for (const [id, point] of arranged) {
@@ -454,11 +327,283 @@ function spreadClusters(
  * Shared by the first render, the post-drag settle and Reset so a candidate
  * cannot end up on one layout density and then relax into another.
  */
-function spacingParams(spacing: 'roomy' | 'compact') {
+/**
+ * Point every relationship label along its own line, readable left to right.
+ *
+ * `autorotate` follows source→target blindly, so every edge that points to the
+ * left prints its caption upside down. The angle is normalised into the readable
+ * half here, per edge, which a style rule cannot express.
+ */
+/**
+ * Spread the settled picture over the canvas it is drawn in.
+ *
+ * A force layout comes out roughly round; fitted into a wide panel it scales to
+ * the height and leaves both sides empty, which is the zoom the analyst then has
+ * to buy back by hand. Stretching the short axis is free — that space already
+ * belonged to the canvas. No-op (and `false`) while the container is still 0×0,
+ * so the caller can try again once the modal has a real size.
+ */
+function stretchInto(
+  instance: Core,
+  natural: ReadonlyMap<string, { x: number; y: number }> | null,
+  applied: { current: FrameTransform | null }
+): boolean {
+  const width = instance.width();
+  const height = instance.height();
+  if (width <= 0 || height <= 0) return false;
+  const base = natural ?? naturalPositions(instance, applied.current);
+  const next = frameFor(base, width / height);
+  if (!next) return false;
+  // Every node is placed at its *unframed* position run through the frame, never
+  // at its current position run through a ratio: two stretches in a row (a rail
+  // closing, then a resize) therefore land on the same picture instead of
+  // ratcheting the graph wider each time.
+  const identity: FrameTransform = {
+    scaleX: 1,
+    scaleY: 1,
+    centreX: next.centreX,
+    centreY: next.centreY,
+  };
+  instance.batch(() => {
+    instance.nodes().forEach((node) => {
+      const point = base.get(node.id());
+      if (!point) return;
+      node.position(reframe(point, identity, next));
+    });
+  });
+  applied.current = next;
+  return true;
+}
+
+/**
+ * Run `callback` once the graph's positions have stopped changing.
+ *
+ * Cytoscape fires `layoutstop` before fcose has written its positions, and on a
+ * few hundred nodes that write is neither instant nor one-shot: a fixed delay
+ * either misses it (the passes then move the packed blob of nodes still sitting
+ * on the origin) or fires before the last node lands. Two identical samples, 80ms
+ * apart, is a signal that is true for both layouts and for a constrained settle.
+ *
+ * Returns a cancel function: a second layout must not leave the first watcher
+ * running.
+ */
+function whenSettled(instance: Core, callback: () => void): () => void {
+  let cancelled = false;
+  let previous = '';
+  const sample = () =>
+    instance
+      .nodes()
+      .map(
+        (node) =>
+          `${node.id()}:${Math.round(node.position().x)}:${Math.round(node.position().y)}`
+      )
+      .join('|');
+  const step = (attempt: number) => {
+    if (cancelled || instance.destroyed()) return;
+    const snapshot = sample();
+    if (attempt > 0 && snapshot === previous) {
+      callback();
+      return;
+    }
+    previous = snapshot;
+    // Give up waiting after ~3s: something is still animating, and the passes
+    // are better run late than never.
+    if (attempt >= 40) {
+      callback();
+      return;
+    }
+    window.setTimeout(() => step(attempt + 1), 80);
+  };
+  step(0);
+  return () => {
+    cancelled = true;
+  };
+}
+
+/**
+ * Read the layout back without its frame.
+ *
+ * Between passes the graph is kept *unframed* and the canvas-filling stretch is
+ * layered on top, so the same picture can be framed for a wide panel and for a
+ * narrow one without compounding. Undoing the frame is therefore how a position
+ * becomes storable again.
+ */
+function naturalPositions(
+  instance: Core,
+  frame: FrameTransform | null
+): Map<string, { x: number; y: number }> {
+  const identity: FrameTransform | null = frame
+    ? { scaleX: 1, scaleY: 1, centreX: frame.centreX, centreY: frame.centreY }
+    : null;
+  const positions = new Map<string, { x: number; y: number }>();
+  instance.nodes().forEach((node) => {
+    const position = node.position();
+    positions.set(
+      node.id(),
+      identity ? reframe(position, frame!, identity) : { x: position.x, y: position.y }
+    );
+  });
+  return positions;
+}
+
+function alignEdgeLabels(instance: Core): void {
+  instance.batch(() => {
+    instance.edges('[kind = "OBSERVATION"]').forEach((edge) => {
+      const source = edge.source().position();
+      const target = edge.target().position();
+      const angle = readableEdgeAngle(target.x - source.x, target.y - source.y);
+      edge.data('labelRotation', `${angle}deg`);
+    });
+  });
+}
+
+export interface ActionEdgeLabelBox {
+  x1: number;
+  x2: number;
+  y1: number;
+  y2: number;
+}
+
+export interface ActionEdgeLabelPoint {
+  x: number;
+  y: number;
+}
+
+export function chooseActionEdgeLabelPoint(
+  source: ActionEdgeLabelPoint,
+  target: ActionEdgeLabelPoint,
+  midpoint: ActionEdgeLabelPoint,
+  sourceBox: ActionEdgeLabelBox,
+  targetBox: ActionEdgeLabelBox,
+  labelWidth: number,
+  labelHeight: number,
+  protectedBoxes: readonly ActionEdgeLabelBox[] = [sourceBox, targetBox],
+  collisionPadding = 4
+): { point: ActionEdgeLabelPoint; visible: boolean } {
+  const dx = target.x - source.x;
+  const dy = target.y - source.y;
+  const halfWidth = labelWidth / 2;
+  const halfHeight = labelHeight / 2;
+  const candidates = [
+    midpoint,
+    ...[0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.18, 0.82].map((fraction) => ({
+      x: source.x + dx * fraction,
+      y: source.y + dy * fraction,
+    })),
+  ];
+
+  for (const candidate of candidates) {
+    const plate = {
+      x1: candidate.x - halfWidth - collisionPadding,
+      x2: candidate.x + halfWidth + collisionPadding,
+      y1: candidate.y - halfHeight - collisionPadding,
+      y2: candidate.y + halfHeight + collisionPadding,
+    };
+    const clearOfNodes = protectedBoxes.every(
+      (box) =>
+        plate.x2 <= box.x1 - collisionPadding ||
+        plate.x1 >= box.x2 + collisionPadding ||
+        plate.y2 <= box.y1 - collisionPadding ||
+        plate.y1 >= box.y2 + collisionPadding
+    );
+    if (clearOfNodes) return { point: candidate, visible: true };
+  }
+
+  return { point: midpoint, visible: false };
+}
+
+export function scaleActionEdgeLabelFontSize(
+  baseFontSize: number,
+  currentZoom: number,
+  fitZoom: number
+): number {
+  if (!Number.isFinite(baseFontSize) || baseFontSize <= 0) return 7;
+  if (!Number.isFinite(currentZoom) || currentZoom <= 0) return baseFontSize;
+  if (!Number.isFinite(fitZoom) || fitZoom <= 0) return baseFontSize;
+  const zoomRatio = currentZoom / fitZoom;
+  const boundedRatio = Math.max(0.5, Math.min(3, zoomRatio));
+  const scaled = baseFontSize * boundedRatio;
+  return Math.round(scaled * 10) / 10;
+}
+
+function separateNodePairs(
+  instance: Core,
+  nodeScale: 2 | 3 | 4
+): void {
+  const nodes: NodeSingular[] = [];
+  instance.nodes().forEach((element) => {
+    const node = element as NodeSingular;
+    if (node.visible()) nodes.push(node);
+  });
+  if (nodes.length < 2) return;
+
+  const actionPairs = new Set<string>();
+  instance.edges('[kind = "OBSERVATION"]').forEach((edge) => {
+    if (!edge.visible()) return;
+    const a = edge.source().id();
+    const b = edge.target().id();
+    actionPairs.add(a < b ? `${a}|${b}` : `${b}|${a}`);
+  });
+
+  const points = nodes.map((node) => ({
+    id: node.id(),
+    x: node.position().x,
+    y: node.position().y,
+    width: node.width(),
+    height: node.height(),
+  }));
+  const actionLabelFloor = nodeScale === 4 ? 700 : nodeScale === 3 ? 525 : 350;
+  const gap = nodeScale === 4 ? 36 : nodeScale === 3 ? 27 : 18;
+  const iterations = points.length <= 200 ? 80 : 36;
+
+  for (let step = 0; step < iterations; step += 1) {
+    let moved = false;
+    for (let i = 0; i < points.length; i += 1) {
+      for (let j = i + 1; j < points.length; j += 1) {
+        const a = points[i];
+        const b = points[j];
+        let vx = b.x - a.x;
+        let vy = b.y - a.y;
+        let distance = Math.hypot(vx, vy);
+        if (distance < 0.001) {
+          vx = i < j ? 1 : -1;
+          vy = 0;
+          distance = 1;
+        }
+        const ux = vx / distance;
+        const uy = vy / distance;
+        const extentA = (Math.abs(ux) * a.width + Math.abs(uy) * a.height) / 2;
+        const extentB = (Math.abs(ux) * b.width + Math.abs(uy) * b.height) / 2;
+        const key = a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`;
+        const required = actionPairs.has(key)
+          ? Math.max(extentA + extentB + gap, actionLabelFloor)
+          : extentA + extentB + gap;
+        if (distance >= required) continue;
+
+        moved = true;
+        const shift = Math.min(18, (required - distance) / 2);
+        a.x -= ux * shift;
+        a.y -= uy * shift;
+        b.x += ux * shift;
+        b.y += uy * shift;
+      }
+    }
+    if (!moved) break;
+  }
+
+  instance.batch(() => {
+    for (const point of points) {
+      instance.getElementById(point.id).position({ x: point.x, y: point.y });
+    }
+  });
+}
+
+function spacingParams(spacing: 'roomy' | 'compact', nodeScale: 2 | 3 | 4 = 2) {
   const roomy = spacing === 'roomy';
+  const edgeScale = nodeScale / 2;
   return {
-    padding: roomy ? 72 : 40,
-    nodeSeparation: roomy ? 190 : 90,
+    padding: (roomy ? 64 : 40) * edgeScale,
+    nodeSeparation: (roomy ? 220 : 130) * edgeScale,
     // Both forces scale with fan-out. A flat repulsion pulls every leaf of a
     // busy hub onto one ring, and the ring of the hub next door lands in the
     // same space — the leaves of A and B weave together. A hub that pushes
@@ -467,8 +612,9 @@ function spacingParams(spacing: 'roomy' | 'compact') {
     idealEdgeLength: (edge: {
       source(): { degree(): number };
       target(): { degree(): number };
-    }) => edgeLengthFor(Math.max(edge.source().degree(), edge.target().degree()), spacing),
-    nodeRepulsion: (node: { degree(): number }) => repulsionFor(node.degree(), spacing),
+    }) => edgeLengthFor(Math.max(edge.source().degree(), edge.target().degree()), spacing) * edgeScale,
+    nodeRepulsion: (node: { degree(): number }) =>
+      repulsionFor(node.degree(), spacing) * edgeScale,
     gravity: roomy ? 0.18 : 0.3,
     numIter: roomy ? 2500 : 1000,
   };
@@ -476,6 +622,14 @@ function spacingParams(spacing: 'roomy' | 'compact') {
 
 /** Zoom steps for the toolbar buttons. */
 const ZOOM_STEP = 1.3;
+
+/** Node footprint follows graph density so a small campaign does not shrink itself into tiny marks. */
+function graphNodeScaleForCount(nodeCount: number): 2 | 3 | 4 {
+  if (nodeCount < 20) return 4;
+  if (nodeCount < 50) return 3;
+  return 2;
+}
+
 
 /**
  * Everything the canvas can be showing, captured so Undo/Redo and saved views
@@ -511,6 +665,24 @@ interface ParkedView extends SavedGraphView {
  * ~10% of the run before the second element lands, which is what makes the
  * direction of the walk readable.
  */
+export function replayEdgeIsVisible(sourceVisible: boolean, targetVisible: boolean): boolean {
+  return sourceVisible && targetVisible;
+}
+
+export function filterRevealOrderToDrawnElements(
+  order: readonly string[],
+  drawnIds: ReadonlySet<string>,
+): string[] {
+  const seen = new Set<string>();
+  const filtered: string[] = [];
+  for (const id of order) {
+    if (!drawnIds.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    filtered.push(id);
+  }
+  return filtered;
+}
+
 export function buildRevealSchedule(
   count: number,
   budgetMs: number
@@ -542,6 +714,16 @@ export function buildRevealSchedule(
   return { fractions, totalMs };
 }
 
+export function buildLiveRevealState(
+  order: readonly string[],
+  drawnIds: ReadonlySet<string>,
+): { list: string[]; fractions: number[]; totalMs: number } {
+  const list = filterRevealOrderToDrawnElements(order, drawnIds);
+  const budget = Math.min(12_000, Math.max(6_000, list.length * 18));
+  const { fractions, totalMs } = buildRevealSchedule(list.length, budget);
+  return { list, fractions, totalMs };
+}
+
 /** Hand a `data:` image to the browser as a download. */
 function downloadDataUrl(dataUrl: string, filename: string) {
   const link = document.createElement('a');
@@ -561,8 +743,8 @@ interface CandidateGraphViewProps {
    * the inspector, a click on a list row should not (the caller decides).
    */
   onSelectNode?: (node: CandidateGraphNode | null, source?: 'canvas' | 'list') => void;
-  /** Emits the tapped edge id (CORRELATION or entity link), or null on background. */
-  onSelectEdge?: (edgeId: string | null) => void;
+  /** Emits the tapped edge id (CORRELATION or entity link), or null on background. Also passes the projected edge so the inspector can render without a lookup. */
+  onSelectEdge?: (edgeId: string | null, edge?: CandidateGraphEdge | null) => void;
   /** Edge the parent is inspecting — highlighted so the panel has an obvious owner. */
   selectedEdgeId?: string | null;
   className?: string;
@@ -585,7 +767,7 @@ interface CandidateGraphViewProps {
    */
   onToggleDetails?: () => void;
   /** Open the selected node details explicitly, even when the global Details toggle is off. */
-  onOpenDetails?: (id: string) => void;
+  onOpenDetails?: (id: string, node?: CandidateGraphNode) => void;
   /** Told to drop the parent's own Focus state when Clear view resets it. */
   onClearFocus?: () => void;
   /** Told which node Undo/Redo put the focus on, so the parent's state follows. */
@@ -613,10 +795,176 @@ interface HoverCard {
   y: number;
   kind: string;
   label: string;
+  detail?: string | null;
   token: string | null;
   alerts: number;
+  observations: number;
   collapsed: number;
 }
+
+export interface DisplayObservationProjection {
+  nodes: CandidateGraphNode[];
+  edges: CandidateGraphEdge[];
+  groups: Map<string, string[]>;
+}
+
+function stableDisplayObservationKey(keys: string[]): string {
+  let hash = 2166136261;
+  for (const key of [...keys].sort()) {
+    for (let index = 0; index < key.length; index += 1) {
+      hash ^= key.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+  }
+  return `obs-group:${(hash >>> 0).toString(36)}:${keys.length}`;
+}
+
+function observationTopologySignature(
+  node: CandidateGraphNode,
+  edges: CandidateGraphEdge[]
+): string {
+  const neighbours = edges
+    .filter((edge) => edge.kind !== 'CORRELATION' && (edge.source === node.id || edge.target === node.id))
+    .map((edge) => {
+      const neighbour = edge.source === node.id ? edge.target : edge.source;
+      return `${edge.kind}:${neighbour}:${edge.token ?? ''}`;
+    })
+    .sort();
+  const techniques = [...(node.techniques ?? [])].map((item) => item.toLowerCase()).sort();
+  return JSON.stringify([node.label.toLowerCase(), techniques, neighbours]);
+}
+
+/**
+ * Display-only projection: folds identical observation nodes in node mode.
+ * It never changes API payloads, observation ledger rows, alert IDs, or edge mode.
+ */
+export function buildDisplayObservationProjection(
+  nodes: CandidateGraphNode[],
+  edges: CandidateGraphEdge[],
+  enabled: boolean,
+  options: { foldIdenticalLabels?: boolean; foldIdenticalNodes?: boolean } = {}
+): DisplayObservationProjection {
+  if (!enabled || options.foldIdenticalNodes === false) {
+    return { nodes, edges, groups: new Map<string, string[]>() };
+  }
+
+  const memberMap = new Map<string, CandidateGraphNode[]>();
+  for (const node of nodes) {
+    if (node.kind !== 'observation') continue;
+    // By default only observations with the *same* label and the same topology
+    // fold together. `foldIdenticalLabels` widens that to the label alone: every
+    // `c2:cobaltstrike` (or `general:intrusion`) observation becomes one hub, so
+    // a repeated role stops filling the canvas with copies of itself and the
+    // links of all its members aggregate onto the single node. An unnamed
+    // observation has no label to share, so it keeps the topology rule.
+    const label = node.label.trim().toLowerCase();
+    const signature =
+      options.foldIdenticalLabels && label
+        ? `label:${label}`
+        : observationTopologySignature(node, edges);
+    const members = memberMap.get(signature);
+    if (members) members.push(node);
+    else memberMap.set(signature, [node]);
+  }
+
+  const idMap = new Map<string, string>();
+  const groups = new Map<string, string[]>();
+  for (const members of memberMap.values()) {
+    if (members.length < 2) continue;
+    const keys = members
+      .map((node) => node.observation_key ?? node.id)
+      .filter((key, index, all) => all.indexOf(key) === index)
+      .sort();
+    const groupId = stableDisplayObservationKey(keys);
+    groups.set(groupId, keys);
+    for (const member of members) idMap.set(member.id, groupId);
+  }
+
+  if (idMap.size === 0) {
+    return { nodes, edges, groups };
+  }
+
+  const folded = new Map<string, CandidateGraphNode>();
+  for (const node of nodes) {
+    const groupId = idMap.get(node.id);
+    if (!groupId) {
+      folded.set(node.id, node);
+      continue;
+    }
+    const existing = folded.get(groupId);
+    const groupKeys = groups.get(groupId) ?? [];
+    if (existing) {
+      existing.observation_count = groupKeys.length;
+      existing.observation_keys = groupKeys;
+      existing.techniques = [...new Set([...(existing.techniques ?? []), ...(node.techniques ?? [])])].sort();
+      existing.kill_chain = [...new Set([...(existing.kill_chain ?? []), ...(node.kill_chain ?? [])])].sort();
+      continue;
+    }
+    folded.set(groupId, {
+      ...node,
+      id: groupId,
+      observation_key: node.observation_key ?? groupKeys[0] ?? groupId,
+      observation_keys: groupKeys,
+      observation_count: groupKeys.length,
+      alert_count: [...memberMapForGroup(groups, groupId, nodes)].reduce(
+        (total, member) => total + (member.alert_count ?? 0),
+        0
+      ),
+      techniques: [...(node.techniques ?? [])].sort(),
+      kill_chain: [...(node.kill_chain ?? [])].sort(),
+    });
+  }
+
+  const displayEdges = new Map<string, CandidateGraphEdge>();
+  for (const edge of edges) {
+    const source = idMap.get(edge.source) ?? edge.source;
+    const target = idMap.get(edge.target) ?? edge.target;
+    if (source === target) continue;
+    const pairKey = [edge.kind, source, target, edge.role ?? edge.token ?? ''].sort().join('|');
+    const existing = displayEdges.get(pairKey);
+    if (!existing) {
+      displayEdges.set(pairKey, {
+        ...edge,
+        id: pairKey,
+        source,
+        target,
+        observations: [...(edge.observations ?? [])],
+        count: edge.count ?? 1,
+        alert_count: edge.alert_count ?? 0,
+      });
+      continue;
+    }
+    existing.weight = Math.max(existing.weight ?? 0, edge.weight ?? 0);
+    existing.count = (existing.count ?? 1) + (edge.count ?? 1);
+    existing.alert_count = (existing.alert_count ?? 0) + (edge.alert_count ?? 0);
+    existing.threshold_met = existing.threshold_met === true || edge.threshold_met === true;
+    existing.observations = [...new Set([...(existing.observations ?? []), ...(edge.observations ?? [])])];
+  }
+
+  return { nodes: [...folded.values()], edges: [...displayEdges.values()], groups };
+}
+
+function memberMapForGroup(
+  groups: Map<string, string[]>,
+  groupId: string,
+  nodes: CandidateGraphNode[]
+): CandidateGraphNode[] {
+  const keys = new Set(groups.get(groupId) ?? []);
+  return nodes.filter((node) => keys.has(node.observation_key ?? node.id));
+}
+
+interface ActionEdgeLabelOverlay {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  angle: number;
+  fontSize: number;
+  color: string;
+  muted: boolean;
+  visible: boolean;
+}
+
 
 export function CandidateGraphView({
   graph,
@@ -646,6 +994,8 @@ export function CandidateGraphView({
   const palette = graphPalette(theme);
   const containerRef = useRef<HTMLDivElement>(null);
   const cyRef = useRef<Core | null>(null);
+  const actionLabelsSyncRef = useRef<(() => void) | null>(null);
+  const actionLabelFitZoomRef = useRef(1);
   // Node positions survive a rebuild. Hiding one entity from the list or the
   // toolbar re-creates the canvas (the element set changed); without this the
   // whole graph would jump to a new random arrangement on every toggle.
@@ -674,9 +1024,11 @@ export function CandidateGraphView({
   // are read through refs instead, so a render cannot rebuild the canvas.
   const onSelectNodeRef = useRef(onSelectNode);
   const onSelectEdgeRef = useRef(onSelectEdge);
+  const onOpenDetailsRef = useRef(onOpenDetails);
   useEffect(() => {
     onSelectNodeRef.current = onSelectNode;
     onSelectEdgeRef.current = onSelectEdge;
+    onOpenDetailsRef.current = onOpenDetails;
   });
   // What was on screen before Focus hid everything else, so Unfocus restores
   // exactly that instead of the analyst's manual hides.
@@ -686,6 +1038,15 @@ export function CandidateGraphView({
   const fitAfterLayoutRef = useRef(false);
   /** No fit has framed the current elements at a real canvas size yet. */
   const pendingInitialFitRef = useRef(true);
+  // True once the analyst has moved the camera themselves (wheel, pinch, drag).
+  // While it is false, a container resize re-frames the picture instead of
+  // leaving a strip of empty canvas beside a frame built for the old width —
+  // closing the Evidence rail, Maximise and full screen are resizes too.
+  const cameraTouchedRef = useRef(false);
+  // The settled layout, and the frame currently drawn from it. Kept so a resize
+  // reframes the same picture instead of scaling whatever is on screen now.
+  const naturalPositionsRef = useRef<Map<string, { x: number; y: number }> | null>(null);
+  const frameRef = useRef<FrameTransform | null>(null);
   // Collapsed bubbles keep their label on the canvas and hide their members.
   const [collapsedClusters, setCollapsedClusters] = useState<Map<string, string[]>>(new Map());
   // Undo/Redo of the view (not of the case) and the views the analyst parked.
@@ -695,6 +1056,10 @@ export function CandidateGraphView({
   const historyIndexRef = useRef(-1);
   const [historyStatus, setHistoryStatus] = useState({ canUndo: false, canRedo: false });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // On by default: a campaign opens as one hub per action role, not as a copy
+  // of the same `c2:cobaltstrike` for every observation. Display only — the
+  // payload, the ledger and the graph store are never touched.
+  const [mergeSameActions, setMergeSameActions] = useState(DEFAULT_MERGE_IDENTICAL_ACTIONS);
   // The reveal animation: the graph builds itself in alert order, so the first
   // thing the analyst sees is where the analysis starts.
   const [revealPlayback, setRevealPlayback] = useState<'idle' | 'playing' | 'paused' | 'done'>(
@@ -743,17 +1108,19 @@ export function CandidateGraphView({
   // the picture keeps relaxing, so dragging a leaf pushes its neighbours like
   // magnets instead of replaying a batch layout.
   const [liveLayout, setLiveLayout] = useState(false);
-  // Labels are zoom-driven on the canvas (always on unless the analyst hides
-  // them) and off by default in 3D, where each name costs a texture.
+  // The 2D names are printed inside the nodes and are on unless the analyst
+  // hides them; 3D starts with them off, where each name costs a texture.
   const [labels2d, setLabels2d] = useState(true);
   // The 3D scene opens with its names off: a dense campaign with dedup shown
   // turns 150 name sprites into a wall of text over the marks, and the orbit is
   // readable without them. The toolbar's Labels button turns them on.
   const [labels3d, setLabels3d] = useState(false);
+  const [autoRotateMode, setAutoRotateMode] = useState<Graph3DAutoRotateMode>('clusterZoom');
   const magneticPassRef = useRef<(() => void) | null>(null);
   const [autoTidy, setAutoTidy] = useState(true);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [hovered, setHovered] = useState<HoverCard | null>(null);
+  const [actionEdgeLabels, setActionEdgeLabels] = useState<ActionEdgeLabelOverlay[]>([]);
 
   // Kept in a ref so toggling auto-tidy does not rebuild the canvas (which
   // would throw away the arrangement the analyst just drew).
@@ -840,14 +1207,29 @@ export function CandidateGraphView({
    * must mean the same thing before and after the analyst collapses it, and
    * hiding one node must not re-shuffle the others into new groups.
    */
+  const clusterProjection = useMemo<DisplayObservationProjection>(() => {
+    if (!graph) {
+      return { nodes: [], edges: [], groups: new Map<string, string[]>() };
+    }
+    return buildDisplayObservationProjection(
+      graph.nodes,
+      graph.edges,
+      observationMode === 'node',
+      {
+        foldIdenticalNodes: mergeSameActions,
+        foldIdenticalLabels: mergeSameActions,
+      }
+    );
+  }, [graph, observationMode, mergeSameActions]);
+
   const clusterPartition = useMemo(() => {
-    if (!graph || graph.nodes.length < 40) return new Map<string, string>();
-    const ids = graph.nodes.map((node) => node.id);
-    const structure = graph.edges
+    if (clusterProjection.nodes.length < 40) return new Map<string, string>();
+    const ids = clusterProjection.nodes.map((node) => node.id);
+    const structure = clusterProjection.edges
       .filter((edge) => edge.kind !== 'CORRELATION')
       .map((edge) => ({ source: edge.source, target: edge.target }));
     return clusterGraph(ids, structure);
-  }, [graph]);
+  }, [clusterProjection]);
 
   const clusterMembers = useMemo(() => {
     const groups = new Map<string, string[]>();
@@ -859,17 +1241,59 @@ export function CandidateGraphView({
     return groups;
   }, [clusterPartition]);
 
+  const rawIdsForProjectedIds = (ids: readonly string[]): Set<string> => {
+    const rawIds = new Set<string>();
+    const rawNodes = graph?.nodes ?? [];
+    for (const id of ids) {
+      const groupedKeys = clusterProjection.groups.get(id);
+      if (groupedKeys) {
+        const keys = new Set(groupedKeys);
+        for (const node of rawNodes) {
+          if (node.kind === 'observation' && keys.has(node.observation_key ?? node.id)) {
+            rawIds.add(node.id);
+          }
+        }
+      } else if (rawNodes.some((node) => node.id === id)) {
+        rawIds.add(id);
+      }
+    }
+    return rawIds;
+  };
+
+  const rawToProjectedId = useMemo(() => {
+    const result = new Map<string, string>();
+    for (const node of graph?.nodes ?? []) result.set(node.id, node.id);
+    for (const [projectedId, keys] of clusterProjection.groups) {
+      const keySet = new Set(keys);
+      for (const node of graph?.nodes ?? []) {
+        if (node.kind === 'observation' && keySet.has(node.observation_key ?? node.id)) {
+          result.set(node.id, projectedId);
+        }
+      }
+    }
+    return result;
+  }, [graph, clusterProjection]);
+
+  const graph3dHiddenIds = useMemo(
+    () => new Set([...hiddenNodes].map((id) => rawToProjectedId.get(id) ?? id)),
+    [hiddenNodes, rawToProjectedId]
+  );
+  const graph3dRemovedIds = useMemo(
+    () => new Set([...removedNodes].map((id) => rawToProjectedId.get(id) ?? id)),
+    [removedNodes, rawToProjectedId]
+  );
+
   /**
    * Bubbles for the panel, derived from the partition itself rather than from
    * the canvas: the canvas labels were removed and only published their names
    * once a layout settled, so the Clusters tab used to be missing until then.
    */
   const clusterSummaries2d = useMemo<ClusterSummary[]>(() => {
-    const nodes = graph?.nodes ?? [];
+    const nodes = clusterProjection.nodes;
     if (nodes.length === 0 || clusterMembers.size === 0) return [];
     const nodeOf = new Map(nodes.map((node) => [node.id, node]));
     const degree = new Map<string, number>();
-    for (const edge of graph?.edges ?? []) {
+    for (const edge of clusterProjection.edges) {
       if (edge.kind === 'CORRELATION') continue;
       degree.set(edge.source, (degree.get(edge.source) ?? 0) + 1);
       degree.set(edge.target, (degree.get(edge.target) ?? 0) + 1);
@@ -894,7 +1318,7 @@ export function CandidateGraphView({
         collapsed: collapsedClusters.has(key),
       };
     });
-  }, [graph, clusterMembers, collapsedClusters]);
+  }, [clusterProjection, clusterMembers, collapsedClusters]);
 
   // A stable identity for the 3D ring layer: a fresh Set every render would
   // redraw every ring (and re-allocate their materials) on each pan.
@@ -923,6 +1347,7 @@ export function CandidateGraphView({
     const members = clusterMembers.get(key) ?? [];
     if (members.length === 0) return;
     const collapsing = !collapsedClusters.has(key);
+    const rawMembers = rawIdsForProjectedIds(members);
     // Collapsing the bubble you were focused on is what "unfocus by collapse"
     // means: drop the focus with it instead of keeping half the state.
     if (collapsing && activeClusterKey === key) setActiveClusterKey(null);
@@ -934,7 +1359,7 @@ export function CandidateGraphView({
     });
     setHiddenNodes((current) => {
       const next = new Set(current);
-      for (const id of members) {
+      for (const id of rawMembers) {
         if (collapsing) next.add(id);
         else next.delete(id);
       }
@@ -1002,11 +1427,12 @@ export function CandidateGraphView({
 
   const restoreVisibleIds = (ids: string[]) => {
     const keysToExpand = [...collapsedClusters.keys()].filter((key) =>
-      (clusterMembers.get(key) ?? []).some((id) => ids.includes(id))
+      (clusterMembers.get(key) ?? []).some((id) => ids.includes(id) || rawIdsForProjectedIds([id]).has(id))
     );
     if (keysToExpand.length === 0) {
-      setHiddenNodes((current) => removeFrom(current, ids));
-      setRemovedNodes((current) => removeFrom(current, ids));
+      const rawIds = [...rawIdsForProjectedIds(ids)];
+      setHiddenNodes((current) => removeFrom(current, rawIds));
+      setRemovedNodes((current) => removeFrom(current, rawIds));
       return;
     }
 
@@ -1018,17 +1444,17 @@ export function CandidateGraphView({
     setHiddenNodes((current) => {
       let next = new Set(current);
       for (const key of keysToExpand) {
-        for (const id of clusterMembers.get(key) ?? []) next.delete(id);
+        for (const id of rawIdsForProjectedIds(clusterMembers.get(key) ?? [])) next.delete(id);
       }
-      for (const id of ids) next.delete(id);
+      for (const id of rawIdsForProjectedIds(ids)) next.delete(id);
       return next;
     });
     setRemovedNodes((current) => {
       let next = new Set(current);
       for (const key of keysToExpand) {
-        for (const id of clusterMembers.get(key) ?? []) next.delete(id);
+        for (const id of rawIdsForProjectedIds(clusterMembers.get(key) ?? [])) next.delete(id);
       }
-      for (const id of ids) next.delete(id);
+      for (const id of rawIdsForProjectedIds(ids)) next.delete(id);
       return next;
     });
     if (keysToExpand.includes(activeClusterKey ?? '')) setActiveClusterKey(null);
@@ -1109,29 +1535,54 @@ export function CandidateGraphView({
     ).length;
   }, [graph, minLinkScore]);
 
-  const strongestPairs = useMemo(() => {
-    if (!graph) return [];
-    return graph.edges
-      .filter((edge) => edge.kind === 'CORRELATION' && edge.threshold_met !== false) // θ is the gate; below-θ pairs stay in the data, not on the canvas
-      .filter((edge) => minLinkScore === null || (edge.weight ?? 0) >= minLinkScore)
-      .sort((a, b) => (b.weight ?? 0) - (a.weight ?? 0))
-      .slice(0, MAX_PAIR_EDGES);
-  }, [graph, minLinkScore]);
+  const nodeScale = useMemo(() => {
+    const visibleNodes = (graph?.nodes ?? []).filter(
+      (node) =>
+        !hiddenKinds.has(node.kind) && !hiddenNodes.has(node.id) && !removedNodes.has(node.id)
+    );
+    const displayNodes = buildDisplayObservationProjection(
+      visibleNodes,
+      graph?.edges ?? [],
+      observationMode === 'node',
+      {
+        foldIdenticalNodes: mergeSameActions,
+        foldIdenticalLabels: mergeSameActions,
+      }
+    ).nodes;
+    return graphNodeScaleForCount(displayNodes.length);
+  }, [graph, hiddenKinds, hiddenNodes, removedNodes, observationMode]);
 
   const { elements, trimmedNodes } = useMemo(() => {
     if (!graph) return { elements: [] as ElementDefinition[], trimmedNodes: 0 };
 
-    const candidateNodes = graph.nodes.filter(
+    const visibleNodes = graph.nodes.filter(
       (node) =>
         !hiddenKinds.has(node.kind) && !hiddenNodes.has(node.id) && !removedNodes.has(node.id)
     );
+    const displayProjection = buildDisplayObservationProjection(
+      visibleNodes,
+      graph.edges,
+      observationMode === 'node',
+      {
+        foldIdenticalNodes: mergeSameActions,
+        foldIdenticalLabels: mergeSameActions,
+      }
+    );
+    const candidateNodes = displayProjection.nodes;
     const candidates = new Set(candidateNodes.map((node) => node.id));
 
+    const projectionEdges = displayProjection.edges.filter(
+      (edge) => candidates.has(edge.source) && candidates.has(edge.target)
+    );
+    const correlationEdges = projectionEdges
+      .filter((edge) => edge.kind === 'CORRELATION' && edge.threshold_met !== false)
+      .filter((edge) => minLinkScore === null || (edge.weight ?? 0) >= minLinkScore)
+      .sort((a, b) => (b.weight ?? 0) - (a.weight ?? 0));
     const edgeCandidates = (
       showPairs
-        ? graph.edges.filter((edge) => edge.kind !== 'CORRELATION' || strongestPairs.includes(edge))
-        : graph.edges.filter((edge) => edge.kind !== 'CORRELATION')
-    ).filter((edge) => candidates.has(edge.source) && candidates.has(edge.target));
+        ? [...projectionEdges.filter((edge) => edge.kind !== 'CORRELATION'), ...correlationEdges]
+        : projectionEdges.filter((edge) => edge.kind !== 'CORRELATION')
+    );
 
     // Per-node neighbour budget. A hub entity can touch dozens of observations;
     // drawing all of them buries the handful the analyst actually needs, so the
@@ -1163,38 +1614,70 @@ export function CandidateGraphView({
 
     const elementList: ElementDefinition[] = drawnNodes.map((node) => {
       const collapsed = Math.max(0, (incidentTotal.get(node.id) ?? 0) - (degree.get(node.id) ?? 0));
+      const meta = metaForKind(node.kind);
+      // Colour comes from the same KIND_META the legend chip renders, so the
+      // toolbar and the canvas can never disagree about what a kind looks like.
+      // A kind missing from the table falls back to the generic key look (and
+      // gets a minted chip below).
+      const color = graphNodeVisualColor(node.kind, node.label);
+      // The name, plus the two things the canvas has always printed next to it:
+      // how many actions touch an entity, and the `+N` neighbours the budget is
+      // holding back. All kinds use the same label box and wrapping rules.
+      const text = [
+        node.kind === 'time_window'
+          ? `◷ ${formatSearchWindowNodeLabel(node.earliest, node.latest)}`
+          : shortLabel(node.label, 24),
+        // Entities carry how many actions touch them — a host used by six
+        // observations is not the same lead as a domain seen once.
+        node.kind !== 'observation' && node.kind !== 'time_window' && (node.alert_count ?? 0) > 1
+          ? `·${node.alert_count}`
+          : '',
+        // `+N` = neighbours the budget is holding back, expandable.`
+        collapsed > 0 ? `+${collapsed}` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const box = nodeLabelBox(text, {
+        fill: meta.fill,
+        minWidth: meta.width * 1.6,
+        minHeight: meta.height * 1.25,
+        scale: nodeScale,
+      });
       return {
         classes: collapsed > 0 ? 'collapsed' : undefined,
         data: {
           id: node.id,
-          label: [
-            node.kind === 'observation' ? shortLabel(node.label, 22) : shortLabel(node.label, 24),
-            // Entities carry how many actions touch them — a host used by six
-            // observations is not the same lead as a domain seen once.
-            node.kind !== 'observation' && (node.alert_count ?? 0) > 1
-              ? `·${node.alert_count}`
-              : '',
-            // `+N` = neighbours the budget is holding back, expandable.`
-            collapsed > 0 ? `+${collapsed}` : '',
-          ]
-            .filter(Boolean)
-            .join(' '),
-          fullLabel: node.label,
+          label: box.label,
+          fullLabel:
+            node.kind === 'time_window'
+              ? formatSearchWindowDetail(node.earliest, node.latest, node.search_time)
+              : node.label,
           kind: node.kind,
           collapsed,
           alertCount: node.alert_count ?? 0,
+          observationCount: node.observation_count ?? (node.observation_key ? 1 : 0),
+          observationKeys: node.observation_keys ?? (node.observation_key ? [node.observation_key] : []),
           techniques: node.techniques ?? [],
+          earliest: node.earliest ?? null,
+          latest: node.latest ?? null,
+          searchTime: node.search_time ?? null,
           observationKey: node.observation_key ?? null,
           // Full key for entity/key nodes — the label on the canvas is truncated.
           token: node.token ?? null,
-          // Colour comes from the same KIND_META the legend chip renders, so
-          // the toolbar and the canvas can never disagree about what a kind
-          // looks like. A kind missing from the table falls back to the
-          // generic key look (and gets a minted chip below).
-          color:
-            node.kind === 'observation'
-              ? observationColor(node.label)
-              : metaForKind(node.kind).color,
+          color,
+          // The silhouette is sized from its own label, and the label is
+          // printed on the fill, so both travel with the element.
+          w: box.width,
+          h: box.height,
+          labelFontSize: box.fontSize,
+          labelMinFontSize: nodeLabelMinFontSize(nodeScale),
+          labelInk: node.kind === 'observation' ? '#0b1220' : labelInkFor(color),
+          // The outline travels with the ink, not the theme: a theme-coloured
+          // outline around ink of the same polarity erased the name wherever it
+          // overhung the silhouette (dark theme, dark ink).
+          labelHalo: labelHaloFor(
+            node.kind === 'observation' ? '#0b1220' : labelInkFor(color)
+          ),
         },
       };
     });
@@ -1206,8 +1689,13 @@ export function CandidateGraphView({
       // entity pair) drawn as a relation: role on the label, ×N when folded.
       const isAction = edge.kind === 'OBSERVATION';
       const collapsedCount = Math.max(0, (edge.count ?? 1) - 1);
+      const actionRole = edge.role ?? 'action';
+      const actionDetail = actionRole.includes(':')
+        ? actionRole.split(':').slice(1).join(':').trim()
+        : actionRole;
+      const compactActionRole = shortLabel(actionDetail || actionRole, 18);
       const label = isAction
-        ? [shortLabel(edge.role ?? 'action', 24), collapsedCount > 0 ? `×${edge.count}` : '']
+        ? [compactActionRole, collapsedCount > 0 ? `×${edge.count}` : '']
             .filter(Boolean)
             .join(' ')
         : isCorrelation
@@ -1229,9 +1717,21 @@ export function CandidateGraphView({
           label,
           // Cytoscape cannot map a role string to a colour, so the colour the
           // role resolves to travels with the element.
-          color: isAction ? observationColor(edge.role) : '#334155',
+          color: graphEdgeVisualColor(
+            edge.kind,
+            edge.role,
+            edge.kind === 'CONTRIBUTES_KEY' ? 'key' : undefined,
+            '#334155',
+          ),
           alertCount: edge.alert_count ?? 0,
           actionCount: edge.count ?? 1,
+          labelFontSize: isAction
+            ? nodeScale === 4 ? 10 : nodeScale === 3 ? 8 : 7
+            : 8,
+          labelMinFontSize: isAction
+            ? nodeScale === 4 ? 8 : nodeScale === 3 ? 7 : 6
+            : 8,
+          labelRotation: '0deg',
         },
       });
     }
@@ -1245,7 +1745,10 @@ export function CandidateGraphView({
     expandedDepths,
     neighbourBudget,
     showPairs,
-    strongestPairs,
+    minLinkScore,
+    observationMode,
+    nodeScale,
+    mergeSameActions,
   ]);
 
   /**
@@ -1267,6 +1770,31 @@ export function CandidateGraphView({
   }, [elements]);
 
   /**
+   * The graph the orbit view draws.
+   *
+   * The 2D canvas does not draw the raw payload: in `node` mode identical
+   * observations are folded into one hub and every link id is rebuilt around the
+   * folded endpoints (`buildDisplayObservationProjection`). Handing 3D the raw
+   * graph left its `drawnEdgeIds` filter matching nothing — SHOW, the neighbour
+   * budget and the pair toggle all filter by the *canvas's* ids — so the scene
+   * drew a campaign with no links at all. Projecting first is what makes those
+   * id sets meaningful in the orbit view too.
+   */
+  // Projected edges cache for use in event-handler closures that can't read useMemo values.
+  const graph3dEdgesRef = useRef<CandidateGraphEdge[]>([]);
+  const graph3d = useMemo(() => {
+    if (!graph) return null;
+    return {
+      ...graph,
+      nodes: clusterProjection.nodes,
+      edges: clusterProjection.edges,
+    };
+  }, [graph, clusterProjection]);
+  useEffect(() => {
+    graph3dEdgesRef.current = graph3d?.edges ?? [];
+  }, [graph3d]);
+
+  /**
    * The order the graph draws itself in: alert time, earliest first.
    *
    * Observation nodes carry the time of the first alert that reports them; an
@@ -1275,8 +1803,11 @@ export function CandidateGraphView({
    * undated payload still reveals coherently.
    */
   const revealOrder = useMemo(() => {
-    const graphNodes = graph?.nodes ?? [];
-    const graphEdges = graph?.edges ?? [];
+    // Use the projected graph (same IDs as Cytoscape) so folded/merged nodes
+    // are included. Using the raw `graph` prop here left merged observation hubs
+    // with new IDs absent from the reveal list, keeping them permanently hidden.
+    const graphNodes = graph3d?.nodes ?? [];
+    const graphEdges = graph3d?.edges ?? [];
     const observationTime = new Map<string, number>();
     for (const event of timeline ?? []) {
       if (!event.observation_key || !event.time) continue;
@@ -1318,12 +1849,13 @@ export function CandidateGraphView({
     // A link appears in the same beat as its second endpoint, never before it:
     // on equal times nodes sort ahead of edges, so `max(from, to)` is enough.
     const isEdge = new Set(edgeIds);
-    return [...nodeIds, ...edgeIds].sort((a, b) => {
+    const rawOrder = [...nodeIds, ...edgeIds].sort((a, b) => {
       const left = nodeTime.get(a) ?? edgeTime.get(a) ?? Number.POSITIVE_INFINITY;
       const right = nodeTime.get(b) ?? edgeTime.get(b) ?? Number.POSITIVE_INFINITY;
       return left - right || Number(isEdge.has(a)) - Number(isEdge.has(b)) || a.localeCompare(b);
     });
-  }, [graph, timeline]);
+    return rawOrder;
+  }, [graph3d, timeline]);
 
   // Surfacing a render failure is a side effect of building the canvas, and
   // the state write is deferred so the effect body stays free of synchronous
@@ -1349,6 +1881,13 @@ export function CandidateGraphView({
       return id && position ? [{ nodeId: id, position }] : [];
     });
     const keepArrangement = pinned.length > 0;
+    // A new instance starts from its own positions (fresh, or the arrangement
+    // restored above); whatever frame the previous instance was drawn with
+    // belongs to that canvas, not this one.
+    naturalPositionsRef.current = keepArrangement
+      ? new Map(pinned.map((pin) => [pin.nodeId, pin.position] as const))
+      : null;
+    frameRef.current = null;
 
     let cy: Core;
     try {
@@ -1369,19 +1908,32 @@ export function CandidateGraphView({
               'background-color': 'data(color)',
               'background-opacity': 0.9,
               label: 'data(label)',
-              'font-size': 10,
-              color: palette.ink,
-              'text-valign': 'bottom',
-              'text-margin-y': 6,
+              'font-size': 'data(labelFontSize)',
+              'min-zoomed-font-size': 'data(labelMinFontSize)',
               'text-outline-width': 2,
-              'text-outline-color': palette.surface,
+              'text-outline-color': 'data(labelHalo)',
+              // The name is printed *inside* the silhouette, so it takes the ink
+              // that contrasts with the node's own fill (white on the purple
+              // host, near-black on the lime URL) instead of the theme's ink.
+              // A halo would only fight the fill it sits on.
+              color: 'data(labelInk)',
+              'text-valign': 'center',
+              'text-halign': 'center',
+              'text-justification': 'center',
+              'text-margin-y': 0,
+              // The breaks are already in `data(label)` (see `nodeLabelBox`), but
+              // cytoscape only honours a hard `\n` when wrapping is on — with
+              // `none` the whole name is painted on one line, straight through
+              // the silhouette. The width cap is the node's own width, which the
+              // box was sized to hold, so no extra break is ever introduced.
               'text-wrap': 'wrap',
-              'text-max-width': '112px',
-              // Below this zoom the labels collapse into mush; hiding them keeps
-              // the silhouette legible until the analyst zooms in on a cluster.
-              'min-zoomed-font-size': 7,
-              width: 30,
-              height: 30,
+              'text-max-width': 'data(w)',
+              'line-height': 1.2,
+              // Both dimensions come from the wrapped label, so a long hostname
+              // widens its own house instead of hanging off the canvas. The
+              // minimum rendered font keeps fitted names readable inside it.
+              width: 'data(w)',
+              height: 'data(h)',
               'border-width': 2,
               'border-color': palette.surface,
             } as never,
@@ -1391,11 +1943,10 @@ export function CandidateGraphView({
           ...KIND_META.map((meta) => ({
             selector: `node[kind = "${meta.kind}"]`,
             style: {
-              shape: meta.shape,
-              width: meta.width,
-              height: meta.height,
+              // Only the silhouette lives here: the box is per node, sized from
+              // that node's own label (`data(w)` / `data(h)` above).
+              shape: meta.shape === 'clock' ? 'ellipse' : meta.shape,
               ...(meta.points ? { 'shape-polygon-points': meta.points } : {}),
-              ...(meta.kind === 'observation' ? { 'font-weight': 'bold' } : {}),
             },
           })) as never,
           {
@@ -1414,7 +1965,7 @@ export function CandidateGraphView({
               'transition-property': 'opacity',
               'transition-duration': '230ms',
               'transition-timing-function': 'ease-in-out',
-              width: 1,
+              width: nodeScale / 2,
               // Anything a projection adds without a rule of its own still has to
               // be readable on the canvas; #334155 was not.
               'line-color': palette.edge,
@@ -1427,7 +1978,7 @@ export function CandidateGraphView({
             selector: 'edge[kind = "CORRELATION"]',
             style: {
               'line-color': palette.scoreLine,
-              width: 'mapData(score, 1, 12, 1.5, 6)',
+              width: `mapData(score, 1, 12, ${(1.5 * (nodeScale / 2)).toFixed(2)}, ${(6 * (nodeScale / 2)).toFixed(2)})`,
               opacity: 0.85,
               label: 'data(label)',
               'font-size': 8,
@@ -1442,7 +1993,7 @@ export function CandidateGraphView({
             selector: 'edge[kind = "MATCHES_HASH"]',
             style: {
               'line-color': '#22c55e',
-              width: 'mapData(weight, 1, 3, 1, 3)',
+              width: `mapData(weight, 1, 3, ${(nodeScale / 2).toFixed(2)}, ${(3 * (nodeScale / 2)).toFixed(2)})`,
               opacity: 0.7,
             } as never,
           },
@@ -1450,7 +2001,7 @@ export function CandidateGraphView({
             selector: 'edge[kind = "INVOKES_PROCESS"]',
             style: {
               'line-color': '#14b8a6',
-              width: 'mapData(weight, 1, 3, 1, 3)',
+              width: `mapData(weight, 1, 3, ${(nodeScale / 2).toFixed(2)}, ${(3 * (nodeScale / 2)).toFixed(2)})`,
               opacity: 0.7,
             } as never,
           },
@@ -1458,7 +2009,7 @@ export function CandidateGraphView({
             selector: 'edge[kind = "CONTRIBUTES_KEY"]',
             style: {
               'line-color': palette.inkMuted,
-              width: 'mapData(weight, 1, 3, 1, 3)',
+              width: `mapData(weight, 1, 3, ${(nodeScale / 2).toFixed(2)}, ${(3 * (nodeScale / 2)).toFixed(2)})`,
               opacity: 0.6,
             } as never,
           },
@@ -1470,7 +2021,7 @@ export function CandidateGraphView({
             selector: 'edge[kind = "OBSERVED_ON"]',
             style: {
               'line-color': '#8b5cf6',
-              width: 1.4,
+              width: 1.4 * (nodeScale / 2),
               opacity: 0.6,
             } as never,
           },
@@ -1478,7 +2029,7 @@ export function CandidateGraphView({
             selector: 'edge[kind = "INVOLVES_USER"]',
             style: {
               'line-color': '#ec4899',
-              width: 1.4,
+              width: 1.4 * (nodeScale / 2),
               opacity: 0.6,
             } as never,
           },
@@ -1486,7 +2037,7 @@ export function CandidateGraphView({
             selector: 'edge[kind = "USES_IP"]',
             style: {
               'line-color': '#3b82f6',
-              width: 1.4,
+              width: 1.4 * (nodeScale / 2),
               opacity: 0.6,
             } as never,
           },
@@ -1494,7 +2045,7 @@ export function CandidateGraphView({
             selector: 'edge[kind = "QUERIED_DOMAIN"]',
             style: {
               'line-color': '#f59e0b',
-              width: 1.4,
+              width: 1.4 * (nodeScale / 2),
               opacity: 0.6,
             } as never,
           },
@@ -1505,11 +2056,25 @@ export function CandidateGraphView({
             selector: 'edge[kind = "OBSERVATION"]',
             style: {
               'line-color': 'data(color)',
-              width: 'mapData(alertCount, 1, 40, 1.5, 5)',
+              width: `mapData(alertCount, 1, 40, ${(1.5 * (nodeScale / 2)).toFixed(2)}, ${(5 * (nodeScale / 2)).toFixed(2)})`,
               opacity: 0.9,
-              label: 'data(label)',
-              'font-size': 8,
+              label: '',
+              'text-opacity': 0,
+              'font-size': 'data(labelFontSize)',
+              'min-zoomed-font-size': 'data(labelMinFontSize)',
               color: palette.actionInk,
+              // Use the computed readable angle with an explicit degree unit.
+              // This keeps the text along the line and never prints it upside down.
+              'text-rotation': 'data(labelRotation)',
+              'text-halign': 'center',
+              'text-valign': 'center',
+              'text-margin-x': 0,
+              'text-margin-y': 0,
+              'text-background-color': palette.surface,
+              'text-background-opacity': 0.96,
+              'text-background-padding': 3,
+              'text-background-shape': 'roundrectangle',
+              'text-wrap': 'none',
               'text-outline-width': 2,
               'text-outline-color': palette.surface,
             } as never,
@@ -1532,7 +2097,7 @@ export function CandidateGraphView({
             style: {
               'line-color': 'data(hoverColor)',
               'target-arrow-color': 'data(hoverColor)',
-              width: 3,
+              width: 3 * (nodeScale / 2),
               opacity: 1,
               'z-index': 90,
             } as never,
@@ -1542,7 +2107,7 @@ export function CandidateGraphView({
             style: {
               'line-color': palette.edgeStrong,
               'target-arrow-color': palette.edgeStrong,
-              width: 3.5,
+              width: 3.5 * (nodeScale / 2),
               opacity: 1,
               'z-index': 99,
             } as never,
@@ -1574,27 +2139,26 @@ export function CandidateGraphView({
             style: { 'text-opacity': 0 } as never,
           },
           {
-            // The row the analyst clicked. Same teal language as the 3D halo
-            // (`activeId`), so "the leaf I just picked" reads the same in both
-            // views.
+            // The row the analyst clicked. The warm red underlay and border stay
+            // separate from the node kind colours, including teal, green and amber.
             selector: 'node.entity-active',
             style: {
               'underlay-color': palette.selection,
-              'underlay-opacity': 0.45,
-              'underlay-padding': 10,
+              'underlay-opacity': 0.58,
+              'underlay-padding': 11,
               'border-width': 4,
               'border-color': palette.selectionBorder,
             } as never,
           },
           {
-            // Focusing a bubble marks every node it holds: the same teal
-            // language, one step softer than a single picked row, because a
-            // cluster is a set and hundreds of full-strength halos glare.
+            // Focusing a bubble marks every member with the same warm red selection
+            // language. It is slightly softer than a single node but still has
+            // enough border contrast to remain clear across dense clusters.
             selector: 'node.cluster-active',
             style: {
               'underlay-color': palette.selection,
-              'underlay-opacity': 0.28,
-              'underlay-padding': 7,
+              'underlay-opacity': 0.38,
+              'underlay-padding': 9,
               'border-width': 3,
               'border-color': palette.selectionBorder,
             } as never,
@@ -1633,12 +2197,12 @@ export function CandidateGraphView({
               animate: true,
               animationDuration: 300,
               fit: true,
-              padding: 40,
+              padding: 40 * (nodeScale / 2),
               continuous: true,
               avoidOverlap: true,
               handleDisconnected: true,
               nodeSpacing: (node: { degree(): number }) =>
-                10 + Math.min(24, node.degree() * 2),
+                (10 + Math.min(24, node.degree() * 2)) * (nodeScale / 2),
               idealEdgeLength: (edge: {
                 source(): { degree(): number };
                 target(): { degree(): number };
@@ -1646,7 +2210,7 @@ export function CandidateGraphView({
                 edgeLengthFor(
                   Math.max(edge.source().degree(), edge.target().degree()),
                   spacing
-                ),
+                ) * (nodeScale / 2),
               // A stronger link behaves as a stiffer spring.
               edgeElasticity: (edge: { data(name: string): unknown }) => {
                 const weight = Math.max(0, Number(edge.data('weight') ?? 1));
@@ -1659,13 +2223,17 @@ export function CandidateGraphView({
               animate: false,
               randomize: !keepArrangement,
               fit: !keepArrangement,
-              ...spacingParams(spacing),
+              ...spacingParams(spacing, nodeScale),
               packComponents: !keepArrangement,
               uniformNodeDimensions: false,
               // Nodes already on screen are fixed where they were; only the ones
               // that just appeared are laid out.
               ...(keepArrangement
-                ? { fixedNodeConstraint: pinned, numIter: 600, idealEdgeLength: 90 }
+                ? {
+                    fixedNodeConstraint: pinned,
+                    numIter: 600,
+                    idealEdgeLength: 180 * (nodeScale / 2),
+                  }
                 : {}),
             }) as never,
       });
@@ -1681,7 +2249,7 @@ export function CandidateGraphView({
     // immediately when the container is already measurable; otherwise let the
     // ResizeObserver do it when the real size arrives.
     if ((containerRef.current?.clientWidth ?? 0) > 0) {
-      cy.fit(cy.elements(), 56);
+      cy.fit(cy.elements(), fitPadding(cy.width(), cy.height()));
       pendingInitialFitRef.current = false;
     } else {
       pendingInitialFitRef.current = true;
@@ -1696,19 +2264,30 @@ export function CandidateGraphView({
      */
     const magneticPass = () => {
       if (!magnetic) return;
-      const current = cy.nodes().map((node) => ({ id: node.id(), ...node.position() }));
+      const current = cy.nodes().map((node) => ({
+        id: node.id(),
+        ...node.position(),
+        // Outline size, so the pass keeps two wide nodes off each other instead
+        // of spacing them by a constant meant for dots.
+        width: node.width(),
+        height: node.height(),
+      }));
       const links: MagneticEdge[] = [];
+      const actionLabelFloor = nodeScale === 4 ? 700 : nodeScale === 3 ? 525 : 350;
       cy.edges().forEach((edge) => {
         if (edge.data('kind') === 'CORRELATION') return;
         links.push({
           source: edge.data('source'),
           target: edge.data('target'),
           weight: Number(edge.data('weight') ?? 1),
+          labelLengthFloor:
+            edge.data('kind') === 'OBSERVATION' ? actionLabelFloor : 0,
         });
       });
       const relaxed = applyMagnetism(current, links, {
-        targetLength: spacing === 'roomy' ? 150 : 105,
-        padding: spacing === 'roomy' ? 20 : 14,
+        targetLength: (spacing === 'roomy' ? 128 : 92) * (nodeScale / 2),
+        gap: (spacing === 'roomy' ? 24 : 16) * (nodeScale / 2),
+        labelLengthFloor: actionLabelFloor,
       });
       cy.batch(() => {
         cy.nodes().forEach((node) => {
@@ -1723,20 +2302,72 @@ export function CandidateGraphView({
     // it settles, then fit the (now larger) picture instead of the overlapping
     // one the fit inside the layout config measured. A rebuild that kept the
     // arrangement (hide / remove from the entity list) must not re-pack it.
-    cy.one('layoutstop', () => {
+    /**
+     * The passes that run once the layout has *really* stopped.
+     *
+     * Cytoscape reports `layoutstop` before fcose has applied its positions —
+     * every node is still packed around the origin at that moment — so running
+     * the community spread and the magnetic pass straight from the event moved a
+     * picture that did not exist yet, and the next frame replaced it. The settle
+     * is debounced instead: another layout event restarts the timer, and the work
+     * happens once the nodes have stopped moving.
+     */
+    const settle = () => {
+      if (cy.destroyed()) return;
       // Live physics owns the positions: the community spread and the magnetic
       // pass would both fight the running simulation.
       if (!keepArrangement && !liveLayout) {
-        spreadClusters(cy, clusterPartition, spacing === 'roomy');
+        spreadClusters(cy, clusterPartition, spacing === 'roomy', nodeScale);
       }
       if (!liveLayout) magneticPassRef.current?.();
-      if (!keepArrangement) {
-        cy.fit(cy.elements(), 56);
-      }
+      if (!liveLayout) separateNodePairs(cy, nodeScale);
+      // Spend the canvas instead of leaving margin, whichever layout produced the
+      // picture: a restored arrangement arrives unframed and has to fill this
+      // panel too. The snapshot is taken *unframed*, so a rail opening or closing
+      // reframes the same picture instead of widening it step by step, and the
+      // ResizeObserver retries the stretch when the modal was still 0×0 while the
+      // layout settled.
+      naturalPositionsRef.current = naturalPositions(cy, frameRef.current);
+      frameRef.current = null;
+      stretchInto(cy, naturalPositionsRef.current, frameRef);
+      // Labels follow the lines they were just moved with.
+      alignEdgeLabels(cy);
+      cy.fit(cy.elements(), fitPadding(cy.width(), cy.height()));
+      actionLabelFitZoomRef.current = cy.zoom();
+      actionLabelsSyncRef.current?.();
       if (fitAfterLayoutRef.current) {
         fitAfterLayoutRef.current = false;
-        cy.fit(cy.elements(), 56);
+        cy.fit(cy.elements(), fitPadding(cy.width(), cy.height()));
+        actionLabelFitZoomRef.current = cy.zoom();
+        actionLabelsSyncRef.current?.();
       }
+    };
+    let cancelSettle: (() => void) | null = null;
+    const resettle = () => {
+      cancelSettle?.();
+      cancelSettle = whenSettled(cy, settle);
+    };
+    // Any later layout (a constrained settle after a drag, a reset) can also
+    // move an edge out from under its caption; so can a released drag.
+    cy.on('layoutstop', resettle);
+    cy.on('free', 'node', () => {
+      // Where the analyst dropped a node (and dragged its neighbourhood) is now
+      // the arrangement: read it back unframed, ready for the next frame.
+      naturalPositionsRef.current = naturalPositions(cy, frameRef.current);
+      alignEdgeLabels(cy);
+      actionLabelsSyncRef.current?.();
+    });
+    // The layout can also finish before this listener exists: one settle is
+    // always watched for.
+    resettle();
+
+    // Remember when the camera is the analyst's, not ours: a panel opening or
+    // closing must only re-frame a picture nobody has navigated yet.
+    cy.on('zoom', (event) => {
+      if (event.originalEvent) cameraTouchedRef.current = true;
+    });
+    cy.on('pan', (event) => {
+      if (event.originalEvent) cameraTouchedRef.current = true;
     });
 
     // Dragging one node used to move only that node: every edge stretched and
@@ -1762,7 +2393,7 @@ export function CandidateGraphView({
         // Start from what is on screen, not from a random seed — the analyst's
         // arrangement is the input, the settle only removes overlaps around it.
         randomize: false,
-        ...spacingParams(spacing),
+        ...spacingParams(spacing, nodeScale),
         numIter: 1500,
         packComponents: false,
         // The dropped node stays exactly where it was placed. Everything else
@@ -1807,40 +2438,63 @@ export function CandidateGraphView({
 
       pull(firstHop, 0.6);
       pull(secondHop, 0.28);
+      actionLabelsSyncRef.current?.();
     });
 
     cy.on('dragfree', 'node', () => {
       const released = dragOrigin?.nodeId;
       dragOrigin = null;
+      actionLabelsSyncRef.current?.();
       if (!autoTidyRef.current || !released) return;
       settleAround(released);
     });
 
-    cy.on('tap', 'node', (event) => {
+    const nodeFromEvent = (event: EventObject): CandidateGraphNode => {
       const data = event.target.data();
-      setActiveEntityId(data.id);
+      return {
+        id: data.id,
+        kind: data.kind,
+        // The rail shows the untruncated name, never the canvas label.
+        label: data.fullLabel ?? data.label,
+        alert_count: data.alertCount,
+        observation_count: data.observationCount ?? (data.observationKey ? 1 : 0),
+        observation_keys: data.observationKeys ?? (data.observationKey ? [data.observationKey] : []),
+        techniques: data.techniques,
+        observation_key: data.observationKey,
+        token: data.token ?? null,
+        earliest: data.earliest ?? null,
+        latest: data.latest ?? null,
+        search_time: data.searchTime ?? null,
+      };
+    };
+
+    cy.on('tap', 'node', (event) => {
+      const node = nodeFromEvent(event);
+      setActiveEntityId(node.id);
       onSelectEdgeRef.current?.(null);
-      onSelectNodeRef.current?.(
-        {
-          id: data.id,
-          kind: data.kind,
-          // The rail shows the untruncated name, never the canvas label.
-          label: data.fullLabel ?? data.label,
-          alert_count: data.alertCount,
-          techniques: data.techniques,
-          observation_key: data.observationKey,
-          token: data.token ?? null,
-        },
-        'canvas'
-      );
+      onSelectNodeRef.current?.(node, 'canvas');
+    });
+
+    const openNodeDetails = (event: EventObject) => {
+      const node = nodeFromEvent(event);
+      setActiveEntityId(node.id);
+      onSelectEdgeRef.current?.(null);
+      onSelectNodeRef.current?.(node, 'canvas');
+      onOpenDetailsRef.current?.(node.id, node);
+    };
+    cy.on('dbltap', 'node', openNodeDetails);
+    cy.on('cxttap', 'node', (event) => {
+      event.preventDefault();
+      openNodeDetails(event);
     });
 
     // Tapping a pair link opens the pair inspector: score breakdown plus, for
     // L3, the third observation and the two keys that produced the point.
     cy.on('tap', 'edge', (event) => {
+      const edgeId = String(event.target.id());
       setActiveEntityId(null);
       onSelectNodeRef.current?.(null);
-      onSelectEdgeRef.current?.(event.target.id());
+      onSelectEdgeRef.current?.(edgeId, graph3dEdgesRef.current.find((e) => e.id === edgeId) ?? null);
     });
 
     cy.on('tap', (event) => {
@@ -1858,6 +2512,7 @@ export function CandidateGraphView({
       element.removeClass('faded');
       element.connectedEdges().removeClass('faded');
       element.connectedEdges().connectedNodes().removeClass('faded');
+      actionLabelsSyncRef.current?.();
     };
 
     /**
@@ -1889,8 +2544,13 @@ export function CandidateGraphView({
         y: point.y,
         kind: String(data.kind ?? ''),
         label: String(data.fullLabel ?? data.label ?? ''),
+        detail:
+          String(data.kind ?? '') === 'time_window'
+            ? formatSearchWindowDetail(data.earliest, data.latest, data.searchTime)
+            : null,
         token: data.token ?? null,
         alerts: Number(data.alertCount ?? 0),
+        observations: Number(data.observationCount ?? (data.observationKey ? 1 : 0)),
         collapsed: Number(data.collapsed ?? 0),
       });
     });
@@ -1901,6 +2561,7 @@ export function CandidateGraphView({
     });
     cy.on('mouseout', 'node', () => {
       cy.elements().removeClass('faded');
+      actionLabelsSyncRef.current?.();
       setHovered(null);
     });
 
@@ -1917,11 +2578,12 @@ export function CandidateGraphView({
       // Merge, do not replace: members hidden by a collapsed bubble are not in
       // this instance, and their last position is what re-expands them in place.
       const snapshot = new Map(positionsRef.current);
-      cy.nodes().forEach((node) => {
-        snapshot.set(node.id(), { ...node.position() });
-      });
+      for (const [id, position] of naturalPositions(cy, frameRef.current)) {
+        snapshot.set(id, position);
+      }
       positionsRef.current = snapshot;
       magneticPassRef.current = null;
+      cancelSettle?.();
       setHovered(null);
       cy.destroy();
       cyRef.current = null;
@@ -1938,7 +2600,144 @@ export function CandidateGraphView({
     liveLayout,
     palette,
     theme,
+    nodeScale,
   ]);
+
+  // Action-edge captions are HTML plates because Cytoscape canvas text does
+  // not reliably paint at the line midpoint after fit/resize. Reuse the exact
+  // rendered endpoints so text follows the same angle as the visible line.
+  useEffect(() => {
+    const cy = cyRef.current;
+    if (!cy || show3d || !labels2d) {
+      setActionEdgeLabels([]);
+      return;
+    }
+
+    let frame = 0;
+    let liveFrame = 0;
+    let lastLivePaint = 0;
+
+    const paintActionEdgeLabels = () => {
+      if (!cyRef.current) return;
+      const baseFontSize = nodeScale === 4 ? 10 : nodeScale === 3 ? 8 : 7;
+      const fontSize = scaleActionEdgeLabelFontSize(
+        baseFontSize,
+        cy.zoom(),
+        actionLabelFitZoomRef.current
+      );
+      const protectedBoxes: ActionEdgeLabelBox[] = [];
+      cy.nodes().forEach((node) => {
+        if (!node.visible()) return;
+        protectedBoxes.push(node.renderedBoundingBox({ includeLabels: false }));
+      });
+      const next: ActionEdgeLabelOverlay[] = [];
+      cy.edges('[kind = "OBSERVATION"]').forEach((edge) => {
+        if (!edge.visible()) return;
+        const source = edge.source().renderedPosition();
+        const target = edge.target().renderedPosition();
+        const renderedMidpoint = edge.renderedMidpoint();
+        const midpoint = {
+          x: Number.isFinite(renderedMidpoint.x)
+            ? renderedMidpoint.x
+            : (source.x + target.x) / 2,
+          y: Number.isFinite(renderedMidpoint.y)
+            ? renderedMidpoint.y
+            : (source.y + target.y) / 2,
+        };
+        const label = String(edge.data('label') ?? 'action');
+        const labelWidth = label.length * fontSize * 0.62 + 10;
+        const labelHeight = fontSize * 1.4 + 6;
+        const sourceBox = edge.source().renderedBoundingBox({ includeLabels: false });
+        const targetBox = edge.target().renderedBoundingBox({ includeLabels: false });
+        const placed = chooseActionEdgeLabelPoint(
+          source,
+          target,
+          midpoint,
+          sourceBox,
+          targetBox,
+          labelWidth,
+          labelHeight,
+          protectedBoxes.length > 0 ? protectedBoxes : [sourceBox, targetBox]
+        );
+        next.push({
+          id: edge.id(),
+          label,
+          x: placed.point.x,
+          y: placed.point.y,
+          angle: readableEdgeAngle(target.x - source.x, target.y - source.y),
+          fontSize,
+          color: String(edge.data('color') ?? '#334155'),
+          muted: edge.hasClass('faded'),
+          visible: placed.visible,
+        });
+      });
+      setActionEdgeLabels((previous) => {
+        if (
+          previous.length === next.length &&
+          previous.every((entry, index) => {
+            const candidate = next[index];
+            return candidate !== undefined &&
+              entry.id === candidate.id &&
+              entry.label === candidate.label &&
+              entry.x === candidate.x &&
+              entry.y === candidate.y &&
+              entry.angle === candidate.angle &&
+              entry.fontSize === candidate.fontSize &&
+              entry.color === candidate.color &&
+              entry.muted === candidate.muted &&
+              entry.visible === candidate.visible;
+          })
+        ) {
+          return previous;
+        }
+        return next;
+      });
+    };
+
+    const syncActionEdgeLabels = () => {
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(paintActionEdgeLabels);
+    };
+
+    const liveLoop = (timestamp: number) => {
+      if (timestamp - lastLivePaint >= 32) {
+        paintActionEdgeLabels();
+        lastLivePaint = timestamp;
+      }
+      liveFrame = window.requestAnimationFrame(liveLoop);
+    };
+
+    actionLabelsSyncRef.current = syncActionEdgeLabels;
+    actionLabelFitZoomRef.current = cy.zoom();
+    syncActionEdgeLabels();
+    if (liveLayout) {
+      liveFrame = window.requestAnimationFrame(liveLoop);
+    }
+    cy.on('pan', syncActionEdgeLabels);
+    cy.on('zoom', syncActionEdgeLabels);
+    cy.on('position', 'node', syncActionEdgeLabels);
+    cy.on('drag', 'node', syncActionEdgeLabels);
+    cy.on('dragfree', 'node', syncActionEdgeLabels);
+    cy.on('free', 'node', syncActionEdgeLabels);
+    cy.on('resize', syncActionEdgeLabels);
+    cy.on('render', syncActionEdgeLabels);
+    cy.on('layoutstop', syncActionEdgeLabels);
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.cancelAnimationFrame(liveFrame);
+      actionLabelsSyncRef.current = null;
+      cy.off('pan', syncActionEdgeLabels);
+      cy.off('zoom', syncActionEdgeLabels);
+      cy.off('position', 'node', syncActionEdgeLabels);
+      cy.off('drag', 'node', syncActionEdgeLabels);
+      cy.off('dragfree', 'node', syncActionEdgeLabels);
+      cy.off('free', 'node', syncActionEdgeLabels);
+      cy.off('resize', syncActionEdgeLabels);
+      cy.off('render', syncActionEdgeLabels);
+      cy.off('layoutstop', syncActionEdgeLabels);
+    };
+  }, [elements, labels2d, liveLayout, show3d, nodeScale]);
 
   // Mark the edge the parent is inspecting. The panel below the canvas and the
   // highlighted link must be the same object, or the analyst has to guess which
@@ -2116,8 +2915,9 @@ export function CandidateGraphView({
    * filter, Focus or a Remove had taken it off the canvas.
    */
   const activateEntity = (id: string) => {
-    setHiddenNodes((current) => removeFrom(current, [id]));
-    setRemovedNodes((current) => removeFrom(current, [id]));
+    const rawIds = [...rawIdsForProjectedIds([id])];
+    setHiddenNodes((current) => removeFrom(current, rawIds));
+    setRemovedNodes((current) => removeFrom(current, rawIds));
     setActiveEntityId(id);
     // One highlight at a time: a single row and a whole bubble at once was two
     // answers to "what did I just pick?".
@@ -2129,12 +2929,44 @@ export function CandidateGraphView({
     if (node) onSelectNode?.(node, 'list');
   };
 
+  /**
+   * Frame the drawn graph inside the canvas it is actually drawn in.
+   *
+   * The padding scales with the shorter side instead of being a fixed 56px, so a
+   * small panel does not lose a tenth of itself to margin and a large one is not
+   * left with the picture floating in the middle.
+   */
+  const frameGraph = (animate = false) => {
+    const cy = cyRef.current;
+    if (!cy) return;
+    const padding = fitPadding(cy.width(), cy.height());
+    if (animate) {
+      cy.animate(
+        { fit: { eles: cy.elements(), padding } },
+        {
+          duration: 250,
+          complete: () => {
+            actionLabelFitZoomRef.current = cy.zoom();
+            actionLabelsSyncRef.current?.();
+          },
+        }
+      );
+    } else {
+      cy.fit(cy.elements(), padding);
+      actionLabelFitZoomRef.current = cy.zoom();
+      actionLabelsSyncRef.current?.();
+    }
+    // A fresh frame is a clean slate: the next size change may re-frame again
+    // without asking the analyst.
+    cameraTouchedRef.current = false;
+  };
+
   const fit = () => {
     if (show3d && graph3dRef.current) {
       graph3dRef.current.fit();
       return;
     }
-    cyRef.current?.animate({ fit: { eles: cyRef.current.elements(), padding: 48 } }, { duration: 250 });
+    frameGraph(true);
   };
 
   /**
@@ -2192,7 +3024,7 @@ export function CandidateGraphView({
     }
     window.setTimeout(() => {
       const cy = cyRef.current;
-      if (cy) cy.fit(cy.elements(), 56);
+      if (cy) frameGraph();
     }, 140);
   };
 
@@ -2238,7 +3070,6 @@ export function CandidateGraphView({
     while (target < schedule.length && schedule[target] <= fraction) target += 1;
     target = Math.min(list.length, target);
     const current = revealIndexRef.current;
-    if (target === current) return;
     cy.batch(() => {
       if (target > current) {
         for (let index = current; index < target; index += 1) {
@@ -2248,6 +3079,15 @@ export function CandidateGraphView({
         for (let index = target; index < current; index += 1) {
           cy.getElementById(list[index]).addClass('reveal-hidden');
         }
+      }
+    });
+    cy.edges().forEach((edge) => {
+      const sourceVisible = !edge.source().hasClass('reveal-hidden');
+      const targetVisible = !edge.target().hasClass('reveal-hidden');
+      if (replayEdgeIsVisible(sourceVisible, targetVisible)) {
+        edge.removeClass('reveal-hidden');
+      } else {
+        edge.addClass('reveal-hidden');
       }
     });
     revealIndexRef.current = target;
@@ -2273,6 +3113,7 @@ export function CandidateGraphView({
     if (fraction >= 1) {
       revealElapsedRef.current = duration;
       revealRafRef.current = null;
+      revealIndexRef.current = revealListRef.current.length;
       setRevealPlayback('done');
       return;
     }
@@ -2280,7 +3121,19 @@ export function CandidateGraphView({
   };
 
   const playReveal = (restart = false) => {
-    if (!cyRef.current || revealListRef.current.length === 0) return;
+    const cy = cyRef.current;
+    if (!cy) return;
+
+    const drawnIds = new Set(
+      cy.elements().map((element) => String(element.id() || ''))
+        .filter((id) => id.length > 0)
+    );
+    const liveState = buildLiveRevealState(revealOrder, drawnIds);
+    revealListRef.current = liveState.list;
+    revealDurationRef.current = liveState.totalMs;
+    revealScheduleRef.current = liveState.fractions;
+
+    if (revealListRef.current.length === 0) return;
     // Playing a finished (or never-started) reveal starts it from the top; only
     // a paused one resumes where it stopped.
     if (restart || revealFractionRef.current >= 1) {
@@ -2312,13 +3165,17 @@ export function CandidateGraphView({
   // is the ceiling and five the floor: a small campaign should not crawl, and a
   // large one must still finish in the promised window.
   useEffect(() => {
-    revealListRef.current = revealOrder;
-    // A little more room than before: the ease-out tail spends real time on the
-    // last elements, and 171 elements in 5s left the middle too fast to read.
-    const budget = Math.min(12_000, Math.max(6_000, revealOrder.length * 18));
-    const { fractions, totalMs } = buildRevealSchedule(revealOrder.length, budget);
-    revealDurationRef.current = totalMs;
-    revealScheduleRef.current = fractions;
+    const cy = cyRef.current;
+    const drawnIds = cy
+      ? new Set(
+          cy.elements().map((element) => String(element.id() || ''))
+            .filter((id) => id.length > 0)
+        )
+      : new Set(revealOrder);
+    const liveState = buildLiveRevealState(revealOrder, drawnIds);
+    revealListRef.current = liveState.list;
+    revealDurationRef.current = liveState.totalMs;
+    revealScheduleRef.current = liveState.fractions;
   }, [revealOrder]);
 
   // First load only: the modal opens on a still frame, then the campaign builds
@@ -2340,10 +3197,18 @@ export function CandidateGraphView({
     if (fraction >= 1) return;
     const cy = cyRef.current;
     if (!cy) return;
+    const drawnIds = new Set(
+      cy.elements().map((element) => String(element.id() || ''))
+        .filter((id) => id.length > 0)
+    );
+    const liveState = buildLiveRevealState(revealOrder, drawnIds);
+    revealListRef.current = liveState.list;
+    revealDurationRef.current = liveState.totalMs;
+    revealScheduleRef.current = liveState.fractions;
     cy.elements().addClass('reveal-hidden');
     revealIndexRef.current = 0;
     applyReveal(fraction);
-  }, [elements]);
+  }, [elements, revealOrder]);
 
   useEffect(
     () => () => {
@@ -2621,20 +3486,38 @@ export function CandidateGraphView({
     }
     const cy = cyRef.current;
     if (!cy) return;
-    cy.one('layoutstop', () => {
-      if (!liveLayout) {
-        spreadClusters(cy, clusterPartition, nextSpacing === 'roomy');
-        magneticPassRef.current?.();
-      }
-      cy.fit(cy.elements(), 56);
-    });
+    // Same debounce as the first layout: `layoutstop` fires before fcose has
+    // placed the nodes, so the passes must wait for the positions.
+    let cancelReset: (() => void) | null = null;
+    const settleReset = () => {
+      cancelReset?.();
+      cancelReset = whenSettled(cy, () => {
+        if (!liveLayout) {
+          spreadClusters(cy, clusterPartition, nextSpacing === 'roomy', nodeScale);
+          magneticPassRef.current?.();
+          separateNodePairs(cy, nodeScale);
+          // Same canvas-filling frame as the first layout: a reset is a fresh
+          // picture and should use the panel's width, not a round one.
+          naturalPositionsRef.current = naturalPositions(cy, frameRef.current);
+          frameRef.current = null;
+          stretchInto(cy, naturalPositionsRef.current, frameRef);
+        }
+        alignEdgeLabels(cy);
+        actionLabelsSyncRef.current?.();
+        frameGraph();
+      });
+    };
+    // The layout can stop before the listener exists, so one settle is also
+    // watched for directly.
+    cy.one('layoutstop', settleReset);
+    settleReset();
     cy.layout(
       (liveLayout
         ? {
             name: 'cola',
             animate: true,
             fit: true,
-            padding: 40,
+            padding: 40 * (nodeScale / 2),
             continuous: true,
             avoidOverlap: true,
             randomize: true,
@@ -2647,7 +3530,7 @@ export function CandidateGraphView({
             animationEasing: 'ease-out',
             randomize: true,
             fit: true,
-            ...spacingParams(nextSpacing),
+            ...spacingParams(nextSpacing, nodeScale),
             packComponents: true,
             uniformNodeDimensions: false,
           }) as never
@@ -2681,9 +3564,29 @@ export function CandidateGraphView({
         y: (cy.height() / 2 - pan.y) / zoom,
       };
       cy.resize();
+      const refit = () => {
+        // The first real size is also the first chance to fill it: the layout
+        // usually settles while the modal is still opening at 0×0, where the
+        // stretch could not run. A later resize (Evidence closing, maximise) is
+        // the same opportunity, and a no-op when the picture already fits.
+        stretchInto(cy, naturalPositionsRef.current, frameRef);
+        cy.fit(cy.elements(), fitPadding(cy.width(), cy.height()));
+        actionLabelFitZoomRef.current = cy.zoom();
+        actionLabelsSyncRef.current?.();
+        cameraTouchedRef.current = false;
+      };
       if (pendingInitialFitRef.current) {
         pendingInitialFitRef.current = false;
-        cy.fit(cy.elements(), 56);
+        refit();
+        return;
+      }
+      // The analyst has not set the camera, so the space the resize just gave
+      // (or took away) belongs to the graph: closing the Evidence rail,
+      // maximising the modal and going full screen are resizes like any other,
+      // and leaving a strip of empty canvas beside the old frame is what made
+      // them look like nothing had happened.
+      if (!cameraTouchedRef.current) {
+        refit();
         return;
       }
       cy.pan({
@@ -2763,7 +3666,11 @@ export function CandidateGraphView({
         return depth;
       },
       hideNode: (id: string) => {
-        setHiddenNodes((current) => new Set(current).add(id));
+        setHiddenNodes((current) => {
+          const next = new Set(current);
+          for (const rawId of rawIdsForProjectedIds([id])) next.add(rawId);
+          return next;
+        });
         if (expandedDepthsRef.current.has(id)) {
           const next = new Map(expandedDepthsRef.current);
           next.delete(id);
@@ -3064,6 +3971,60 @@ export function CandidateGraphView({
             )}
             <button
               type="button"
+              onClick={() => setMergeSameActions((value) => !value)}
+              disabled={observationMode !== 'node'}
+              aria-pressed={mergeSameActions}
+              title={
+                observationMode !== 'node'
+                  ? 'Only “Actions as nodes” draws action hubs; in edge mode each action is already a single link.'
+                  : 'Draw one node per action label (general:intrusion, c2:cobaltstrike, credential_access, …) instead of one per observation. The links of every member roll up onto that node. A view setting: the case, its alerts and the correlation payload are unchanged.'
+              }
+              className={clsx(
+                'w-full rounded border px-2 py-1 text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-40',
+                mergeSameActions && observationMode === 'node'
+                  ? 'border-teal-500/40 bg-teal-500/10 text-teal-200'
+                  : 'border-[#374151] text-gray-400 hover:border-gray-500'
+              )}
+            >
+              Merge identical actions
+            </button>
+            {show3d && (
+              <div
+                role="group"
+                aria-label="Auto-rotate motion"
+                title="Choose how 3D Auto-rotate moves through the graph."
+                className="flex w-full overflow-hidden rounded border border-[#374151] [&>button]:flex-1"
+              >
+                <button
+                  type="button"
+                  onClick={() => setAutoRotateMode('calm')}
+                  aria-pressed={autoRotateMode === 'calm'}
+                  className={clsx(
+                    'px-2 py-1 text-[11px] transition-colors',
+                    autoRotateMode === 'calm'
+                      ? 'bg-teal-500/10 text-teal-200'
+                      : 'text-gray-400 hover:text-gray-200'
+                  )}
+                >
+                  Calm orbit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAutoRotateMode('clusterZoom')}
+                  aria-pressed={autoRotateMode === 'clusterZoom'}
+                  className={clsx(
+                    'border-l border-[#374151] px-2 py-1 text-[11px] transition-colors',
+                    autoRotateMode === 'clusterZoom'
+                      ? 'bg-teal-500/10 text-teal-200'
+                      : 'text-gray-400 hover:text-gray-200'
+                  )}
+                >
+                  Cluster zoom
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
               onClick={() => setAutoTidy((value) => !value)}
               aria-pressed={autoTidy}
               title={
@@ -3254,10 +4215,12 @@ export function CandidateGraphView({
       <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {show3d ? (
         <Graph3DView
-          graph={graph}
-          hiddenIds={hiddenNodes}
-          removedIds={removedNodes}
+          graph={graph3d ?? graph}
+          hiddenIds={graph3dHiddenIds}
+          removedIds={graph3dRemovedIds}
           colorFor={kindColorFor}
+          nodeColorFor={graphNodeVisualColor}
+          edgeColorFor={graphEdgeVisualColor}
           shapeFor={kindShapeFor}
           onSelectNode={(node) => {
             // Mirror the 2D canvas semantics: a node tap marks the active row,
@@ -3272,13 +4235,14 @@ export function CandidateGraphView({
             onSelectNodeRef.current?.(null);
             onSelectEdgeRef.current?.(null);
           }}
+          onOpenDetails={(node) => onOpenDetailsRef.current?.(node.id, node)}
           onSelectEdge={(edgeId) => {
             // Same contract as the canvas: a link tap clears the node selection
             // and hands the edge to the inspector below the view.
             if (edgeId) {
               setActiveEntityId(null);
               onSelectNodeRef.current?.(null);
-              onSelectEdgeRef.current?.(edgeId);
+              onSelectEdgeRef.current?.(edgeId, graph3dEdgesRef.current.find((e) => e.id === edgeId) ?? null);
               return;
             }
             onSelectEdgeRef.current?.(null);
@@ -3295,6 +4259,7 @@ export function CandidateGraphView({
           activeId={activeEntityId}
           showLabels={labels3d}
           onToggleLabels={() => setLabels3d((value) => !value)}
+          autoRotateMode={autoRotateMode}
           onClearView={clearView}
           onApi={(api) => {
             graph3dRef.current = api;
@@ -3303,6 +4268,34 @@ export function CandidateGraphView({
         ) : (
         <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
         <div ref={containerRef} className="h-full w-full bg-dark-80" />
+        {actionEdgeLabels.map((entry) => (
+          <div
+            key={entry.id}
+            className="pointer-events-none absolute z-[6] whitespace-nowrap rounded px-1 text-center"
+            style={{
+              left: entry.x,
+              top: entry.y,
+              transform: `translate(-50%, -50%) rotate(${entry.angle}deg)`,
+              maxWidth: 180,
+              border: '0',
+              borderRadius: 3,
+              backgroundColor: '#f8fafc',
+              color: entry.color,
+              display: entry.visible ? 'block' : 'none',
+              opacity: entry.muted ? 0.14 : 1,
+              transition: 'opacity 180ms ease',
+              boxShadow: 'none',
+              fontSize: entry.fontSize,
+              fontWeight: 700,
+              lineHeight: 1,
+              textOverflow: 'ellipsis',
+              overflow: 'hidden',
+            }}
+            title={entry.label}
+          >
+            {entry.label}
+          </div>
+        ))}
 
         {/* The same corner the 3D overlay uses: view controls belong inside the
             graph, not in a row above the entity list. */}
@@ -3311,7 +4304,7 @@ export function CandidateGraphView({
             type="button"
             onClick={() => setLabels2d((value) => !value)}
             aria-pressed={labels2d}
-            title="Show or hide the names on the canvas. Labels normally appear as you zoom in."
+            title="Show or hide the names printed inside the nodes."
             className={clsx(
               'rounded border px-2 py-1 backdrop-blur-sm transition-colors',
               labels2d
@@ -3423,8 +4416,13 @@ export function CandidateGraphView({
               {hovered.alerts > 0 && (
                 <span className="normal-case tracking-normal">· {hovered.alerts} alerts</span>
               )}
+              {hovered.observations > 1 && hovered.kind === 'observation' && (
+                <span className="normal-case tracking-normal">· {hovered.observations} observations</span>
+              )}
             </p>
-            <p className="mt-0.5 break-all text-xs text-gray-100">{hovered.label}</p>
+            <p className="mt-0.5 break-all whitespace-pre-line text-xs text-gray-100">
+              {hovered.detail || hovered.label}
+            </p>
             {hovered.token && (
               <p className="mt-0.5 break-all font-mono text-[10px] text-gray-500">{hovered.token}</p>
             )}
@@ -3447,7 +4445,7 @@ export function CandidateGraphView({
           · {counts.visibleEntities}
           {counts.visibleEntities !== counts.entities ? ` of ${counts.entities}` : ''} entities ·{' '}
           {showPairs
-            ? `top ${Math.min(MAX_PAIR_EDGES, pairLinksInRange)} of ${pairLinksInRange} pair links`
+            ? `${pairLinksInRange} pair links`
             : `${counts.aboveTheta} pair links hidden`}
           {showPairs && minLinkScore !== null
             ? ` · ≥${minLinkScore} (${counts.aboveTheta - pairLinksInRange} below filter)`
@@ -3502,7 +4500,7 @@ export function CandidateGraphView({
               // The explicit D action is an override, not a list click. Its job is
               // to force the panel open, not to re-fire the selection auto-open
               // policy that only respects the Auto Details toggle.
-              onOpenDetails?.(id);
+              onOpenDetails?.(id, node ?? undefined);
             }}
             views={savedViews}
             viewError={viewError}

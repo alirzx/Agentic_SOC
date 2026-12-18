@@ -10,21 +10,31 @@ alters them, that is a behaviour change worth reviewing, not a flaky test.
 from __future__ import annotations
 
 import pytest
-from app.normalizer.extract_keys import extract_keys
 from app.normalizer.roles import assign_role
 from app.services.observations import build_observation, group_observations
 from app.services.scoring import TenantGraph, connected_components, score_matrix
+
+from tests.conftest import extract_with_schema, mitre_role_fixture
 
 
 @pytest.fixture(scope="module")
 def pipeline(corpus):
     observations = []
+    mitre_technique_roles, mitre_tactic_roles = mitre_role_fixture()
     for payload in corpus:
-        keys = extract_keys(payload)
+        keys = extract_with_schema(payload)
         role = assign_role(
             rule_name=payload.get("rule_name"),
             alert_fields=payload.get("alert_fields"),
             techniques=keys.techniques,
+            mitre_tactics=keys.tactics,
+            mitre_technique_roles=mitre_technique_roles,
+            mitre_tactic_roles=mitre_tactic_roles,
+            catalog_role={
+                "role_family": keys.role_family,
+                "role_detail": keys.role_detail,
+                "c2_family": keys.c2_family,
+            },
         )
         observations.append(build_observation(payload, keys, alert_id=payload["alert_id"], role=role))
     observations = group_observations(observations)
@@ -34,20 +44,42 @@ def pipeline(corpus):
 
 
 def test_corpus_shape(pipeline):
+    """166 notables → 82 observations → 8 campaigns.
+
+    The observation count was 58 while keys came from hardcoded rule signatures
+    and an entity-digest fallback, then 75 with per-rule schema keys. The typed
+    security-content schema produces 82 observations: it preserves distinct
+    process/file/registry actions and host-scoped local entity tokens. The
+    additional entities do not add passing pairs or change the eight bounded
+    campaign components.
+    """
+
     observations, components = pipeline
-    assert len(observations) == 58
+    assert len(observations) == 82
     assert len(components) == 8
 
 
 def test_one_campaign_spans_three_hosts_and_two_techniques(pipeline):
     observations, components = pipeline
     by_key = {o.key: o for o in observations}
-    top = components[0]
+    campaign = next(
+        (
+            component
+            for component in components
+            if {
+                technique
+                for key in component.observation_keys
+                for technique in by_key[key].techniques
+            } >= {"T1003.001", "T1195.002"}
+        ),
+        None,
+    )
 
-    hosts = {h for key in top.observation_keys for h in by_key[key].hosts}
-    techniques = {t for key in top.observation_keys for t in by_key[key].techniques}
+    assert campaign is not None
+    hosts = {h for key in campaign.observation_keys for h in by_key[key].hosts}
+    techniques = {t for key in campaign.observation_keys for t in by_key[key].techniques}
 
-    assert top.score >= 3
+    assert campaign.score >= 3
     assert {"win-dc-8537412.attackrange.local", "mswin-dc01.attackrange.local", "ar-win-dc.attackrange.local"} <= hosts
     assert {"T1003.001", "T1195.002"} <= techniques
 
@@ -88,16 +120,25 @@ def _two_pass(corpus: list[dict]) -> tuple[set[str], list, list]:
 
     from app.services.frequency import common_values, count_keys
 
-    first = [extract_keys(payload) for payload in corpus]
+    first = [extract_with_schema(payload) for payload in corpus]
     freq = count_keys(first)
     common = common_values(freq, total_alerts=len(corpus))
     observations = []
+    mitre_technique_roles, mitre_tactic_roles = mitre_role_fixture()
     for payload in corpus:
-        keys = extract_keys(payload, freq=freq, common_values=common)
+        keys = extract_with_schema(payload, freq=freq, common_values=common)
         role = assign_role(
             rule_name=payload.get("rule_name"),
             alert_fields=payload.get("alert_fields"),
             techniques=keys.techniques,
+            mitre_tactics=keys.tactics,
+            mitre_technique_roles=mitre_technique_roles,
+            mitre_tactic_roles=mitre_tactic_roles,
+            catalog_role={
+                "role_family": keys.role_family,
+                "role_detail": keys.role_detail,
+                "c2_family": keys.c2_family,
+            },
         )
         observations.append(
             build_observation(payload, keys, alert_id=payload["alert_id"], role=role)
@@ -136,5 +177,6 @@ def test_a_tenant_wide_domain_changes_nothing(corpus):
         (c.score, c.observation_keys, c.alert_ids) for c in baseline_components
     ]
     assert sum(1 for p in pairs if p.passes) == sum(1 for p in baseline_pairs if p.passes)
-    # Not silently equal because it still scores: the ambient-only pairs are vetoed.
-    assert sum(1 for p in pairs if p.veto and p.veto.startswith("ambient_keys_only")) > 0
+    # Ambient keys remain eligible for direct veto diagnostics, but they are
+    # excluded from the path index and cannot create a synthetic L3 bridge.
+    assert any(p.veto and p.veto.startswith("ambient_keys_only") for p in pairs)

@@ -1,0 +1,42 @@
+[
+  {
+    "pair": "synthetic-admin-1",
+    "kind": "ambient_admin",
+    "raw_score": 80,
+    "shared": ["host:win-dc-974", "user:administrator"],
+    "weights": {"host:win-dc-974": 2, "user:administrator": 1},
+    "expected_eligibility": "hold"
+  },
+  {
+    "pair": "synthetic-private-ip-1",
+    "kind": "private_ip",
+    "raw_score": 80,
+    "shared": ["ip:192.168.12.46"],
+    "weights": {"ip:192.168.12.46": 2},
+    "expected_eligibility": "hold"
+  },
+  {
+    "pair": "synthetic-private-ip-2",
+    "kind": "private_ip",
+    "raw_score": 80,
+    "shared": ["ip:172.16.3.100"],
+    "weights": {"ip:172.16.3.100": 2},
+    "expected_eligibility": "hold"
+  },
+  {
+    "pair": "synthetic-private-ip-3",
+    "kind": "private_ip",
+    "raw_score": 80,
+    "shared": ["ip:10.20.30.40"],
+    "weights": {"ip:10.20.30.40": 2},
+    "expected_eligibility": "hold"
+  },
+  {
+    "pair": "synthetic-host-process",
+    "kind": "host_process",
+    "raw_score": 67.5,
+    "shared": ["host:ns1", "process:powershell.exe"],
+    "weights": {"host:ns1": 2, "process:powershell.exe": 1},
+    "expected_eligibility": "hold"
+  }
+]

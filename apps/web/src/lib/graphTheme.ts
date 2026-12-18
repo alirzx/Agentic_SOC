@@ -61,8 +61,8 @@ const DARK: GraphPalette = {
   scoreLine: '#2dd4bf',
   scoreInk: '#5eead4',
   actionInk: '#e2e8f0',
-  selection: '#2dd4bf',
-  selectionBorder: '#5eead4',
+  selection: '#fb7185',
+  selectionBorder: '#fecdd3',
   hover: '#e2e8f0',
   linkOpacity: 0.22,
 };
@@ -78,8 +78,8 @@ const LIGHT: GraphPalette = {
   scoreLine: '#0d9488',
   scoreInk: '#0f766e',
   actionInk: '#334155',
-  selection: '#14b8a6',
-  selectionBorder: '#0f766e',
+  selection: '#dc2626',
+  selectionBorder: '#7f1d1d',
   hover: '#334155',
   linkOpacity: 0.45,
 };

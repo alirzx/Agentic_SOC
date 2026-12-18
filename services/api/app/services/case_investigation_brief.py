@@ -21,6 +21,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.case_entity_rollup import load_case_entity_rollup
+
 _OUTCOME_LABELS: dict[str, str] = {
     "incident": "Likely incident",
     "false_positive": "False positive / noise",
@@ -55,6 +57,20 @@ class ActionItem(BaseModel):
     detail: str | None = None
 
 
+class CaseEntityBriefItem(BaseModel):
+    entity_type: str
+    normalized_value: str
+    display_value: str
+    alert_count: int
+    observation_count: int
+    first_seen: datetime | None = None
+    last_seen: datetime | None = None
+    source: str = "correlation_observations"
+    alert_ids: list[str] = Field(default_factory=list)
+    observation_keys: list[str] = Field(default_factory=list)
+    dns_provenance: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class CaseInvestigationBrief(BaseModel):
     case_id: str
     case_number: str | None = None
@@ -72,6 +88,7 @@ class CaseInvestigationBrief(BaseModel):
     evidence: list[EvidenceHighlight] = Field(default_factory=list)
     alerts: list[AlertBriefItem] = Field(default_factory=list)
     mitre_techniques: list[str] = Field(default_factory=list)
+    entity_rollup: list[CaseEntityBriefItem] = Field(default_factory=list)
     next_step: str | None = None
     # Full Ambient Copilot explain Markdown for the primary linked alert.
     alert_explanation: str | None = None
@@ -113,6 +130,7 @@ class BriefInputs:
     alerts: list[BriefAlertRow] = field(default_factory=list)
     task_titles: list[str] = field(default_factory=list)
     investigation_notes: list[str] = field(default_factory=list)
+    entity_rollup: list[dict[str, Any]] = field(default_factory=list)
     has_external_ref: bool = False
 
 
@@ -426,6 +444,11 @@ def build_brief_from_rows(inputs: BriefInputs, *, now: datetime | None = None) -
         evidence=evidence,
         alerts=alert_items,
         mitre_techniques=mitre[:25],
+        entity_rollup=[
+            CaseEntityBriefItem(**entity)
+            for entity in inputs.entity_rollup[:100]
+            if isinstance(entity, dict)
+        ],
         next_step=next_step,
         alert_explanation=primary_explanation,
     )
@@ -529,6 +552,30 @@ def render_case_report_markdown(brief: CaseInvestigationBrief) -> str:
     if brief.mitre_techniques:
         lines.extend(["", "## MITRE ATT&CK", ""])
         lines.append(", ".join(f"`{t}`" for t in brief.mitre_techniques))
+    if brief.entity_rollup:
+        lines.extend(["", "## Entity / Domain rollup", ""])
+        for entity in sorted(
+            brief.entity_rollup,
+            key=lambda item: (-item.alert_count, item.entity_type, item.display_value),
+        )[:30]:
+            first = entity.first_seen.isoformat() if entity.first_seen else "unknown"
+            last = entity.last_seen.isoformat() if entity.last_seen else "unknown"
+            lines.append(
+                f"- **{entity.entity_type}** `{entity.display_value}` — "
+                f"{entity.alert_count} alert(s), {entity.observation_count} observation(s), "
+                f"first `{first}`, last `{last}`"
+            )
+            if entity.entity_type == "domain" and entity.dns_provenance:
+                for provenance in entity.dns_provenance[:5]:
+                    windows = [
+                        f"{window.get('earliest', '?')} → {window.get('latest', '?')} "
+                        f"({len(window.get('alert_ids') or [])} direct alert(s))"
+                        for window in provenance.get("search_windows") or []
+                    ]
+                    suffix = f"; windows: {', '.join(windows)}" if windows else ""
+                    lines.append(
+                        f"  - DNS provenance `{provenance.get('observation_key')}`{suffix}"
+                    )
     if brief.next_step:
         lines.extend(["", "## Next step", "", brief.next_step])
     lines.extend(
@@ -563,6 +610,13 @@ def render_case_report_markdown(brief: CaseInvestigationBrief) -> str:
         meaning_parts.append(
             "هشدارهای مرتبط داخل این کیس:\n" + "\n".join(linked_lines)
         )
+    if brief.entity_rollup:
+        entity_lines = [
+            f"- {entity.entity_type}: {entity.display_value} "
+            f"(alerts={entity.alert_count}, observations={entity.observation_count})"
+            for entity in brief.entity_rollup[:30]
+        ]
+        meaning_parts.append("موجودیت‌ها و DNS/Domain evidence:\n" + "\n".join(entity_lines))
     fa_steps: list[str] = list(primary.suggested_next_steps) if primary else []
     if brief.next_step and brief.next_step not in fa_steps:
         fa_steps.append(brief.next_step[:350])
@@ -735,12 +789,19 @@ async def build_case_investigation_brief(
             ).fetchone()
         )
 
+    entity_rollup = await load_case_entity_rollup(
+        db,
+        tenant_id=tenant_id or row.tenant_id,
+        case_id=case_id,
+    )
+
     return build_brief_from_rows(
         BriefInputs(
             case=case,
             alerts=alerts,
             task_titles=task_titles,
             investigation_notes=investigation_notes,
+            entity_rollup=entity_rollup,
             has_external_ref=has_ext,
         )
     )

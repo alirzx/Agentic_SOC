@@ -207,15 +207,26 @@ registry, and writes cases through `POST /api/v1/cases/from-correlation`.
 |----------|---------|-------------|
 | `DATABASE_URL` | `postgresql+asyncpg://aisoc:aisoc_secret@localhost:5432/aisoc` | Postgres DSN; the `+asyncpg` driver suffix is stripped for the asyncpg pool |
 | `API_SERVICE_URL` | `http://localhost:8888` | Base URL of the FastAPI service that owns case writes |
-| `AISOC_CORRELATION_API_TOKEN` | — | API key carrying `cases:write:correlation`. **Required when `ENVIRONMENT=production`**: the dev-mode tenant fallback does not exist there, so an empty token makes every case write fail with `401` |
+| `AISOC_INTERNAL_TOKEN` | — | Shared service credential for internal HTTP calls, including correlation case writes. The tenant is identified separately by `X-Tenant-Id`; do not use a tenant-bound API key here. **Required when `ENVIRONMENT=production`**. |
 | `AISOC_CORRELATION_OWNER` | `graph_engine` | Owner label recorded on the atomic alert claim |
 | `AISOC_CORRELATION_THETA` | `3` | Score threshold above which alerts are folded into one component |
 | `AISOC_CORRELATION_MIN_CASE_ALERTS` | `2` | Distinct canonical alerts required before a case is opened |
+| `AISOC_CORRELATION_LOCAL_HUB_ABSOLUTE` | `50` | Minimum host degree before the host-only pair gate applies |
+| `AISOC_CORRELATION_LOCAL_HUB_RATIO` | `0.25` | Minimum share of the scored window for host-hub classification |
+| `AISOC_CORRELATION_LOCAL_HUB_MIN_OBSERVATIONS` | `20` | Minimum sample before ratio-based host-hub classification |
 | `AISOC_CORRELATION_LOOKBACK_HOURS` | `72` | Window of uncased alerts the engine considers |
-| `AISOC_CORRELATION_POLL_SECONDS` | `60` | Cycle cadence |
-| `AISOC_CORRELATION_CLAIM_TTL_MINUTES` | `60` | How long a crashed cycle's alert claim is honoured |
+| `AISOC_CORRELATION_POLL_SECONDS` | `60` | Idle cycle cadence |
+| `AISOC_CORRELATION_BUSY_POLL_SECONDS` | `5` | Busy cycle cadence while queued correlation work remains |
+| `AISOC_CORRELATION_TRIAGE_GRACE_SECONDS` | `1800` | Minimum alert age before an alert without a persisted disposition is eligible for correlation; persisted triage dispositions bypass the wait |
+| `AISOC_CORRELATION_CLAIM_TTL_MINUTES` | `15` | How long a crashed cycle's alert claim is honoured |
 | `AISOC_CORRELATION_WORKER_ENABLED` | `true` | `false` serves the HTTP API without running the background loop |
-| `AISOC_GRAPH_ENABLED`, `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD` | `true`, `bolt://localhost:7687`, `neo4j`, `neo4j` | Optional entity-graph projection; the engine degrades to Postgres when disabled or unavailable |
+| `AISOC_INGEST_NEO4J_GRAPH_ENABLED`, `AISOC_CORRELATION_NEO4J_PROJECTION_ENABLED`, `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD` | `false`, `false`, `bolt://localhost:7687`, `neo4j`, `neo4j` | Neo4j graph projection controls for ingest and correlation; PostgreSQL and in-memory graph behavior remain independent |
+| `AISOC_CORRELATION_NEO4J_CANDIDATE_MODE` | `off` | `off` = local only, `shadow` = read/report only, `enforce` = validated cross-cycle L3 evidence |
+| `AISOC_CORRELATION_NEO4J_CANDIDATE_TIMEOUT_SECONDS` | `5.0` | Read timeout; timeout falls back to local scoring |
+| `AISOC_CORRELATION_NEO4J_CANDIDATE_MAX_RESULTS` | `5000` | Deterministic bounded candidate-read cap |
+| `AISOC_CORRELATION_NEO4J_CANDIDATE_MAX_HUB_DEGREE` | `50` | Degree ceiling for weak host/user/domain path arms |
+| `AISOC_CORRELATION_NEO4J_CANDIDATE_MAX_PATH_SPAN_SECONDS` | `259200` | Maximum endpoint/pivot first-seen span for typed paths |
+| `AISOC_CORRELATION_NEO4J_CROSS_CYCLE_ENABLED` | `false` | Allow a persisted Observation outside the current batch as a typed path pivot |
 
 ### Retiring the legacy case writers
 
@@ -464,18 +475,23 @@ PURPLE_TEAM_CALDERA_API_KEY=...
 # its own correlation columns; case creation goes through the API).
 DATABASE_URL=${DATABASE_URL}
 API_SERVICE_URL=http://localhost:8000
-# API key scoped to `cases:write:correlation` (API Keys page). Required outside
-# development; empty in development resolves to the demo tenant.
-AISOC_CORRELATION_API_TOKEN=aisoc_...
+# Shared internal service credential. Required outside development.
+# Correlation sends X-Tenant-Id for each workspace it processes.
+AISOC_INTERNAL_TOKEN=aisoc-dev-internal-token-0123456789abcdef
 AISOC_CORRELATION_OWNER=graph_engine
-AISOC_CORRELATION_LEGACY_OWNER=legacy
+# `shadow` records decisions without mutation; `enforce` applies STRONG attachments.
+AISOC_CORRELATION_STREAMING_MODE=enforce
 AISOC_CORRELATION_THETA=3
+AISOC_CORRELATION_ATTACH_THRESHOLD=4
+AISOC_CORRELATION_ATTACH_MIN_EVIDENCE_GROUPS=2
+AISOC_CORRELATION_ATTACH_AMBIGUITY_MARGIN=2
 AISOC_CORRELATION_LOOKBACK_HOURS=72
 AISOC_CORRELATION_MIN_CASE_ALERTS=2
 AISOC_CORRELATION_POLL_SECONDS=60
-AISOC_CORRELATION_CLAIM_TTL_MINUTES=60
+AISOC_CORRELATION_BUSY_POLL_SECONDS=5
+AISOC_CORRELATION_TRIAGE_GRACE_SECONDS=1800
+AISOC_CORRELATION_CLAIM_TTL_MINUTES=15
 AISOC_CORRELATION_WORKER_ENABLED=true
-AISOC_CORRELATION_KAFKA_ENABLED=false
 # API only: draw observations as role edges between their own entities instead
 # of hub nodes with entity leaves. Per-request override:
 # `?observations=edge|node` on /cases/{id}/correlation and /cases/candidates/{key}.
@@ -495,8 +511,8 @@ AISOC_TKG_TENANT=tenant-blue
 AISOC_TKG_SOURCE_SYSTEM=splunk
 AISOC_TKG_SOURCE_INSTANCE=splunk-e2e
 AISOC_TKG_TIMEOUT_S=20
-# Distinct alerts per evaluation. Soft-dedup witnesses are not counted: a case
-# with three real alerts and hundreds of repeats is still a three-alert case.
+# Canonical winners per evaluation. Hidden dedup occurrence rows are not counted:
+# a case with three winners and hundreds of repeats is still a three-alert case.
 AISOC_TKG_MAX_ALERTS=40
 AISOC_TKG_BUDGET_MS=20000
 AISOC_TKG_CACHE_TTL_S=900

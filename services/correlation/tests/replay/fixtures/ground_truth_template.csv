@@ -1,0 +1,3 @@
+scenario_id,stage_id,alert_id,host,source_guid,expected_case_id,expected_event_time
+S01,1,alert-uuid,host.example.com,source-guid,C-S01,2026-01-01T00:00:00Z
+S01,2,alert-uuid,host.example.com,source-guid,C-S01,2026-01-04T00:00:00Z

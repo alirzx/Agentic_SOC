@@ -8,26 +8,14 @@ when `runbook_tasks` does not exist yet.
 
 from __future__ import annotations
 
-import time
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from app.services import agentic_funnel
+from app.services import exact_dedupe
 from app.services.agentic_funnel import funnel_board
-
-
-@pytest.fixture(autouse=True)
-def _suppress_board_auto_dedupe(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Board unit tests mock only task/count/sample queries — skip soft-dedupe."""
-
-    class _AlwaysFresh(dict):
-        def get(self, key: str, default: float = 0.0) -> float:  # type: ignore[override]
-            return time.monotonic()
-
-    monkeypatch.setattr(agentic_funnel, "_last_auto_dedupe_monotonic", _AlwaysFresh())
 
 
 def _rows(rows: list[dict[str, Any]]) -> MagicMock:
@@ -68,6 +56,25 @@ def _samples() -> list[dict[str, Any]]:
             "same_title_count": 2,
         },
     ]
+
+
+@pytest.mark.asyncio
+async def test_board_never_calls_dedupe(monkeypatch: pytest.MonkeyPatch) -> None:
+    dedupe = AsyncMock()
+    monkeypatch.setattr(exact_dedupe, "dedupe_exact", dedupe)
+
+    db = MagicMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _rows([]),
+            _rows(_stage_counts()),
+            _rows(_samples()),
+        ]
+    )
+
+    await funnel_board(db, tenant_id=uuid.uuid4(), hours=24)
+
+    dedupe.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -22,6 +22,8 @@ import useSWR from 'swr';
 import { clsx } from 'clsx';
 import { format, formatDistanceToNow } from 'date-fns';
 import toast from 'react-hot-toast';
+import { GitMerge, Split as SplitIcon, Undo2, X } from 'lucide-react';
+import { caseMergeApi } from '@/lib/caseMerge';
 import {
   casesApi,
   graphApi,
@@ -31,6 +33,7 @@ import {
   type Case,
   type CaseAlertItem,
   type CaseAttackPath,
+  type CaseEntityRollup,
   type CaseSeverity,
   type CaseStatus,
   type CaseTask,
@@ -44,6 +47,8 @@ import { CaseSummary } from './CaseSummary';
 import { CaseInvestigationBriefPanel } from './CaseInvestigationBriefPanel';
 import { CaseCorrelationModal } from './CaseCorrelationModal';
 import { CaseTkgKnowledgePanel, TkgRunHistory } from './TkgKnowledgePanel';
+import { MergeTab } from './MergeTab';
+import { SplitDialog } from './SplitDialog';
 import { ContextualActions } from '@/components/copilot/ContextualActions';
 
 type WorkspaceTab =
@@ -93,6 +98,14 @@ const STATUS_DOT: Record<CaseStatus, string> = {
   resolved: 'bg-emerald-400',
   closed: 'bg-slate-600',
 };
+
+export function getAllowedCaseStatusOptions(status: CaseStatus): CaseStatus[] {
+  if (status === 'open') return ['open', 'pending'];
+  if (status === 'pending') return ['pending', 'in_progress'];
+  if (status === 'in_progress') return ['in_progress', 'resolved'];
+  if (status === 'resolved') return ['resolved', 'closed'];
+  return ['closed'];
+}
 
 const TASK_STATUS_BADGE: Record<CaseTask['status'], string> = {
   todo: 'bg-slate-500/15 text-slate-300 ring-slate-500/30',
@@ -303,6 +316,9 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
   // Correlation view for the case's own evidence — the same inspect surface a
   // candidate gets, rebuilt from this case's alerts by the correlation engine.
   const [correlationOpen, setCorrelationOpen] = useState(false);
+  const [mergeReviewOpen, setMergeReviewOpen] = useState(false);
+  const [splitDialogOpen, setSplitDialogOpen] = useState(false);
+  const [operationBusy, setOperationBusy] = useState(false);
 
   // ─── Investigation state ───────────────────────────────────────────────────
   const [investigating, setInvestigating] = useState(false);
@@ -481,9 +497,9 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
   const updateStatus = async (status: CaseStatus) => {
     if (!caseRecord) return;
     setStatusUpdating(true);
-    void mutate({ ...caseRecord, status }, { revalidate: false });
     try {
       await casesApi.update(caseRecord.id, { status });
+      await mutate({ ...caseRecord, status }, { revalidate: false });
       toast.success(`Status set to ${STATUS_LABEL[status]}`);
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Backend offline';
@@ -664,10 +680,10 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
             <select
               value={caseRecord.status}
               onChange={(e) => void updateStatus(e.target.value as CaseStatus)}
-              disabled={statusUpdating}
+              disabled={statusUpdating || caseRecord.status === 'closed'}
               className="rounded-md border border-slate-700/70 bg-slate-900/60 px-2 py-1.5 text-xs text-slate-200 focus:border-emerald-500/40 focus:outline-none"
             >
-              {(['open', 'in_progress', 'pending', 'resolved', 'closed'] as CaseStatus[]).map(
+              {getAllowedCaseStatusOptions(caseRecord.status).map(
                 (s) => (
                   <option key={s} value={s}>
                     {STATUS_LABEL[s]}
@@ -735,6 +751,66 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
             >
               Correlation graph
             </button>
+            {caseRecord.mergeState === 'merged' ? (
+              <button
+                type="button"
+                disabled={operationBusy}
+                onClick={async () => {
+                  if (!window.confirm('Restore this source case and reverse the active merge?')) return;
+                  setOperationBusy(true);
+                  try {
+                    await caseMergeApi.unmerge(caseRecord.id);
+                    toast.success('Merge reversed');
+                    await mutate();
+                  } catch (cause) {
+                    toast.error(`Could not reverse merge: ${(cause as Error).message}`);
+                  } finally {
+                    setOperationBusy(false);
+                  }
+                }}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/15 disabled:opacity-50"
+              >
+                <Undo2 className="h-3.5 w-3.5" /> Unmerge
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setMergeReviewOpen(true)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/15"
+              >
+                <GitMerge className="h-3.5 w-3.5" /> Review merge
+              </button>
+            )}
+            {caseRecord.splitFromCaseId ? (
+              <button
+                type="button"
+                disabled={operationBusy}
+                onClick={async () => {
+                  if (!window.confirm('Restore this child case membership to its parent?')) return;
+                  setOperationBusy(true);
+                  try {
+                    await caseMergeApi.unsplit(caseRecord.id);
+                    toast.success('Split reversed');
+                    await mutate();
+                  } catch (cause) {
+                    toast.error(`Could not reverse split: ${(cause as Error).message}`);
+                  } finally {
+                    setOperationBusy(false);
+                  }
+                }}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 text-xs font-semibold text-amber-200 hover:bg-amber-500/15 disabled:opacity-50"
+              >
+                <Undo2 className="h-3.5 w-3.5" /> Undo split
+              </button>
+            ) : caseRecord.mergeState !== 'merged' ? (
+              <button
+                type="button"
+                onClick={() => setSplitDialogOpen(true)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 text-xs font-semibold text-amber-200 hover:bg-amber-500/15"
+              >
+                <SplitIcon className="h-3.5 w-3.5" /> Split case
+              </button>
+            ) : null}
           </div>
         </div>
 
@@ -876,6 +952,9 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
       {/* Overview: Three-pane layout */}
       {activeTab === 'overview' && (
       <div className="space-y-4">
+        {(caseRecord.entityRollup?.length ?? 0) > 0 && (
+          <EntityRollupPanel entities={caseRecord.entityRollup ?? []} />
+        )}
         <CaseInvestigationBriefPanel caseId={caseRecord.id || caseId} />
         {/*
           Ambient Copilot — case-scoped contextual AI. We pass a compact
@@ -1100,6 +1179,42 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
           caseTitle={caseRecord.title}
           caseNumber={caseRecord.caseNumber ?? null}
           onClose={() => setCorrelationOpen(false)}
+        />
+      )}
+
+      {mergeReviewOpen && caseRecord && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4">
+          <div role="dialog" aria-modal="true" aria-label="Case merge review" className="flex max-h-[92vh] w-full max-w-7xl flex-col border border-slate-700 bg-slate-950 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+              <div>
+                <p className="text-xs text-slate-500">Case operation</p>
+                <h2 className="text-sm font-semibold text-slate-100">Review merge candidates for {caseRecord.caseNumber ?? caseRecord.id.slice(0, 8)}</h2>
+              </div>
+              <button type="button" onClick={() => setMergeReviewOpen(false)} className="text-slate-500 hover:text-slate-200" aria-label="Close merge review">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="min-h-0 overflow-y-auto p-3">
+              <MergeTab
+                initialCaseId={caseRecord.id}
+                onApplied={() => {
+                  setMergeReviewOpen(false);
+                  void mutate();
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {splitDialogOpen && caseRecord && (
+        <SplitDialog
+          caseId={caseRecord.id}
+          onClose={() => setSplitDialogOpen(false)}
+          onApplied={() => {
+            setSplitDialogOpen(false);
+            void mutate();
+          }}
         />
       )}
     </div>
@@ -1436,7 +1551,16 @@ function AttackPathPanel({ caseId }: { caseId: string }) {
                 >
                   <span className="mt-0.5 inline-block h-1.5 w-1.5 rounded-full bg-orange-400/60 shrink-0" />
                   <div className="min-w-0">
-                    <p className="truncate font-mono text-slate-300">{node.label || node.id}</p>
+                    <p className="truncate font-mono text-slate-300">
+                      {String(
+                        node.properties?.value ??
+                        node.properties?.name ??
+                        node.properties?.address ??
+                        node.properties?.technique_id ??
+                        node.label ??
+                        node.id
+                      )}
+                    </p>
                     {typeof node.properties?.risk_score === 'number' && (
                       <p className="text-[10px] text-slate-500">
                         risk score: {(node.properties.risk_score as number).toFixed(2)}
@@ -2078,6 +2202,75 @@ function Meta({ label, value, suppressHydrationWarning: shw }: { label: string; 
       <p className="text-[11px] uppercase tracking-wide text-slate-500">{label}</p>
       <p className="mt-0.5 text-sm text-slate-200" suppressHydrationWarning={shw}>{value}</p>
     </div>
+  );
+}
+
+function EntityRollupPanel({ entities }: { entities: CaseEntityRollup[] }) {
+  const ordered = [...entities].sort(
+    (left, right) => right.alertCount - left.alertCount || left.entityType.localeCompare(right.entityType),
+  );
+  const domains = ordered.filter((entity) => entity.entityType === 'domain');
+  const visible = ordered.slice(0, 18);
+
+  return (
+    <Panel title={`Entities & DNS evidence (${entities.length})`}>
+      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {visible.map((entity) => (
+          <div
+            key={`${entity.entityType}:${entity.normalizedValue}`}
+            className="min-w-0 border-l-2 border-slate-700 px-3 py-2"
+          >
+            <div className="flex items-center gap-2 text-[10px] uppercase tracking-wide text-slate-500">
+              <span>{entity.entityType}</span>
+              {entity.entityType === 'domain' && (
+                <span className="rounded bg-cyan-500/10 px-1.5 py-0.5 text-cyan-300">DNS</span>
+              )}
+            </div>
+            <p className="mt-1 truncate font-mono text-xs text-slate-200" title={entity.displayValue}>
+              {entity.displayValue}
+            </p>
+            <p className="mt-1 text-[10px] text-slate-500">
+              {entity.alertCount} alerts · {entity.observationCount} observations
+            </p>
+          </div>
+        ))}
+      </div>
+      {domains.length > 0 && (
+        <div className="mt-3 border-t border-slate-800/80 pt-3">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+            DNS provenance
+          </p>
+          <div className="mt-2 space-y-2">
+            {domains.map((domain) => (
+              <div key={domain.normalizedValue} className="text-[11px] text-slate-400">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="font-mono text-cyan-200">{domain.displayValue}</span>
+                  <span>{domain.alertCount} direct alerts</span>
+                  <span>{domain.observationCount} observations</span>
+                </div>
+                {domain.dnsProvenance.length > 0 && (
+                  <ul className="mt-1 space-y-1 pl-3">
+                    {domain.dnsProvenance.slice(0, 4).map((provenance) => (
+                      <li key={provenance.observation_key} className="border-l border-slate-700 pl-2">
+                        <span className="break-all font-mono text-[10px] text-slate-500">
+                          {provenance.observation_key}
+                        </span>
+                        {provenance.search_windows.slice(0, 2).map((window, index) => (
+                          <span key={`${window.window_id ?? index}`} className="mt-0.5 block text-slate-500">
+                            {window.earliest ?? '?'} → {window.latest ?? '?'} ·{' '}
+                            {window.alert_ids?.length ?? 0} direct alerts
+                          </span>
+                        ))}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </Panel>
   );
 }
 

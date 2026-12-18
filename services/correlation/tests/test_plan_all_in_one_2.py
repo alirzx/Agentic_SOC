@@ -28,13 +28,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
-from app.normalizer.extract_keys import extract_keys
 from app.normalizer.roles import assign_role
 from app.services.frequency import common_values, count_keys
 from app.services.observations import MAX_OBSERVATION_KEY_CHARS as KEY_LIMIT
 from app.services.observations import build_observation, group_observations
 from app.services.scoring import L1_CAP, THETA, TenantGraph, connected_components, score_matrix
+
+from tests.conftest import extract_with_schema
 
 DATA = Path(__file__).resolve().parents[3] / "docs" / "plans" / "case" / "all-in-one-2"
 
@@ -81,13 +81,13 @@ def _pipeline() -> dict[str, Any]:
     payloads = _load_corpus()
     # Pass 1 measures the tenant baseline, pass 2 weights with it — the same
     # two-pass shape ``run_once`` uses.
-    first = [extract_keys(payload) for payload in payloads]
+    first = [extract_with_schema(payload) for payload in payloads]
     freq = count_keys(first)
     common = common_values(freq, total_alerts=len(payloads))
 
     observations = []
     for payload in payloads:
-        keys = extract_keys(payload, freq=freq, common_values=common)
+        keys = extract_with_schema(payload, freq=freq, common_values=common)
         alert_fields = payload.get("alert_fields")
         role = assign_role(
             rule_name=payload.get("rule_name") or "",
@@ -220,7 +220,15 @@ def test_case3_single_host_certificate_theft_is_one_campaign():
 
     The scenario expects all 254 in one case, but 14 of them name a second DC, an
     attack box or ``dest=0``. The component is therefore the DC half of the
-    scenario — and it is the strongest component in the corpus (score 12).
+    scenario.
+
+    Its score is the strongest *pair* inside it, and that number moved from 12 to
+    8 in the shared-core/catalog-driven implementation when observation keys came
+    from each rule's catalogued key
+    columns: the same 243 alerts now collapse into 19 observations instead of
+    217, so the two single-alert observations that used to form the strongest
+    pair are one observation now. The case itself is unchanged — same alerts,
+    same members, precision 1.0.
     """
 
     reached, total = _coverage("case-3-dc-certificate-theft-sliver")
@@ -230,7 +238,7 @@ def test_case3_single_host_certificate_theft_is_one_campaign():
     members, score = _best_component("case-3-dc-certificate-theft-sliver")
     expected = _scenarios()["case-3-dc-certificate-theft-sliver"]
     precision = len(members & expected) / len(members)
-    assert score == 12
+    assert score == 8
     assert precision >= 0.95, "the component must not pull unrelated alerts in"
 
 

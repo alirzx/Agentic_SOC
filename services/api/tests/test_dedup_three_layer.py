@@ -6,9 +6,10 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
-
+from app._vendor.outcome_identity import is_outcome_field_name
 from app.services.dedup.alert_identity import (
     alert_logical_key,
+    alert_logical_key_parts,
     extract_identity_entities,
     within_dedup_window,
 )
@@ -134,6 +135,22 @@ def test_powershell_alert_extracts_host_sid_not_ip():
     ]
 
 
+def test_same_rule_different_src_hosts_separate_keys():
+    a = _base(
+        llm_payload={"security_domain": "network", "alert_fields": {"src": "win-dc-807.attackrange.local"}}
+    )
+    b = _base(
+        llm_payload={"security_domain": "network", "alert_fields": {"src": "win-dc-8537412.attackrange.local"}}
+    )
+
+    a_parts = alert_logical_key_parts(a)
+    b_parts = alert_logical_key_parts(b)
+
+    assert a_parts["hosts"] == ["win-dc-807.attackrange.local"]
+    assert b_parts["hosts"] == ["win-dc-8537412.attackrange.local"]
+    assert alert_logical_key(a) != alert_logical_key(b)
+
+
 def test_same_rule_different_hosts_separate_keys():
     a = _base(affected_hosts=["host-a"], llm_payload={"security_domain": "endpoint"})
     b = _base(affected_hosts=["host-b"], llm_payload={"security_domain": "endpoint"})
@@ -164,6 +181,82 @@ def test_same_rule_different_users_separate_keys():
     assert alert_logical_key(a) != alert_logical_key(b)
 
 
+def test_http_status_outcome_splits_same_rule_identity():
+    a = _base()
+    b = _base()
+    a["llm_payload"] = {"alert_fields": {"status_code": 200, "http_method": "GET"}}
+    b["llm_payload"] = {"alert_fields": {"status_code": 404, "http_method": "GET"}}
+    assert alert_logical_key(a) != alert_logical_key(b)
+
+
+@pytest.mark.parametrize(
+    ("ok_fields", "fail_fields"),
+    (
+        ({"outcome": {"result": "SUCCESS"}}, {"outcome": {"result": "FAILURE"}}),
+        ({"responseStatus": {"code": 200}}, {"responseStatus": {"code": 404}}),
+        ({"reply_code": 0}, {"reply_code": 404}),
+        ({"errorCode": 200}, {"errorCode": 503}),
+        ({"action": "allowed"}, {"action": "blocked"}),
+    ),
+)
+def test_catalog_outcome_fields_split_same_rule_identity(ok_fields, fail_fields):
+    a = _base()
+    b = _base()
+    a["llm_payload"] = {"alert_fields": ok_fields}
+    b["llm_payload"] = {"alert_fields": fail_fields}
+    assert alert_logical_key(a) != alert_logical_key(b)
+
+
+def test_catalog_outcome_field_names_are_recognized():
+    catalog_names = (
+        "status",
+        "status_code",
+        "http_status",
+        "http.status",
+        "responseStatus.code",
+        "responseStatus.reason",
+        "outcome.result",
+        "resultDescription",
+        "reply_code",
+        "reply_code_id",
+        "errorCode",
+        "errorMessage",
+        "InlineResult",
+        "InlineResultReason",
+        "action",
+        "action.name",
+        "event_action",
+        "status.additionalDetails",
+        "status.failureReason",
+        "isOutlier",
+        "exit_code",
+        "SignatureStatus",
+        "SHA_Disposition",
+        "queryStatus",
+        "granted_access",
+        "mandatory_job_executed",
+        "unsuccessful",
+        "LogonError",
+        "Permissions",
+        "Reasons",
+        "grantRead",
+        "statuses",
+        "service_dll_signature_verified",
+    )
+    assert all(is_outcome_field_name(name) for name in catalog_names)
+    assert not is_outcome_field_name("severity")
+    assert not is_outcome_field_name("disposition")
+
+
+def test_unknown_outcome_values_do_not_create_identity():
+    shared_id = str(uuid4())
+    a = _base(id=shared_id)
+    b = _base(id=shared_id)
+    a["llm_payload"] = {"alert_fields": {"status": "unknown"}}
+    b["llm_payload"] = {"alert_fields": {"status": "unknown"}}
+    assert alert_logical_key(a) == alert_logical_key(b)
+
+
 def test_severity_and_disposition_excluded_from_identity():
     a = _base(severity="high", disposition="true_positive")
     b = _base(severity="critical", disposition="false_positive")
@@ -187,9 +280,16 @@ def test_outside_time_window_not_grouped():
     assert within_dedup_window(early, late, window_seconds=900) is False
     groups = _group_alerts_for_dedupe([early, late], v2=True, window_seconds=900)
     # Two window clusters despite same logical key
-    multi = [g for g in groups.values() if len(g) >= 1]
     assert sum(1 for g in groups.values() if len(g) >= 2) == 0
     assert len(groups) >= 2
+
+
+def test_missing_times_do_not_break_dedupe_sorting():
+    a = _base(id=str(uuid4()), created_at=None, event_time=None)
+    b = _base(id=str(uuid4()), created_at=None, event_time=None)
+
+    groups = _group_alerts_for_dedupe([a, b], v2=True, window_seconds=900)
+    assert isinstance(groups, dict)
 
 
 def test_inside_time_window_same_entity_groups():
@@ -206,7 +306,55 @@ def test_inside_time_window_same_entity_groups():
 
 def test_missing_ip_endpoint_identity_works():
     key = alert_logical_key(_base())
-    assert key.startswith("alert:v1:")
+    assert key.startswith("alert:v2:")
+
+
+@pytest.mark.parametrize(
+    ("left_dest", "right_dest"),
+    (
+        ("win-dc-11.attackrange.local", "win-dc-974.attackrange.local"),
+        ("win-dc-228.attackrange.local", "win-dc-807.attackrange.local"),
+    ),
+)
+def test_dest_hosts_keep_system_user_alerts_separate(left_dest, right_dest):
+    left = _base(
+        llm_payload={
+            "alert_fields": {"dest": left_dest, "user": "S-1-5-18"}
+        }
+    )
+    right = _base(
+        llm_payload={
+            "alert_fields": {"dest": right_dest, "user": "S-1-5-18"}
+        }
+    )
+
+    left_parts = alert_logical_key_parts(left)
+    right_parts = alert_logical_key_parts(right)
+
+    assert left_parts["hosts"] == [left_dest]
+    assert right_parts["hosts"] == [right_dest]
+    assert left_parts["primary_entity"] == f"host:{left_dest}"
+    assert right_parts["primary_entity"] == f"host:{right_dest}"
+    assert alert_logical_key(left) != alert_logical_key(right)
+
+
+def test_unknown_entity_alerts_never_cross_collapse():
+    first = _base(id=str(uuid4()), llm_payload={"alert_fields": {}})
+    second = _base(id=str(uuid4()), llm_payload={"alert_fields": {}})
+
+    assert alert_logical_key(first) != alert_logical_key(second)
+    assert alert_logical_key_parts(first)["primary_entity"].startswith("entity:unknown:")
+
+
+def test_ambient_administrator_is_secondary_to_host():
+    alert = _base(
+        llm_payload={
+            "alert_fields": {"dest": "win-dc-11.attackrange.local", "user": "administrator"}
+        }
+    )
+
+    parts = alert_logical_key_parts(alert)
+    assert parts["primary_entity"] == "host:win-dc-11.attackrange.local"
 
 
 def test_shadow_detects_legacy_false_merges():

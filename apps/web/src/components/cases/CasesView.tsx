@@ -1,20 +1,30 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import useSWR from 'swr';
 import Link from 'next/link';
 import toast from 'react-hot-toast';
+import { ArrowUp, ArrowDown, ChevronLeft, ChevronRight } from 'lucide-react';
 import {
   casesApi,
+  metricsApi,
   type Case,
   type CaseCreationMethod,
-  type CasesResponse,
+  type PipelineHealth,
+  type PipelineStage,
+  type CasesTotalsResponse,
+  type CorrelationRebuildPreview,
+  correlationRebuildApi,
+  getActiveTenantId,
+  type CorrelationRebuildProgress,
 } from '@/lib/api';
 import { clsx } from 'clsx';
 import { format } from 'date-fns';
 import { EmptyState, EmptyStateIcons } from '@/components/ui/EmptyState';
 import { SavedViewsBar } from '@/components/saved-views/SavedViewsBar';
 import { CandidatesList } from '@/components/candidates';
+import { MergeTab } from './MergeTab';
+import { ManualCaseDialog } from './ManualCaseDialog';
 import type { AlertScope } from '@/hooks/useCaseCandidates';
 
 // WS-F3 — the saved-views API stores an opaque filter blob per view, so we
@@ -26,16 +36,162 @@ type CaseFilterSnapshot = {
   severity: Case['severity'] | 'all';
   creationMethod: CreationFilter;
   search: string;
-};
-
-const EMPTY_CASES: CasesResponse = {
-  cases: [],
-  total: 0,
-  page: 1,
-  pageSize: 0,
+  dateField?: 'created_at' | 'updated_at';
+  datePreset?: CaseDatePreset;
+  dateFrom?: string | null;
+  dateTo?: string | null;
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+export type CorrelationStatusPresentation = {
+  label: string;
+  tone: 'green' | 'yellow' | 'red' | 'unknown';
+  detail: string;
+};
+
+function appendCorrelationRuntimeConfig(
+  detail: string,
+  config: PipelineStage['runtime_config']
+): string {
+  if (!config) return detail;
+
+  const lines = [detail];
+  if (config.streaming_mode) {
+    lines.push(`Mode: ${config.streaming_mode}`);
+    lines.push(
+      config.streaming_mode === 'enforce'
+        ? 'Behavior: STRONG decisions mutate Case membership; WEAK/AMBIGUOUS remain candidates.'
+        : 'Behavior: decisions are recorded only; Case and alert membership are unchanged.'
+    );
+  }
+  if (config.theta !== undefined || config.attach_threshold !== undefined) {
+    lines.push(
+      `Thresholds: theta=${config.theta ?? 'n/a'}, attach=${config.attach_threshold ?? 'n/a'}`
+    );
+  }
+  if (
+    config.attach_min_evidence_groups !== undefined
+    || config.attach_ambiguity_margin !== undefined
+  ) {
+    lines.push(
+      `Attach guard: groups=${config.attach_min_evidence_groups ?? 'n/a'}, margin=${config.attach_ambiguity_margin ?? 'n/a'}`
+    );
+  }
+  if (
+    config.attach_age_tier_1_days !== undefined
+    || config.attach_age_tier_2_days !== undefined
+  ) {
+    lines.push(
+      `Age tiers: ${config.attach_age_tier_1_days ?? 'n/a'}d / ${config.attach_age_tier_2_days ?? 'n/a'}d (confidence only)`
+    );
+  }
+  lines.push(
+    `Workload: lookback=${config.lookback_hours ?? 'n/a'}h, new=${config.max_alerts_per_cycle ?? 'n/a'}/cycle`
+  );
+  if (
+    config.active_case_max_candidates !== undefined
+    || config.active_case_max_anchors !== undefined
+  ) {
+    lines.push(
+      `Active cases: cases=${config.active_case_max_candidates ?? 'n/a'}, anchors=${config.active_case_max_anchors ?? 'n/a'}`
+    );
+  }
+  if (
+    config.reassessment_max_alerts_per_cycle !== undefined
+    || config.reassessment_max_historical_candidates !== undefined
+  ) {
+    lines.push(
+      `Reassessment: alerts=${config.reassessment_max_alerts_per_cycle ?? 'n/a'}/cycle, candidates=${config.reassessment_max_historical_candidates ?? 'n/a'}/trigger`
+    );
+  }
+  if (config.normalizer_version) {
+    lines.push(`Normalizer: v${config.normalizer_version}`);
+  }
+  if (config.neo4j_candidate_mode) {
+    lines.push(`Neo4j candidates: ${config.neo4j_candidate_mode}`);
+  }
+  return lines.join('\n');
+}
+
+export function getCorrelationStatusPresentation(
+  status: PipelineStage['status'],
+  stage?: Pick<PipelineStage, 'worker_status' | 'last_success_at' | 'last_error' | 'stale_claim_count' | 'runtime_config'>
+): CorrelationStatusPresentation {
+  if (status === 'green' && stage?.worker_status === 'healthy') {
+    return {
+      label: 'Correlation healthy',
+      tone: 'green',
+      detail: appendCorrelationRuntimeConfig(
+        stage.last_success_at
+          ? `Last success ${format(new Date(stage.last_success_at), 'MMM dd, HH:mm')}`
+          : 'Worker heartbeat is healthy',
+        stage.runtime_config
+      ),
+    };
+  }
+
+  if (status === 'yellow') {
+    if ((stage?.stale_claim_count ?? 0) > 0) {
+      return {
+        label: 'Correlation recovering',
+        tone: 'yellow',
+        detail: appendCorrelationRuntimeConfig(
+          `${stage?.stale_claim_count} stale alert claim(s) are being released`,
+          stage?.runtime_config
+        ),
+      };
+    }
+    if (stage?.worker_status === 'started') {
+      if (stage.last_success_at) {
+        return {
+          label: 'Correlation running',
+          tone: 'yellow',
+          detail: appendCorrelationRuntimeConfig(
+            'Worker heartbeat active; correlation cycle in progress',
+            stage.runtime_config
+          ),
+        };
+      }
+      return {
+        label: 'Correlation starting',
+        tone: 'yellow',
+        detail: appendCorrelationRuntimeConfig(
+          'Waiting for the first completed cycle',
+          stage.runtime_config
+        ),
+      };
+    }
+    return {
+      label: 'Correlation degraded',
+      tone: 'yellow',
+      detail: appendCorrelationRuntimeConfig(
+        stage?.last_error || 'The worker heartbeat is not fully healthy',
+        stage?.runtime_config
+      ),
+    };
+  }
+
+  if (status === 'red') {
+    return {
+      label: 'Correlation unavailable',
+      tone: 'red',
+      detail: appendCorrelationRuntimeConfig(
+        stage?.last_error
+          || (stage?.worker_status === 'disabled'
+            ? 'The correlation worker is intentionally disabled'
+            : 'Worker heartbeat is stale or stopped'),
+        stage?.runtime_config
+      ),
+    };
+  }
+
+  return {
+    label: 'Correlation status unknown',
+    tone: 'unknown',
+    detail: 'Pipeline health data is unavailable',
+  };
+}
 
 // ─── Case origin ────────────────────────────────────────────────────────────
 //
@@ -72,6 +228,12 @@ const CREATION_CONFIG: Record<
     className: 'text-gray-300 bg-gray-500/10 border-gray-500/25',
     dot: 'bg-gray-400',
   },
+  manual_split: {
+    label: 'Split child',
+    description: 'Created from an analyst-confirmed case split',
+    className: 'text-amber-300 bg-amber-500/10 border-amber-500/25',
+    dot: 'bg-amber-400',
+  },
   system: {
     label: 'System',
     description: 'Created by seeding/automation',
@@ -81,6 +243,43 @@ const CREATION_CONFIG: Record<
 };
 
 type CreationFilter = CaseCreationMethod | 'all';
+type CaseDateField = 'created_at' | 'updated_at';
+type CaseDatePreset = 'all' | '24h' | '7d' | '14d' | '30d' | '90d' | 'custom';
+
+const CASE_DATE_PRESETS: ReadonlyArray<{ value: CaseDatePreset; label: string; ms?: number }> = [
+  { value: 'all', label: 'Any time' },
+  { value: '24h', label: 'Past 24 hours', ms: 24 * 60 * 60 * 1000 },
+  { value: '7d', label: 'Past 7 days', ms: 7 * 24 * 60 * 60 * 1000 },
+  { value: '14d', label: 'Past 14 days', ms: 14 * 24 * 60 * 60 * 1000 },
+  { value: '30d', label: 'Past 30 days', ms: 30 * 24 * 60 * 60 * 1000 },
+  { value: '90d', label: 'Past 90 days', ms: 90 * 24 * 60 * 60 * 1000 },
+  { value: 'custom', label: 'Exact range' },
+];
+
+function toLocalInput(iso: string | null): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function fromLocalInput(value: string): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function presetDateRange(preset: CaseDatePreset): { dateFrom: string | null; dateTo: string | null } {
+  if (preset === 'all' || preset === 'custom') return { dateFrom: null, dateTo: null };
+  const option = CASE_DATE_PRESETS.find((item) => item.value === preset);
+  if (!option?.ms) return { dateFrom: null, dateTo: null };
+  const now = new Date();
+  return {
+    dateFrom: new Date(now.getTime() - option.ms).toISOString(),
+    dateTo: now.toISOString(),
+  };
+}
 
 const CREATION_FILTER_OPTIONS: ReadonlyArray<{
   value: CreationFilter;
@@ -91,6 +290,7 @@ const CREATION_FILTER_OPTIONS: ReadonlyArray<{
   { value: 'graph_correlation_manual', label: 'Graph engine (edited)' },
   { value: 'agentic_funnel', label: 'Legacy funnel' },
   { value: 'manual', label: 'Manual' },
+  { value: 'manual_split', label: 'Split child' },
   { value: 'system', label: 'System' },
 ];
 
@@ -202,55 +402,144 @@ function CaseCard({ c }: { c: Case }) {
 
 type FilterStatus = Case['status'] | 'all';
 
-interface CasesViewProps {
-  /**
-   * Optional pre-fetched cases from a Server Component. When provided, these
-   * are rendered on first paint and SWR revalidates in the background.
-   * When omitted or the API is empty, the empty-state UI is shown — never
-   * synthetic ``case-1000`` rows that break detail routes.
-   */
-  initialCases?: CasesResponse;
-}
-
-export function CasesView({ initialCases }: CasesViewProps = {}) {
-  const [activeTab, setActiveTab] = useState<'cases' | 'candidates'>('cases');
+export function CasesView() {
+  const [activeTab, setActiveTab] = useState<'cases' | 'candidates' | 'merge'>('cases');
   const [statusFilter, setStatusFilter] = useState<FilterStatus>('all');
   const [severityFilter, setSeverityFilter] = useState<Case['severity'] | 'all'>('all');
   const [creationFilter, setCreationFilter] = useState<CreationFilter>('all');
   const [search, setSearch] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [sortField, setSortField] = useState<'created_at' | 'updated_at'>('updated_at');
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('desc');
+  const [dateField, setDateField] = useState<CaseDateField>('updated_at');
+  const [datePreset, setDatePreset] = useState<CaseDatePreset>('all');
+  const [dateFrom, setDateFrom] = useState<string | null>(null);
+  const [dateTo, setDateTo] = useState<string | null>(null);
+  const [rebuildPreview, setRebuildPreview] = useState<CorrelationRebuildPreview | null>(null);
+  const [rebuildPhrase, setRebuildPhrase] = useState('');
+  const [rebuildWorking, setRebuildWorking] = useState(false);
+  const [manualCaseOpen, setManualCaseOpen] = useState(false);
 
-  const fallback: CasesResponse = initialCases ?? EMPTY_CASES;
+  useEffect(() => {
+    const timeoutId = window.setTimeout(() => {
+      setSearchQuery(search.trim());
+    }, 800);
+
+    return () => window.clearTimeout(timeoutId);
+  }, [search]);
+
+  const tenantId = getActiveTenantId();
 
   const { data: casesData, isLoading, error: casesError, mutate: mutateCases } = useSWR(
-    ['cases', statusFilter, severityFilter, creationFilter],
+    ['cases', tenantId, statusFilter, severityFilter, creationFilter, searchQuery, page, pageSize, sortField, sortDirection, dateField, datePreset, dateFrom, dateTo],
     () =>
       casesApi.list({
         status: statusFilter !== 'all' ? statusFilter : undefined,
         severity: severityFilter !== 'all' ? severityFilter : undefined,
         // Server-side filter: indexed on (tenant_id, creation_method).
         creation_method: creationFilter !== 'all' ? creationFilter : undefined,
-        pageSize: 100,
-        page: 1,
+        pageSize,
+        page,
+        search: searchQuery || undefined,
+        sort_field: sortField,
+        sort_direction: sortDirection,
+        date_field: datePreset === 'all' ? undefined : dateField,
+        date_from: datePreset === 'all' ? undefined : dateFrom ?? undefined,
+        date_to: datePreset === 'all' ? undefined : dateTo ?? undefined,
       }),
     {
-      fallbackData: fallback,
       shouldRetryOnError: true,
     }
   );
 
+  const { data: totalsData } = useSWR<CasesTotalsResponse>(
+    ['cases-totals', tenantId, severityFilter, creationFilter, searchQuery, dateField, datePreset, dateFrom, dateTo],
+    () => casesApi.totals({
+      severity: severityFilter !== 'all' ? severityFilter : undefined,
+      creation_method: creationFilter !== 'all' ? creationFilter : undefined,
+      search: searchQuery || undefined,
+      date_field: datePreset === 'all' ? undefined : dateField,
+      date_from: datePreset === 'all' ? undefined : dateFrom ?? undefined,
+      date_to: datePreset === 'all' ? undefined : dateTo ?? undefined,
+    }),
+    {
+      dedupingInterval: 0,
+      revalidateOnFocus: true,
+      revalidateOnReconnect: true,
+      shouldRetryOnError: true,
+    }
+  );
+
+  const { data: pipelineHealth } = useSWR<PipelineHealth>(
+    ['cases-correlation-health', tenantId],
+    () => metricsApi.getPipelineHealth(),
+    {
+      refreshInterval: 30_000,
+      revalidateOnFocus: true,
+      shouldRetryOnError: true,
+    }
+  );
+
+  const correlationStage = pipelineHealth?.stages.find((stage) => stage.stage === 'correlate');
+  const correlationPresentation = getCorrelationStatusPresentation(
+    correlationStage?.status ?? 'unknown',
+    correlationStage
+  );
+  const rebuildPhaseLabels: Record<string, string> = {
+    pausing: 'Pausing normal correlation',
+    archiving: 'Archiving cases and alert state',
+    detaching: 'Detaching alerts from old cases',
+    deleting: 'Removing obsolete cases',
+    seeding: 'Queuing alerts in event-time order',
+    normalizing: 'Normalizing observations',
+    building: 'Rebuilding correlation cases',
+    consolidating: 'Consolidating rebuilt cases',
+    finalizing: 'Finalizing and resuming streaming',
+    done: 'Complete',
+  };
+
+  const { data: rebuildProgress, mutate: mutateRebuild } = useSWR<CorrelationRebuildProgress | null>(
+    ['cases-correlation-rebuild-active', tenantId],
+    () => correlationRebuildApi.active(),
+    {
+      refreshInterval: rebuildProgress =>
+        rebuildProgress && ['queued', 'running'].includes(rebuildProgress.state) ? 2_000 : 30_000,
+      revalidateOnFocus: true,
+    }
+  );
+
+  const toggleSort = (field: 'created_at' | 'updated_at') => {
+    if (sortField === field) {
+      setSortDirection((current) => (current === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortField(field);
+      setSortDirection('desc');
+    }
+    setPage(1);
+  };
+
   const cases = (casesData?.cases || []).filter((c) => {
-    if (search && !c.title.toLowerCase().includes(search.toLowerCase())) return false;
     if (severityFilter !== 'all' && c.severity !== severityFilter) return false;
     // Defense-in-depth: keep the client-side view aligned with the server filter.
     if (creationFilter !== 'all' && c.creationMethod !== creationFilter) return false;
     return true;
   });
 
+  const totalCases = casesData?.total ?? cases.length;
+  const pageCount = Math.max(1, Math.ceil(totalCases / pageSize));
+
   // Prefer API totals — page length used to hard-cap the chips at 50.
-  const statusTotals = casesData?.statusTotals;
+  const liveCases = casesData?.cases ?? [];
+  const totalsStatusEntries = totalsData?.statusTotals
+    ? Object.entries(totalsData.statusTotals)
+    : [];
+  const statusTotals = totalsStatusEntries.length > 0
+    ? totalsData?.statusTotals
+    : undefined;
   const mapBackendTotals = (keys: string[]): number =>
     keys.reduce((sum, key) => sum + (statusTotals?.[key] ?? 0), 0);
-  const liveCases = casesData?.cases ?? [];
   const statCounts = statusTotals
     ? {
         all: Object.values(statusTotals).reduce((sum, n) => sum + n, 0),
@@ -266,6 +555,9 @@ export function CasesView({ initialCases }: CasesViewProps = {}) {
         resolved: liveCases.filter((c) => c.status === 'resolved').length,
         closed: liveCases.filter((c) => c.status === 'closed').length,
       };
+  const alertTotal = totalsData?.alertTotal ?? casesData?.alertTotal ?? 0;
+  const ruleTotal = totalsData?.ruleTotal ?? casesData?.ruleTotal ?? 0;
+  const triagePendingAlertTotal = totalsData?.triagePendingAlertTotal ?? 0;
 
   /**
    * Promote a discovered candidate into a case.
@@ -342,24 +634,185 @@ export function CasesView({ initialCases }: CasesViewProps = {}) {
           <h1 className="text-xl font-semibold text-gray-100">Cases</h1>
           <p className="text-sm text-gray-500 mt-0.5">Manage security investigations and incidents</p>
         </div>
-        {activeTab === 'cases' && (
-          <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2">
+          <span
+            role="status"
+            aria-live="polite"
+            title={correlationPresentation.detail}
+            className={clsx(
+              'flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium whitespace-nowrap',
+              correlationPresentation.tone === 'green' && 'border-emerald-500/30 bg-emerald-500/5 text-emerald-700',
+              correlationPresentation.tone === 'yellow' && 'border-amber-500/30 bg-amber-500/5 text-amber-700',
+              correlationPresentation.tone === 'red' && 'border-red-500/30 bg-red-500/5 text-red-700',
+              correlationPresentation.tone === 'unknown' && 'border-gray-500/25 bg-gray-500/5 text-gray-600'
+            )}
+          >
+            <span
+              className={clsx(
+                'h-2 w-2 shrink-0 rounded-full',
+                correlationPresentation.tone === 'green' && 'bg-emerald-400',
+                correlationPresentation.tone === 'yellow' && 'bg-amber-400',
+                correlationPresentation.tone === 'red' && 'bg-red-400',
+                correlationPresentation.tone === 'unknown' && 'bg-gray-500'
+              )}
+            />
+            {correlationPresentation.label}
+          </span>
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                const preview = await correlationRebuildApi.preview('all_cases');
+                setRebuildPreview(preview);
+                setRebuildPhrase('');
+              } catch (error) {
+                toast.error(error instanceof Error ? error.message : 'Could not preview rebuild');
+              }
+            }}
+            className="h-8 rounded-md border border-red-500/30 bg-red-500/5 px-3 text-xs font-medium text-red-400 hover:bg-red-500/10"
+          >
+            Reset correlation
+          </button>
+          {activeTab === 'cases' && (
             <button
-              disabled
-              title="Case creation wizard is planned for v1.1"
-              className="flex items-center gap-2 bg-gray-700 text-gray-400 text-sm font-medium px-4 py-2 rounded-lg cursor-not-allowed select-none"
+              type="button"
+              onClick={() => setManualCaseOpen(true)}
+              className="flex h-8 items-center gap-2 rounded-md bg-brand-600 px-4 text-sm font-medium text-white hover:bg-brand-500"
             >
               <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
               </svg>
               New Case
             </button>
-            <span className="text-xs font-medium rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30 px-2 py-0.5">
-              Planned for v1.1
-            </span>
-          </div>
-        )}
+          )}
+        </div>
       </div>
+
+      {rebuildProgress && (
+        <section aria-live="polite" className="border border-amber-500/25 bg-amber-500/5 px-4 py-3 rounded-lg">
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-gray-200">
+                <span>Correlation rebuild</span>
+                <span className={clsx(
+                  'rounded border px-2 py-0.5 text-[11px]',
+                  rebuildProgress.worker_paused
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-600'
+                    : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600'
+                )}>
+                  {rebuildProgress.worker_paused ? 'Streaming paused' : 'Streaming resumed'}
+                </span>
+              </div>
+              <div className="mt-1 text-xs font-medium text-amber-700">
+                Step {rebuildProgress.phase_index} of {rebuildProgress.phase_count}:{' '}
+                {rebuildPhaseLabels[rebuildProgress.phase] ?? rebuildProgress.phase.replaceAll('_', ' ')}
+              </div>
+              <div className="mt-1 text-xs text-gray-500">
+                {rebuildProgress.processed_items} / {rebuildProgress.total_items} rebuild items
+                {' · '}{rebuildProgress.progress_percent}%
+                {rebuildProgress.current_batch > 0 && ` · batch ${rebuildProgress.current_batch}`}
+                {rebuildProgress.eta_seconds != null && ` · ETA ${rebuildProgress.eta_seconds}s`}
+              </div>
+              {rebuildProgress.last_error && (
+                <div className="mt-2 text-xs text-red-500">{rebuildProgress.last_error}</div>
+              )}
+            </div>
+            {['queued', 'running'].includes(rebuildProgress.state) && (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await correlationRebuildApi.cancel(rebuildProgress.job_id);
+                    await mutateRebuild();
+                    toast.success('Rebuild cancellation requested');
+                  } catch (error) {
+                    toast.error(error instanceof Error ? error.message : 'Could not cancel rebuild');
+                  }
+                }}
+                className="h-8 shrink-0 rounded-md border border-gray-600 px-3 text-xs text-gray-300 hover:bg-dark-50"
+              >
+                Cancel
+              </button>
+            )}
+          </div>
+          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-dark-40">
+            <div
+              className="h-full bg-amber-400 transition-[width]"
+              style={{ width: `${Math.max(0, Math.min(100, rebuildProgress.progress_percent))}%` }}
+            />
+          </div>
+        </section>
+      )}
+
+      <ManualCaseDialog
+        open={manualCaseOpen}
+        onClose={() => setManualCaseOpen(false)}
+        onCreated={() => {
+          setActiveTab('cases');
+          void mutateCases();
+        }}
+      />
+
+      {rebuildPreview && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true">
+          <div className="w-full max-w-lg border border-[#374151] bg-dark-70 p-5 rounded-lg shadow-xl">
+            <h2 className="text-base font-semibold text-gray-100">Reset tenant correlation</h2>
+            <p className="mt-2 text-sm text-gray-400">
+              {rebuildPreview.case_count} cases and {rebuildPreview.alert_count} alerts are in scope.
+              {' '}{rebuildPreview.human_constraint_count} human constraints will be preserved.
+            </p>
+            {rebuildPreview.warnings.length > 0 && (
+              <ul className="mt-3 list-disc pl-5 text-xs text-amber-300">
+                {rebuildPreview.warnings.map(warning => <li key={warning}>{warning}</li>)}
+              </ul>
+            )}
+            <label className="mt-4 block text-xs font-medium text-gray-300">
+              Type: <span className="font-mono text-red-300">{rebuildPreview.confirmation_phrase}</span>
+              <input
+                value={rebuildPhrase}
+                onChange={event => setRebuildPhrase(event.target.value)}
+                className="mt-2 w-full rounded-md border border-[#374151] bg-dark-50 px-3 py-2 text-sm text-gray-100"
+              />
+            </label>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRebuildPreview(null)}
+                className="h-9 rounded-md border border-gray-600 px-3 text-sm text-gray-300"
+              >
+                Keep rebuild
+              </button>
+              <button
+                type="button"
+                disabled={rebuildWorking || rebuildPhrase !== rebuildPreview.confirmation_phrase}
+                onClick={async () => {
+                  setRebuildWorking(true);
+                  try {
+                    await correlationRebuildApi.execute({
+                      job_id: rebuildPreview.job_id,
+                      confirmation_token: rebuildPreview.confirmation_token,
+                      confirmation_phrase: rebuildPhrase,
+                      acknowledge_external_state: true,
+                      acknowledge_analyst_work: rebuildPreview.human_constraint_count === 0,
+                    });
+                    setRebuildPreview(null);
+                    await mutateRebuild();
+                    await mutateCases();
+                    toast.success('Tenant correlation rebuild started');
+                  } catch (error) {
+                    toast.error(error instanceof Error ? error.message : 'Could not start rebuild');
+                  } finally {
+                    setRebuildWorking(false);
+                  }
+                }}
+                className="h-9 rounded-md bg-red-600 px-3 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {rebuildWorking ? 'Starting...' : 'Start reset'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Tab Navigation */}
       <div className="border-b border-[#374151]/60">
@@ -386,32 +839,67 @@ export function CasesView({ initialCases }: CasesViewProps = {}) {
           >
             Candidates
           </button>
+          <button
+            onClick={() => setActiveTab('merge')}
+            className={clsx(
+              'px-1 py-3 text-sm font-medium border-b-2 transition-colors',
+              activeTab === 'merge'
+                ? 'border-brand-500 text-gray-100'
+                : 'border-transparent text-gray-500 hover:text-gray-400'
+            )}
+          >
+            Merge / Split
+          </button>
         </div>
       </div>
 
       {/* Cases Tab */}
       {activeTab === 'cases' && (
-        <div className="space-y-5">
+        <div className="space-y-5 pb-24">
           {/* Stats */}
-          <div className="grid grid-cols-5 gap-3">
-        {(['all', 'open', 'in_progress', 'resolved', 'closed'] as const).map((s) => {
-          return (
-            <button
-              key={s}
-              onClick={() => setStatusFilter(s)}
-              className={clsx(
-                'bg-dark-60 border rounded-xl p-4 text-left transition-all',
-                statusFilter === s ? 'border-brand-500/50 bg-brand-500/5' : 'border-[#374151]/60 hover:border-[#333A47]'
-              )}
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
+            {(['all', 'open', 'in_progress', 'resolved', 'closed'] as const).map((s) => {
+              return (
+                <button
+                  key={s}
+                  onClick={() => {
+                    setStatusFilter(s);
+                    setPage(1);
+                  }}
+                  className={clsx(
+                    'bg-dark-60 border rounded-xl p-4 text-left transition-all',
+                    statusFilter === s ? 'border-brand-500/50 bg-brand-500/5' : 'border-[#374151]/60 hover:border-[#333A47]'
+                  )}
+                >
+                  <p className="text-2xl font-bold text-gray-100">{statCounts[s]}</p>
+                  <p className="text-xs text-gray-500 mt-0.5 capitalize">
+                    {s === 'all' ? 'All Cases' : s.replace('_', ' ')}
+                  </p>
+                </button>
+              );
+            })}
+            <div
+              className="bg-dark-60 border border-[#374151]/60 rounded-xl p-4"
+              title="Canonical alerts linked to cases in the current filtered set"
             >
-              <p className="text-2xl font-bold text-gray-100">{statCounts[s]}</p>
-              <p className="text-xs text-gray-500 mt-0.5 capitalize">
-                {s === 'all' ? 'All Cases' : s.replace('_', ' ')}
-              </p>
-            </button>
-          );
-        })}
-      </div>
+              <p className="text-2xl font-bold text-gray-100">{alertTotal}</p>
+              <p className="text-xs text-gray-500 mt-0.5">Linked Alerts</p>
+            </div>
+            <div
+              className="bg-dark-60 border border-[#374151]/60 rounded-xl p-4"
+              title="Distinct detection rules represented by the current filtered cases"
+            >
+              <p className="text-2xl font-bold text-gray-100">{ruleTotal}</p>
+              <p className="text-xs text-gray-500 mt-0.5">Unique Rules</p>
+            </div>
+            <div
+              className="bg-dark-60 border border-amber-500/25 rounded-xl p-4"
+              title="Alerts with no persisted disposition that are still inside the correlation triage grace window"
+            >
+              <p className="text-2xl font-bold text-amber-300">{triagePendingAlertTotal}</p>
+              <p className="text-xs text-amber-400/70 mt-0.5">Triage Waiting</p>
+            </div>
+          </div>
 
       {/*
         WS-F3 — saved views. Cases keeps three slices of filter state, so we
@@ -426,17 +914,26 @@ export function CasesView({ initialCases }: CasesViewProps = {}) {
           severity: severityFilter,
           creationMethod: creationFilter,
           search,
+          dateField,
+          datePreset,
+          dateFrom,
+          dateTo,
         }}
         onApply={(applied) => {
           setStatusFilter(applied.status ?? 'all');
           setSeverityFilter(applied.severity ?? 'all');
           setCreationFilter(applied.creationMethod ?? 'all');
           setSearch(applied.search ?? '');
+          setDateField(applied.dateField ?? 'updated_at');
+          setDatePreset(applied.datePreset ?? 'all');
+          setDateFrom(applied.dateFrom ?? null);
+          setDateTo(applied.dateTo ?? null);
+          setPage(1);
         }}
       />
 
       {/* Filters */}
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         <div className="relative flex-1 max-w-sm">
           <svg className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
@@ -444,7 +941,10 @@ export function CasesView({ initialCases }: CasesViewProps = {}) {
           <input
             type="text"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
             placeholder="Search cases…"
             className="w-full pl-9 pr-4 py-2 bg-dark-60 border border-[#374151] rounded-lg text-sm text-gray-300 placeholder-gray-600 focus:outline-none focus:border-brand-500/50"
           />
@@ -452,7 +952,10 @@ export function CasesView({ initialCases }: CasesViewProps = {}) {
 
         <select
           value={severityFilter}
-          onChange={(e) => setSeverityFilter(e.target.value as Case['severity'] | 'all')}
+          onChange={(e) => {
+            setSeverityFilter(e.target.value as Case['severity'] | 'all');
+            setPage(1);
+          }}
           className="bg-dark-60 border border-[#374151] rounded-lg text-sm text-gray-400 px-3 py-2 focus:outline-none focus:border-brand-500/50"
         >
           <option value="all">All Severities</option>
@@ -464,7 +967,10 @@ export function CasesView({ initialCases }: CasesViewProps = {}) {
 
         <select
           value={creationFilter}
-          onChange={(e) => setCreationFilter(e.target.value as CreationFilter)}
+          onChange={(e) => {
+            setCreationFilter(e.target.value as CreationFilter);
+            setPage(1);
+          }}
           aria-label="Filter cases by creation origin"
           title="Which engine or actor created the case"
           className={clsx(
@@ -480,6 +986,68 @@ export function CasesView({ initialCases }: CasesViewProps = {}) {
             </option>
           ))}
         </select>
+
+        <select
+          value={dateField}
+          onChange={(event) => {
+            setDateField(event.target.value as CaseDateField);
+            setPage(1);
+          }}
+          aria-label="Filter cases by date field"
+          className="bg-dark-60 border border-[#374151] rounded-lg text-sm text-gray-400 px-3 py-2 focus:outline-none focus:border-brand-500/50"
+        >
+          <option value="updated_at">Updated at</option>
+          <option value="created_at">Created at</option>
+        </select>
+
+        <select
+          value={datePreset}
+          onChange={(event) => {
+            const preset = event.target.value as CaseDatePreset;
+            setDatePreset(preset);
+            if (preset === 'all') {
+              setDateFrom(null);
+              setDateTo(null);
+            } else if (preset !== 'custom') {
+              const range = presetDateRange(preset);
+              setDateFrom(range.dateFrom);
+              setDateTo(range.dateTo);
+            }
+            setPage(1);
+          }}
+          aria-label="Filter cases by date preset"
+          className="bg-dark-60 border border-[#374151] rounded-lg text-sm text-gray-400 px-3 py-2 focus:outline-none focus:border-brand-500/50"
+        >
+          {CASE_DATE_PRESETS.map((option) => (
+            <option key={option.value} value={option.value}>{option.label}</option>
+          ))}
+        </select>
+
+        {datePreset === 'custom' && (
+          <div className="flex items-center gap-2">
+            <input
+              type="datetime-local"
+              aria-label="Case date from"
+              value={toLocalInput(dateFrom)}
+              onChange={(event) => {
+                setDateFrom(fromLocalInput(event.target.value));
+                setPage(1);
+              }}
+              className="rounded-lg border border-[#374151] bg-dark-60 px-2 py-2 text-xs text-gray-200 focus:border-brand-500/50 focus:outline-none"
+            />
+            <span className="text-xs text-gray-500">→</span>
+            <input
+              type="datetime-local"
+              aria-label="Case date to"
+              value={toLocalInput(dateTo)}
+              onChange={(event) => {
+                setDateTo(fromLocalInput(event.target.value));
+                setPage(1);
+              }}
+              className="rounded-lg border border-[#374151] bg-dark-60 px-2 py-2 text-xs text-gray-200 focus:border-brand-500/50 focus:outline-none"
+            />
+          </div>
+        )}
 
         <span className="text-xs text-gray-500">
           {cases.length}
@@ -505,7 +1073,7 @@ export function CasesView({ initialCases }: CasesViewProps = {}) {
         // WS-F5 — distinguish "filter miss" from "no cases ever". The former
         // gets a "clear filters" CTA; the latter explains what cases are and
         // where they come from so a brand-new tenant doesn't think it's broken.
-        statusFilter !== 'all' || severityFilter !== 'all' || creationFilter !== 'all' || search ? (
+        statusFilter !== 'all' || severityFilter !== 'all' || creationFilter !== 'all' || datePreset !== 'all' || search ? (
           <EmptyState
             icon={EmptyStateIcons.search}
             title="No cases match these filters"              description="Try clearing the status, severity, origin, or search filter to widen the view."
@@ -516,6 +1084,10 @@ export function CasesView({ initialCases }: CasesViewProps = {}) {
                   setSeverityFilter('all');
                   setCreationFilter('all');
                   setSearch('');
+                  setDateField('updated_at');
+                  setDatePreset('all');
+                  setDateFrom(null);
+                  setDateTo(null);
                 }}
                 className="text-xs px-3 py-1.5 rounded-md border border-brand-500/40 bg-brand-500/10 text-brand-300 hover:bg-brand-500/20 transition-colors"
               >
@@ -531,8 +1103,103 @@ export function CasesView({ initialCases }: CasesViewProps = {}) {
           />
         )
       ) : (
-        <div className="grid grid-cols-1 gap-3">
-          {cases.map((c) => <CaseCard key={c.id} c={c} />)}
+        <div className="space-y-3">
+          <div className="overflow-x-auto rounded-lg border border-[#374151]/60">
+            <table className="w-full min-w-[900px] text-left">
+              <thead className="bg-dark-60 text-xs uppercase text-gray-500">
+                <tr>
+                  <th className="px-4 py-3 font-medium">Case</th>
+                  <th className="px-3 py-3 text-right font-medium">Alerts</th>
+                  <th className="px-3 py-3 text-right font-medium">Rules</th>
+                  <th className="px-3 py-3 font-medium">Severity</th>
+                  <th className="px-3 py-3 font-medium">Status</th>
+                  <th className="px-3 py-3 font-medium">Origin</th>
+                  <th className="px-3 py-3 font-medium">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('created_at')}
+                      className="inline-flex cursor-pointer items-center gap-1 hover:text-gray-300"
+                    >
+                      Created
+                      {sortField === 'created_at' && (sortDirection === 'desc' ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                    </button>
+                  </th>
+                  <th className="px-3 py-3 font-medium">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('updated_at')}
+                      className="inline-flex cursor-pointer items-center gap-1 text-brand-300 hover:text-brand-200"
+                    >
+                      Updated
+                      {sortField === 'updated_at' && (sortDirection === 'desc' ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                    </button>
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#374151]/50">
+                {cases.map((c) => {
+                  const sev = SEVERITY_CONFIG[c.severity] ?? SEVERITY_CONFIG.medium;
+                  const sts = STATUS_CONFIG[c.status] ?? STATUS_CONFIG.open;
+                  const creation = c.creationMethod ? CREATION_CONFIG[c.creationMethod] : undefined;
+                  const displayId = c.caseNumber ?? `${c.id ?? ''}`.slice(-6);
+                  return (
+                    <tr key={c.id} className="transition-colors hover:bg-dark-20/40">
+                      <td className="px-4 py-3">
+                        <Link
+                          href={`/cases/${encodeURIComponent(c.caseNumber ?? c.id)}`}
+                          className="flex max-w-[460px] items-baseline gap-x-3"
+                        >
+                          <span className="shrink-0 text-xs text-gray-500">#{displayId}</span>
+                          <span
+                            title={c.title}
+                            className="line-clamp-2 break-words text-sm font-medium leading-snug text-gray-200"
+                          >
+                            {c.title}
+                          </span>
+                        </Link>
+                      </td>
+                      <td className="px-3 py-3 text-right text-xs text-gray-300">{c.alertCount ?? c.occurrenceCount ?? 0}</td>
+                      <td className="px-3 py-3 text-right text-xs text-gray-300">{c.rules ? Object.keys(c.rules).length : 0}</td>
+                      <td className="px-3 py-3"><span className={clsx('text-xs font-medium px-2 py-0.5 rounded border', sev.className)}>{sev.label}</span></td>
+                      <td className="px-3 py-3"><span className={clsx('inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded border', sts.className)}><span className={clsx('w-1.5 h-1.5 rounded-full', sts.dot)} />{sts.label}</span></td>
+                      <td className="px-3 py-3">
+                        {creation ? <span className={clsx('inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded border', creation.className)}><span className={clsx('w-1.5 h-1.5 rounded-full', creation.dot)} />{creation.label}</span> : <span className="text-xs text-gray-500">Unknown</span>}
+                      </td>
+                      <td className="px-3 py-3 text-xs text-gray-400 whitespace-nowrap">{format(new Date(c.createdAt), 'MMM dd, yyyy HH:mm')}</td>
+                      <td className="px-3 py-3 text-xs text-gray-300 whitespace-nowrap">{format(new Date(c.updatedAt), 'MMM dd, yyyy HH:mm')}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#374151]/50 pt-3 pr-44 text-xs text-gray-500">
+            <span>
+              Showing {totalCases === 0 ? 0 : (page - 1) * pageSize + 1}–{Math.min(page * pageSize, totalCases)} of {totalCases.toLocaleString()}
+            </span>
+            <div className="flex items-center gap-2">
+              <label htmlFor="cases-page-size">Per page</label>
+              <select
+                id="cases-page-size"
+                value={pageSize}
+                onChange={(event) => {
+                  setPageSize(Number(event.target.value));
+                  setPage(1);
+                }}
+                className="h-8 rounded-md border border-[#374151] bg-dark-60 px-2 text-xs text-gray-300"
+              >
+                {[10, 20, 50, 100].map((size) => <option key={size} value={size}>{size}</option>)}
+              </select>
+              <button type="button" aria-label="Previous page" disabled={page <= 1} onClick={() => setPage((current) => Math.max(1, current - 1))} className="rounded-md border border-[#374151] p-1.5 disabled:opacity-40">
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+              <span className="px-1">{page} / {pageCount}</span>
+              <button type="button" aria-label="Next page" disabled={page >= pageCount} onClick={() => setPage((current) => Math.min(pageCount, current + 1))} className="rounded-md border border-[#374151] p-1.5 disabled:opacity-40">
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
         </div>
       )}
       {/* End Cases Tab */}
@@ -542,6 +1209,10 @@ export function CasesView({ initialCases }: CasesViewProps = {}) {
       {/* Candidates Tab */}
       {activeTab === 'candidates' && (
         <CandidatesList onCreateCase={promoteCandidate} />
+      )}
+
+      {activeTab === 'merge' && (
+        <MergeTab onApplied={() => { void mutateCases(); }} />
       )}
       {/* End Candidates Tab */}
     </div>

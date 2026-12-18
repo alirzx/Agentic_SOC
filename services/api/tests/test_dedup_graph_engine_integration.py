@@ -2,10 +2,11 @@
 Integration tests for deduplication and graph engine alert discovery.
 
 Tests verify that:
-1. Deduplication preserves alert visibility for graph engine
-2. Deduplicated alerts with case_id remain in their cases
-3. Graph engine can still create new cases from available alerts
-4. Alert counts are consistent across all endpoints
+1. Deduplication keeps loser alert rows as hidden occurrences
+2. Losers never remain in Case ownership or Case cache
+3. Losers never remain in correlation observations or Neo4j evidence
+4. Graph engine creates cases only from canonical available alerts
+5. Alert counts remain consistent across live endpoints
 
 Requires: AISOC_RUN_INTEGRATION=1 pytest -m integration
     to run against a live, migrated PostgreSQL database.
@@ -119,46 +120,49 @@ async def test_graph_engine_alert_coverage(integration_db: AsyncSession):
 
 
 @pytest.mark.asyncio
-async def test_deduplicated_alerts_in_observations(integration_db: AsyncSession):
-    """
-    Verify that deduplicated alerts are still included in correlation_observations.
-    Critical for graph engine to correlate deduplicated events.
-    """
+async def test_deduplicated_losers_are_witnesses_not_case_members(integration_db: AsyncSession):
+    """Losers stay in the observation ledger as witnesses; they are never Case members."""
     tenant_id = integration_db.tenant_id
     async with integration_db.begin():
-        # Get total deduplicated alerts
         total_dedup_result = await integration_db.execute(text('''
             SELECT COUNT(*) as total_dedup
             FROM alerts
             WHERE funnel_stage = 'deduplicated'
             AND tenant_id = :tid
         ''').bindparams(tid=tenant_id))
-        
+
         total_dedup = total_dedup_result.scalar() or 0
-        
+
         if total_dedup == 0:
             pytest.skip("No deduplicated alerts in database")
-        
-        # Count deduplicated alerts in observations
-        dedup_in_obs_result = await integration_db.execute(text('''
-            SELECT COUNT(DISTINCT a.id) as dedup_alerts_in_obs
-            FROM alerts a
-            WHERE a.funnel_stage = 'deduplicated'
-            AND a.tenant_id = :tid
-            AND EXISTS (
-                SELECT 1 
-                FROM correlation_observations co
-                WHERE co.tenant_id = a.tenant_id
-                AND a.id = ANY(co.alert_ids)
-            )
+
+        cased_loser_result = await integration_db.execute(text('''
+            SELECT COUNT(*) as cnt
+            FROM alerts
+            WHERE funnel_stage = 'deduplicated'
+              AND case_id IS NOT NULL
+              AND tenant_id = :tid
         ''').bindparams(tid=tenant_id))
-        
-        dedup_in_obs = dedup_in_obs_result.scalar() or 0
-        coverage = (dedup_in_obs / total_dedup) * 100 if total_dedup > 0 else 0
-        
-        assert coverage >= 99.0, (
-            f"Deduplicated alert observation coverage too low: {dedup_in_obs}/{total_dedup} "
-            f"({coverage:.1f}%). Expected >= 99%"
+        assert (cased_loser_result.scalar() or 0) == 0, (
+            "deduplicated loser rows must never carry case_id"
+        )
+
+        orphan_winners_result = await integration_db.execute(text('''
+            SELECT COUNT(*) as cnt
+            FROM alerts a
+            JOIN alerts w ON w.tenant_id = a.tenant_id AND w.id = a.canonical_alert_id
+            WHERE a.tenant_id = :tid
+              AND a.funnel_stage = 'deduplicated'
+              AND w.case_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM case_dedup_witnesses cw
+                   WHERE cw.tenant_id = a.tenant_id
+                     AND cw.case_id = w.case_id
+                     AND cw.alert_id = a.id
+              )
+        ''').bindparams(tid=tenant_id))
+        assert (orphan_winners_result.scalar() or 0) == 0, (
+            "every cased winner's deduplicated loser must be linked in case_dedup_witnesses"
         )
 
 
@@ -203,8 +207,7 @@ async def test_case_membership_preserved_after_dedup(integration_db: AsyncSessio
             f"{existing_count} exist in alerts table"
         )
         
-        # Verify all case alerts still have correct case_id or are deduplicated
-        # (deduplicated alerts with case_id should preserve the case_id)
+        # Verify no deduplicated loser is in this case cache or ownership.
         invalid_result = await integration_db.execute(text(f'''
             SELECT COUNT(*) as cnt
             FROM alerts
@@ -218,6 +221,20 @@ async def test_case_membership_preserved_after_dedup(integration_db: AsyncSessio
         
         assert invalid_count == 0, (
             f"Case {case_id} has {invalid_count} alerts pointing to different cases"
+        )
+
+        loser_count = await integration_db.execute(text(f'''
+            SELECT COUNT(*)
+            FROM alerts
+            WHERE id = ANY(ARRAY{alert_ids_in_case!r}::uuid[])
+            AND tenant_id = :tid
+            AND (
+                funnel_stage = 'deduplicated'
+                OR canonical_alert_id IS NOT NULL
+            )
+        ''').bindparams(tid=tenant_id))
+        assert loser_count.scalar() == 0, (
+            f"Case {case_id} contains deduplicated loser rows in its cache"
         )
 
 
@@ -272,51 +289,28 @@ async def test_alert_counts_consistency_across_endpoints(integration_db: AsyncSe
 
 
 @pytest.mark.asyncio
-async def test_no_case_observations_are_expected(integration_db: AsyncSession):
-    """
-    Verify that observations without any cased alerts are normal and expected.
-    These represent correlations of purely deduplicated alerts (not case-forming).
-    """
+async def test_loser_observations_are_linked_as_witnesses_or_uncased(integration_db: AsyncSession):
+    """A loser in the ledger is either uncased or a witness of a Case that owns its winner."""
     tenant_id = integration_db.tenant_id
     async with integration_db.begin():
-        # Count observations with no cased alerts
-        no_case_obs_result = await integration_db.execute(text('''
+        orphan_result = await integration_db.execute(text('''
             SELECT COUNT(DISTINCT co.observation_key) as obs_count
             FROM correlation_observations co
+            JOIN alerts a
+              ON a.tenant_id = co.tenant_id
+             AND a.id = ANY(co.alert_ids)
+            JOIN alerts w
+              ON w.tenant_id = a.tenant_id
+             AND w.id = a.canonical_alert_id
             WHERE co.tenant_id = :tid
-            AND NOT EXISTS (
-                SELECT 1 FROM alerts a
-                WHERE a.tenant_id = co.tenant_id
-                AND a.id = ANY(co.alert_ids)
-                AND a.case_id IS NOT NULL
-            )
+              AND (a.funnel_stage = 'deduplicated' OR a.canonical_alert_id IS NOT NULL)
+              AND w.case_id IS NOT NULL
+              AND a.case_id IS NOT NULL
         ''').bindparams(tid=tenant_id))
-        
-        no_case_obs = no_case_obs_result.scalar() or 0
-        
-        # Count observations containing only deduplicated alerts
-        all_dedup_obs_result = await integration_db.execute(text('''
-            SELECT COUNT(DISTINCT co.observation_key) as obs_count
-            FROM correlation_observations co
-            WHERE co.tenant_id = :tid
-            AND NOT EXISTS (
-                SELECT 1 FROM alerts a
-                WHERE a.tenant_id = co.tenant_id
-                AND a.id = ANY(co.alert_ids)
-                AND a.funnel_stage != 'deduplicated'
-            )
-        ''').bindparams(tid=tenant_id))
-        
-        all_dedup_obs = all_dedup_obs_result.scalar() or 0
-        
-        # Verify that at least most of the no-case observations contain only dedup alerts
-        if no_case_obs > 0:
-            pct_dedup_only = (all_dedup_obs / no_case_obs) * 100 if no_case_obs > 0 else 0
-            
-            assert pct_dedup_only >= 90.0, (
-                f"Expected most no-case observations to be all-deduplicated, "
-                f"but only {pct_dedup_only:.1f}% are"
-            )
+
+        assert (orphan_result.scalar() or 0) == 0, (
+            "a dedup loser must never be a Case member, even when its winner is cased"
+        )
 
 
 @pytest.mark.asyncio

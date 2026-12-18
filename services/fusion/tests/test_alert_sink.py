@@ -106,6 +106,65 @@ def test_iocs_and_entities_extraction():
 
 
 @pytest.mark.asyncio
+async def test_resolve_rule_id_from_catalog_name():
+    pool = _StubPool(row={"rule_id": "81a9f2fd-1111-2222-3333-444444444444"})
+    sink = AlertSink("postgresql://x")
+    sink._pool = pool
+
+    rule_id = await sink.resolve_rule_id(
+        TENANT,
+        rule_id=None,
+        rule_name="ESCU - ASL AWS Create Access Key - Rule",
+    )
+
+    assert rule_id == "81a9f2fd-1111-2222-3333-444444444444"
+    sql, args = pool.conn.calls[0]
+    assert "FROM correlation_rule_catalog" in sql
+    assert args[0] == "ESCU - ASL AWS Create Access Key - Rule"
+    assert args[1] == TENANT
+
+
+@pytest.mark.asyncio
+async def test_resolve_rule_id_preserves_existing_id_without_lookup():
+    pool = _StubPool(row={"rule_id": "must-not-be-used"})
+    sink = AlertSink("postgresql://x")
+    sink._pool = pool
+
+    rule_id = await sink.resolve_rule_id(
+        TENANT,
+        rule_id="edr-cred-dump-1",
+        rule_name="Credential dumping via LSASS access",
+    )
+
+    assert rule_id == "edr-cred-dump-1"
+    assert pool.conn.calls == []
+
+
+@pytest.mark.asyncio
+async def test_new_alert_persists_catalog_rule_id_resolved_from_name():
+    fused = _fused()
+    fused.alert.rule_id = None
+    fused.alert.rule_name = "ESCU - ASL AWS Create Access Key - Rule"
+    pool = _StubPool(
+        row={"id": fused.id},
+        lookup_row={"rule_id": "81a9f2fd-1111-2222-3333-444444444444"},
+    )
+    sink = AlertSink("postgresql://x")
+    sink._pool = pool
+
+    async def _no_display(*_a, **_k):
+        return None
+
+    sink.lookup_display_duplicate = _no_display  # type: ignore[method-assign]
+    result = await sink.persist(fused)
+
+    assert result.outcome is PersistOutcome.INSERTED
+    insert_call = next(call for call in pool.conn.calls if "INSERT INTO alerts" in call[0])
+    insert_args = insert_call[1]
+    assert insert_args[21] == "81a9f2fd-1111-2222-3333-444444444444"
+
+
+@pytest.mark.asyncio
 async def test_duplicate_decision_still_attempts_idempotent_insert():
     """Redis DUPLICATE must not skip Postgres — sink INSERT is idempotent."""
     fused = _fused(FusionDecision.DUPLICATE)
@@ -139,7 +198,7 @@ async def test_new_alert_is_inserted_with_canonical_id_and_provenance():
     assert result.outcome is PersistOutcome.INSERTED
     assert result.alert_id == str(fused.id)
     assert result.persisted is True
-    (sql, args) = pool.conn.calls[0]
+    sql, args = next(call for call in pool.conn.calls if "INSERT INTO alerts" in call[0])
     assert "INSERT INTO alerts" in sql
     assert "WHERE NOT EXISTS" in sql  # content dedup guard
     assert "ON CONFLICT (id) DO NOTHING" in sql  # exact-replay idempotency
@@ -310,7 +369,7 @@ async def test_display_duplicate_skips_insert_and_bumps_occurrence(monkeypatch):
     result = await sink.persist(fused)
     assert result.outcome is PersistOutcome.DUPLICATE
     assert result.alert_id == existing
-    assert pool.conn.calls == []  # no INSERT
+    assert not any("INSERT INTO alerts" in sql for sql, _ in pool.conn.calls)
     assert touched and touched[0][2] == existing
 
 
@@ -338,7 +397,7 @@ async def test_llm_payload_is_persisted_as_jsonb():
     result = await sink.persist(fused)
 
     assert result.outcome is PersistOutcome.INSERTED
-    (sql, args) = pool.conn.calls[0]
+    sql, args = next(call for call in pool.conn.calls if "INSERT INTO alerts" in call[0])
     assert "llm_payload" in sql
     assert "$25::jsonb" in sql
     assert json.loads(args[24]) == fused.alert.llm_payload
@@ -358,7 +417,7 @@ async def test_empty_llm_payload_is_written_as_null():
     sink.lookup_display_duplicate = _no_display  # type: ignore[method-assign]
     await sink.persist(fused)
 
-    (_sql, args) = pool.conn.calls[0]
+    _sql, args = next(call for call in pool.conn.calls if "INSERT INTO alerts" in call[0])
     assert args[24] is None
 
 

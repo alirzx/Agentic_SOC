@@ -271,7 +271,7 @@ function FlowSteps({ run }: { run: RunFacts }) {
         title="Case alert set"
         value={`${run.total} alert${run.total === 1 ? '' : 's'}`}
         detail="the evidence the engine scored; excluded and filtered alerts are never sent"
-        hint="Canonical members plus soft-dedup witnesses. That is the denominator of every percentage below."
+        hint="Canonical winner alerts only. Hidden dedup occurrences are not separate evidence."
         state={run.total > 0 ? 'done' : 'empty'}
       />
       <Step
@@ -450,8 +450,8 @@ function RunProgress({
                 )}
                 title={
                   live.phase === 'dedup'
-                    ? 'Second pass: the soft-dedup witnesses. They are evidence, not independent observations, and they are sent only after the distinct alerts have been scored and stored.'
-                    : 'First pass: the distinct (canonical) alerts. They are sent, waited on, judged and stored before any duplicate witness is pushed.'
+                    ? 'Hidden soft-dedup occurrences. They are represented through canonical winners and are not sent as independent observations.'
+                    : 'Canonical alert winners. They are sent, waited on, judged and stored.'
                 }
               >
                 {passLabel(live)}
@@ -889,7 +889,7 @@ function AttributionTable({ alerts }: { alerts: TkgAttributionAlert[] }) {
                 alert.entity_id ? `entity: ${alert.entity_id}` : null,
                 alert.time ? `time: ${alert.time}` : null,
                 alert.techniques?.length ? `techniques: ${alert.techniques.join(', ')}` : null,
-                alert.deduplicated ? 'soft-deduplicated witness' : null,
+                alert.deduplicated ? 'hidden deduplicated occurrence' : null,
                 alert.error ? `error: ${alert.error}` : null,
               ]
                 .filter(Boolean)
@@ -925,7 +925,7 @@ function AttributionTable({ alerts }: { alerts: TkgAttributionAlert[] }) {
                       {alert.deduplicated && (
                         <span
                           className="shrink-0 rounded bg-violet-500/15 px-1 py-0.5 text-[9px] uppercase tracking-wide text-violet-300 ring-1 ring-violet-500/25"
-                          title="Soft-deduplicated evidence: scored as a case witness, hidden from the alerts workbench."
+                          title="Hidden soft-deduplicated occurrence: represented through the canonical winner."
                         >
                           dedup
                           {alert.occurrence_count && alert.occurrence_count > 1
@@ -977,6 +977,7 @@ function AttributionTable({ alerts }: { alerts: TkgAttributionAlert[] }) {
 }
 
 export function TkgEvaluationPanel({ caseId, workspace, engineVerdict }: { caseId: string; workspace: string; engineVerdict?: string | null }) {
+  const [deliveryScope, setDeliveryScope] = useState<'canonical' | 'all'>('canonical');
   const {
     evaluation,
     lastUsable,
@@ -1006,7 +1007,13 @@ export function TkgEvaluationPanel({ caseId, workspace, engineVerdict }: { caseI
     [summary, shown]
   );
 
-  const blocked = health && (!health.configured || !health.ready);
+  const graphEmpty = Boolean(
+    health?.configured
+      && health.allow_send
+      && !health.ready
+      && Number(health.counts?.nodes ?? -1) === 0
+  );
+  const blocked = health && (!health.configured || (!health.ready && !graphEmpty));
   const disabled = running || loading || Boolean(blocked);
   const verdictStyle = VERDICT_STYLE[shown?.verdict ?? ''] ?? VERDICT_STYLE.insufficient;
 
@@ -1025,9 +1032,38 @@ export function TkgEvaluationPanel({ caseId, workspace, engineVerdict }: { caseI
           </p>
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1">
+          <div
+            className="inline-flex items-center rounded border border-slate-800 bg-slate-950 p-0.5"
+            aria-label="TKG delivery scope"
+          >
+            {(['canonical', 'all'] as const).map((scope) => (
+              <button
+                key={scope}
+                type="button"
+                onClick={() => setDeliveryScope(scope)}
+                disabled={running || (scope === 'all' && health?.allow_send !== true)}
+                className={clsx(
+                  'rounded px-2 py-1 text-[10px] font-medium',
+                  deliveryScope === scope
+                    ? 'bg-slate-800 text-slate-100'
+                    : 'text-slate-500 hover:text-slate-300',
+                  scope === 'all' && health?.allow_send !== true && 'cursor-not-allowed opacity-50'
+                )}
+                title={
+                  scope === 'canonical'
+                    ? 'Default: send and evaluate canonical alert winners only.'
+                    : health?.allow_send
+                      ? 'Explicitly send canonical alerts and their deduplicated witnesses; evaluation remains canonical.'
+                      : 'All-alert delivery requires AISOC_TKG_ALLOW_SEND.'
+                }
+              >
+                {scope === 'canonical' ? 'Canonical' : 'All alerts'}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
-            onClick={() => void run(engineVerdict ?? null, Boolean(evaluation))}
+            onClick={() => void run(engineVerdict ?? null, Boolean(evaluation), deliveryScope)}
             disabled={disabled}
             className={clsx(
               'whitespace-nowrap rounded border px-3 py-1.5 text-xs font-medium transition-colors',
@@ -1036,12 +1072,14 @@ export function TkgEvaluationPanel({ caseId, workspace, engineVerdict }: { caseI
                 : 'border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/10'
             )}
             title={
-              health && !health.ready
-                ? health.checks.find((check) => !check.ok)?.detail ?? 'TKG is not ready'
-                : 'Re-reads the graph for this case’s current alert set and stores a new evaluation.'
+              graphEmpty
+                ? 'Send this case’s alerts to TKG, wait for materialisation, then run the second opinion.'
+                : health && !health.ready
+                  ? health.checks.find((check) => !check.ok)?.detail ?? 'TKG is not ready'
+                  : 'Re-reads the graph for this case’s current alert set and stores a new evaluation.'
             }
           >
-            {running ? 'Running…' : evaluation ? 'Re-run evaluation' : 'Ask TKG for a second opinion'}
+            {running ? 'Running…' : graphEmpty ? 'Send alerts and ask TKG' : evaluation ? 'Re-run evaluation' : 'Ask TKG for a second opinion'}
           </button>
           {health && (
             <span
@@ -1202,7 +1240,7 @@ export function TkgEvaluationPanel({ caseId, workspace, engineVerdict }: { caseI
                   {typeof shown.stats?.duration_ms === 'number'
                     ? ` · ${shown.stats.duration_ms} ms`
                     : ''}
-                  {summary.dedup > 0 ? ` · ${summary.dedup} soft-dedup witnesses included` : ''}
+                  {summary.dedup > 0 ? ` · ${summary.dedup} hidden dedup occurrences excluded` : ''}
                   {summary.realFacts > 0 || summary.syntheticFacts > 0
                     ? ` · ${summary.realFacts} real / ${summary.syntheticFacts} synthetic facts`
                     : ''}

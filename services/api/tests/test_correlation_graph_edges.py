@@ -164,6 +164,78 @@ def test_correlation_pairs_reanchor_on_distinct_entities():
     assert correlation[0]["threshold_met"] is True
 
 
+def test_graph_payload_ignores_render_limits_and_returns_every_node(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AISOC_CORRELATION_GRAPH_MAX_NODES", "50")
+    monkeypatch.setenv("AISOC_CORRELATION_GRAPH_MAX_EDGES", "10")
+    observations = {
+        f"obs-{index}": observation(
+            f"obs-{index}",
+            alerts=1,
+            tokens={f"host:h{index}": 2},
+        )
+        for index in range(60)
+    }
+
+    graph = discovery()._build_graph(
+        list(observations),
+        observations,
+        [],
+        observation_mode="edge",
+    )
+
+    assert len(graph["nodes"]) == 120
+    assert len(graph["edges"]) == 60
+    assert graph["truncated"] is False
+    assert sum(1 for node in graph["nodes"] if node["kind"] == "observation") == 60
+    assert sum(1 for node in graph["nodes"] if node["kind"] == "host") == 60
+
+
+def test_node_and_edge_modes_share_identical_base_payload(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AISOC_CORRELATION_GRAPH_MAX_NODES", "300")
+    monkeypatch.setenv("AISOC_CORRELATION_GRAPH_MAX_EDGES", "700")
+    left = observation("obs-a", tokens={"host:h1": 2, "user:shared": 2})
+    right = observation("obs-b", tokens={"host:h2": 2, "domain:d2": 2})
+    discovery_instance = discovery()
+    discovery_instance.pair_details = {
+        ("obs-a", "obs-b"): {
+            "l1": 2,
+            "l2": 0,
+            "l3": 0,
+            "score": 2,
+            "matched": [],
+            "l3_via": None,
+        }
+    }
+
+    node_payload = discovery_instance._describe_component(
+        ["obs-a", "obs-b"],
+        {"obs-a": left, "obs-b": right},
+        [],
+        evidence_score=2,
+        observation_mode="node",
+    )
+    edge_payload = discovery_instance._describe_component(
+        ["obs-a", "obs-b"],
+        {"obs-a": left, "obs-b": right},
+        [],
+        evidence_score=2,
+        observation_mode="edge",
+    )
+
+    for field in (
+        "observations",
+        "pair_scores",
+        "pair_payload_truncated",
+        "pair_payload_total",
+        "pair_payload_limit",
+        "timeline",
+        "score_breakdown",
+    ):
+        assert node_payload[field] == edge_payload[field]
+    assert node_payload["graph_node"] == edge_payload["graph_node"]
+    assert node_payload["graph_edge"] == edge_payload["graph_edge"]
+
+
 def test_projection_helpers_are_pure_and_deterministic():
     endpoints = observation_endpoints(
         [

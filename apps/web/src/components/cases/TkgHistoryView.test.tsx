@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 
@@ -37,5 +38,15 @@ describe('historical TKG presentation', () => {
     }} />);
     for (const value of ['tool budget', '32 ms', 'Conflicting evidence', 'Unverified search candidates', 'Valid from',
       'Recorded time', '2026-10-01', '2026-11-10', 'doc-one']) expect(html).toContain(value);
+  });
+
+  it('exposes send actions when the TKG graph is empty', () => {
+    const knowledgePanel = readFileSync('src/components/cases/TkgKnowledgePanel.tsx', 'utf8');
+    const evaluationPanel = readFileSync('src/components/cases/TkgEvaluationPanel.tsx', 'utf8');
+
+    expect(knowledgePanel).toContain('Send case alerts to TKG');
+    expect(knowledgePanel).toContain('caseTkgApi.sync');
+    expect(evaluationPanel).toContain('Send alerts and ask TKG');
+    expect(evaluationPanel).toContain('const graphEmpty');
   });
 });

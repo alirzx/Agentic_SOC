@@ -70,6 +70,30 @@ def test_build_brief_includes_alerts_evidence_and_actions():
         ],
         task_titles=["SPL: pivot src ↔ dest"],
         investigation_notes=["Auto-created by Agentic SOC funnel."],
+        entity_rollup=[
+            {
+                "entity_type": "domain",
+                "normalized_value": "tracker.dler.org",
+                "display_value": "tracker.dler.org",
+                "alert_count": 15,
+                "observation_count": 3,
+                "source": "correlation_observations",
+                "alert_ids": [str(alert_id)],
+                "observation_keys": ["network_flow|tracker.dler.org"],
+                "dns_provenance": [
+                    {
+                        "observation_key": "network_flow|tracker.dler.org",
+                        "search_windows": [
+                            {
+                                "earliest": "2026-12-04T12:50:00+03:30",
+                                "latest": "2026-12-04T13:50:00+03:30",
+                                "alert_ids": [str(alert_id)],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
         has_external_ref=False,
     )
     brief = build_brief_from_rows(inputs)
@@ -88,6 +112,10 @@ def test_build_brief_includes_alerts_evidence_and_actions():
     assert "ESCU - Detect Password Spray" in md
     assert "Source IP 203.0.113.9" in md
     assert "## Next step" in md
+    assert "## Entity / Domain rollup" in md
+    assert "tracker.dler.org" in md
+    assert "DNS provenance" in md
+    assert "1 direct alert(s)" in md
 
 
 def test_brief_prefers_alert_explanation_for_report_and_next_steps():

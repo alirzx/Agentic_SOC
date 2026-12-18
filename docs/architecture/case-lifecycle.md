@@ -129,13 +129,20 @@ The rules now:
   lose a link: claim what a case lists → drop entries owned elsewhere → append
   alerts owned by the case but missing from its array. Idempotent.
 
-**Soft-dedup losers stay evidence.** Exact dedupe sets
-`funnel_stage='deduplicated'` and tags the row `deduplicated_into:<winner>`; it
-clears `case_id` only for alerts that had no case. A cased member keeps its
-`case_id`, so the correlation graph and the TKG second opinion can score the
-repetition while the case lists the canonical alert once. The evidence set the
-read paths assemble is `alert_ids` ∪ `alerts.case_id` ∪ losers whose winner is a
-member.
+**Soft-dedup losers are hidden occurrences.** Exact dedupe sets
+`funnel_stage='deduplicated'` and `canonical_alert_id=<winner>` for loser rows
+and never touches `correlation_state`. Losers keep their alert rows and
+occurrence metadata. An uncased loser keeps `case_id` NULL; a case-member loser
+keeps `case_id`, leaves `aisoc_cases.alert_ids`, and is recorded in
+`case_dedup_witnesses`. Losers do not enter `aisoc_cases.alert_ids` or
+correlation observations and are not independent case evidence. The canonical
+winner remains the sole Case and correlation member.
+
+`funnel_stage='deduplicated'` and `canonical_alert_id IS NOT NULL` are the
+load-bearing guards: every query that hides losers checks at least one of them
+independently (engine claim/context, worker poll, pending counts, candidate
+discovery, TKG scope, reconciliation). `correlation_state` records only engine
+outcomes; it is not a dedup marker.
 
 ## 5. State machine
 

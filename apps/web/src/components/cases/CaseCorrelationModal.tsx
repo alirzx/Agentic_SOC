@@ -51,8 +51,7 @@ export function CaseCorrelationModal({
 
   const { detail, loading, error, mutate } = useCaseCorrelation(
     caseId,
-    scope,
-    observationMode
+    scope
   );
 
   // The API applies the *saved* scope before the client sends anything, so the
@@ -60,19 +59,20 @@ export function CaseCorrelationModal({
   // Without this sync the scope bar would show an empty scope over a graph that
   // is already filtered, and the restore chips would be missing.
   const [initialised, setInitialised] = useState(false);
-  if (!initialised && detail?.scope) {
-    const restored: AlertScope = {
-      excluded_alert_ids: detail.scope.excluded_alert_ids ?? [],
-      filters: detail.scope.filters ?? [],
-    };
-    setInitialised(true);
-    // An analyst who started excluding before the response landed keeps their
-    // edit; only an untouched scope is seeded from the server.
-    if (scope.excluded_alert_ids.length === 0 && scope.filters.length === 0) {
-      setScope(restored);
-    }
-    setSavedScope(restored);
-  }
+    useEffect(() => {
+      if (initialised || !detail?.scope) return;
+      const restored: AlertScope = {
+        excluded_alert_ids: detail.scope.excluded_alert_ids ?? [],
+        filters: detail.scope.filters ?? [],
+      };
+      setInitialised(true);
+      // An analyst who started excluding before the response landed keeps their
+      // edit; only an untouched scope is seeded from the server.
+      setScope((current) =>
+        current.excluded_alert_ids.length === 0 && current.filters.length === 0 ? restored : current
+      );
+      setSavedScope(restored);
+    }, [detail?.scope, initialised]);
 
   const dirty = !sameScope(scope, savedScope);
 

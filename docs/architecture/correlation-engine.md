@@ -1,9 +1,10 @@
 # Correlation engine
 
 The graph correlation engine (`services/correlation`) turns a stream of
-individual alerts into campaign cases. It is the second case-creation path: the
-legacy agentic-funnel promoter still exists and both run in parallel, with an
-atomic owner column deciding which one gets an alert.
+individual alerts into campaign cases. It is the canonical automatic
+case-creation path: legacy producers are feature-gated and stay behind their
+retirement defaults, while the engine owns alert claims and opens cases through
+`POST /api/v1/cases/from-correlation`.
 
 This file is the reference for the engine. The case object itself (lifecycle,
 state machine, promotion gates) is in
@@ -44,14 +45,17 @@ action, and groups actions by the topology of what they touched.
 alerts.llm_payload
   │  extract_keys()          pure: value-shaped typing, provenance, weights, time_quality
   ▼
-weighted keys                host · user · ip · domain · hash · process_guid
+weighted keys                19 typed kinds: host/user/network identity, process/file/registry/command evidence, and typed email/service/cloud/certificate artifacts
   │  observation_signature() graph-based dedup (not dedup_hash)
   ▼
 (:Observation)               LSASS pair · SMB user+minute+target · file hash · entity set
-  │  L1 + L2 + L3 ≥ θ=3      pairwise scoring
+  │  candidate index          local inverted token index; no all-pairs allocation
+  ├  Neo4j shadow/enforce     optional typed cross-cycle L3 evidence only
   ▼
-connected component          union-find over passing pairs
-  │  canonicalise           soft-dedup losers → their winner
+L1 + L2 + L3 ≥ θ=3            local scoring + validated external evidence
+  ▼
+connected component          union-find over passing pairs; no ingest-batch override
+  │  canonicalise           exclude dedup losers / keep canonical winners
   ▼
 POST /api/v1/cases/from-correlation
 ```
@@ -60,9 +64,20 @@ Postgres is the source of record: the engine claims rows from `alerts`,
 resolves each to its `llm_payload`, and keeps a durable
 `correlation_observations` ledger. Kafka (`AISOC_CORRELATION_KAFKA_ENABLED`) is
 only a wake-up hint, so the engine runs without a broker and every test is
-deterministic. Neo4j holds the queryable `(:Observation)` layer; a graph outage
-degrades to Postgres and is logged — it is never reported as "correlated in the
-graph".
+deterministic. Neo4j holds the queryable `(:Observation)` layer and can supply
+bounded typed cross-cycle paths, but it never owns component membership or Case
+state. A graph outage, timeout, or stale projection degrades to the local
+PostgreSQL-ledger score and is recorded in diagnostics.
+
+Attack-chain detection annotates an already-scored component. It cannot replace
+normal connected components, and `created_at`, rule count, or technique count
+alone cannot create a campaign. `alert_time_fallback` cannot supply reliable
+chronology. High-degree host-only pairs are vetoed unless a strong corroborating
+typed identity/path exists. Host-local evidence (`process_guid`, process name,
+file, registry key, command, service, and registry value) uses the same
+`host|value` token in local scoring and Neo4j projection, so reusable values
+cannot join observations on different victims. Weight-one artifacts remain
+available for direct veto diagnostics but are excluded from the L3 path index.
 
 ## 3. What is read from the payload
 
@@ -93,12 +108,73 @@ merges unrelated incidents.
 `time_quality` gates context: with `alert_time_fallback` the alert cannot seed a
 new candidate and earns no L2/L3.
 
+### 3.1 Per-rule schema: the rule catalog
+
+Field-name hints are a fallback, not a contract. A saved search already declares
+which columns it returns, and the 2000+ ESCU rules disagree about their names
+(`dest` vs `dvc` vs `Computer` vs `src_ip`; `process_guid` vs
+`SourceProcessGUID`; `user` vs `user.username`). `app/data/splunk_rule_catalog.json`
+— generated from a `security_content` checkout by
+`app/scripts/build_rule_catalog.py` — records, per saved search, the columns its
+SPL emits and the subset that should key an Observation:
+
+| Catalog field | Consumer |
+| --- | --- |
+| `output_fields` | which payload keys the rule can actually produce |
+| `field_kinds` | output column → entity kind, so `user.groups{}` is never a host |
+| `observation_shape` | the action: `process_exec`, `process_injection`, `smb_write`, `file_identity`, `network_flow`, `account_activity`, `host_activity`, `registry_activity`, `risk_correlation`, `generic` |
+| `observation_key_columns` | the ordered columns that build the dedup key for that shape |
+
+Derivation is static and conservative: `output_fields_known=false` marks the SPL
+that cannot be enumerated, so an unknown schema is recorded as unknown rather
+than guessed. The analyser follows the **last** schema-determining command —
+`… | inputlookup x | table a, b` emits `a, b`, and a `join`/`append` whose
+subsearch is analysable emits the union of both sides (the `tstats … | join
+[tstats … | fields …]` pattern ESCU uses heavily). Wide projections
+(`stats values(*) as *`, `table *`), a bare `inputlookup`, an `appendpipe` over
+an unknown base and a raw-event base macro stay unknown by design: their output
+is every field the event happens to carry. Of 2181 rules, 2167 have a derived
+field set, 10 carry no recognisable entity column at all and 14 remain unknown.
+
+Precedence is unchanged: an operator mapping in `correlation_rule_identity_maps`
+(tenant-exact → global-exact → tenant-pattern → global-pattern) wins over the
+catalog, and the catalog wins over name-based guessing. The catalog is global
+reference data (no tenant column, no RLS); the same rows are queryable in
+Postgres as `correlation_rule_catalog` (consolidated foundation migration `096`; canonical 2181-rule seed in `097`). These two migrations are designed for both Docker initdb and API migration runner execution on fresh databases.
+
+A rule the catalog does not know is resolved at runtime by
+`app/services/rule_schema_resolver.py`: LRU/TTL cache → `correlation_rule_catalog`
+→ the JSON artifact → `llm_payload.rule.spl` → **catalog neighbours** →
+`llm_payload.alert_fields`. The neighbour step exists because a field list says
+what an alert carries, not which column identifies the action: when the rule's
+search is unanalysable, `rules_emitting(field)` is asked for every column of the
+payload and the catalogued rule sharing the most columns (≥ 2, covering ≥ half
+the payload's columns) donates its `observation_shape` and its key columns —
+restricted to columns the payload actually has. Provenance is
+`derived_from = 'catalog_neighbors'` (migration `101`).
+Offline and runtime derivation share one implementation
+(`app/normalizer/spl_schema.py`), so a learned rule gets the same schema the
+generator would have produced. Learned rows are written back with
+`source = 'runtime'`, `derived_from` and `sample_alert_id` (migration `098`), and
+`ON CONFLICT DO NOTHING` keeps a heuristic from overwriting a curated row; the
+cache (`rule_schema_cache_size` / `rule_schema_cache_ttl_seconds`, default 100
+rules / 600 s) keeps a cycle from touching the table per alert, while the TTL
+still picks up an operator's fix without a restart.
+
+Resolution is advisory, never a gate. `ExtractedKeys` records
+`observation_shape`, `schema_source` and `schema_key_columns` for the observation
+layer, but extraction keeps classifying every payload value by shape, so a
+missing or wrong schema cannot hide an entity, and a resolver failure leaves the
+cycle on the previous behaviour.
+
 ## 4. Node vocabulary
 
 The vocabulary is **closed and value-shaped**, not field-shaped. A Splunk rule
 may emit any fields it likes; those fields never become node kinds, their values
-are classified into six buckets, and anything that is not one of those shapes is
-deliberately not a node.
+are classified into the canonical 19-kind vocabulary, and anything that is not one
+of those shapes is deliberately not a node. The type map is generated from all 27
+`security_content` `threat_objects[].type` values; unknown future types fail the
+catalog checker instead of being silently guessed.
 
 | Node kind | Source shape | Edge to the observation | Weight |
 | --- | --- | --- | --- |
@@ -109,23 +185,40 @@ deliberately not a node.
 | `domain` | FQDN, URL host | `QUERIED_DOMAIN` | 3 threat-intel / 2 unknown / 1 well-known or ambient / 0 tunnel prefixes |
 | `hash` | MD5/SHA1/SHA256 | `MATCHES_HASH` | 3 rare / 2 common |
 | `process_guid` | Sysmon `ProcessGuid` and friends | `INVOKES_PROCESS` | 3, always |
+| `process_name` | Executable/process identity | `INVOLVES_PROCESS` | 2, host-scoped |
+| `url` | bounded URL without query/fragment | `USES_URL` | 2 |
+| `file` | File name/path identity | `TOUCHES_FILE` | 2, host-scoped |
+| `registry` | Registry key/object | `WRITES_REGISTRY` | 2, host-scoped |
+| `command` | bounded command invocation | `EXECUTES_COMMAND` | 2, host-scoped |
+| `user_agent` | declared HTTP/client user agent | `USES_USER_AGENT` | 1, ambient when weak |
+| `signature` | declared analytic/IDS signature | `MATCHES_SIGNATURE` | 1, ambient when weak |
+| `email_address` | sender/recipient address | `INVOLVES_EMAIL` | 2 |
+| `email_subject` | bounded email subject | `MATCHES_EMAIL_SUBJECT` | 1, ambient when weak |
+| `service` | service identity | `USES_SERVICE` | 2, host-scoped |
+| `registry_value` | typed registry value | `USES_REGISTRY_VALUE` | 1, host-scoped |
+| `cloud_resource` | bucket/account/cloud resource | `TARGETS_CLOUD_RESOURCE` | 2 |
+| `certificate` | certificate serial | `USES_CERTIFICATE` | 2 |
 | `key` (fallback) | a kind this build does not know | `CONTRIBUTES_KEY` | as scored |
 
-Classification runs **shape before field name**: skip fields → GUID → SID → IP
-→ bare hex hash → URL/FQDN → path (no key) → field hint. Values are normalised
+Classification runs **typed field hint before lossy path/text rejection** for
+catalog-declared file, registry, command, user-agent, signature, email, service,
+cloud-resource, and certificate fields; otherwise it runs shape before field name:
+skip fields → GUID → SID → IP → hash → URL/FQDN → field hint. Values are normalised
 first (lowercase, GUID braces stripped, `::ffff:` stripped, trailing DNS dot
 removed); an FQDN host also emits its short name as an alias capped at weight 2,
 so the short form can never outweigh the full one.
 
-Nothing else can be a node: paths and executables, share/file artifacts, free
-text and bulk columns (`_raw`, `spl`, `commandLine`, `title`, …), numbers,
+Nothing else can be a node: untyped paths and free-text/bulk columns (`_raw`,
+`spl`, `title`, unrestricted script blocks, …), numbers,
 placeholders, loopback and unroutable addresses, system SIDs, CDN ranges,
 `isatap.` / `teredo.` tunnels, and the documented `SYSTEM_PROCESSES` list.
 Mining those is how a keyword collision becomes a phantom entity.
 
-`process_guid` is **host-scoped** (`process_guid:<host>|<guid>`): a Sysmon GUID
-is unique only inside one machine, and the lab corpus reuses one GUID across
-every domain controller. Unscoped, it merged five unrelated DCs into one case.
+Host-local kinds are **scoped** (`kind:<host>|<value>`). This includes
+`process_guid`, process name, file, registry key, bounded command, service, and
+registry value. The lab corpus reuses synthetic process GUIDs across domain
+controllers, and process names such as `powershell.exe` appear across unrelated
+hosts; host scope prevents either from becoming a cross-victim campaign key.
 
 ### Adding a kind
 
@@ -145,15 +238,26 @@ keys. Back-filling is a re-normalisation of `llm_payload`, not a migration.
 ## 5. Graph-based deduplication
 
 `observation_signature()` groups alerts into one `(:Observation)` by the
-topology of the action, not by a content hash:
+topology of the action, not by a content hash. The key is built from the rule's
+own `observation_key_columns` (see §3.1), so it follows the rule's schema rather
+than a hardcoded signature per rule family:
 
-| Action | Signature |
+| Shape | Signature |
 | --- | --- |
-| LSASS access | `lsass \| host \| SourceProcessGUID \| TargetProcessGUID \| technique` |
-| SMB admin write | `smb \| host \| src_user \| event-minute \| RelativeTargetName \| ShareName` |
-| 3CX / signed app | `file \| host \| process_hash` |
-| anything else | `entity \| technique \| sha1(strong non-GUID keys)` |
+| `process_injection` | `process_injection \| host \| SourceProcessGUID \| TargetProcessGUID` |
+| `smb_write` | `smb_write \| host \| src_user \| RelativeTargetName \| ShareName` |
+| `process_exec` | `process_exec \| host \| process_guid \| process_name` |
+| `network_flow` | `network_flow \| src \| dest \| domain` (a URL only when the rule has no endpoint column) |
+| `risk_correlation` | `risk_correlation \| risk_object` |
+| rule with no schema | `entity \| technique \| sha1(strong non-GUID keys)` |
 | no entities | `alert \| <alert_id>` (never merges) |
+
+Three properties are load-bearing. A column with no value is dropped, not
+replaced by a placeholder, so a payload missing `TargetProcessGUID` still dedups
+on host + source GUID. Key columns are chosen from the rule's *declaration*, so
+a field that only one alert happened to carry cannot reshape the key of every
+other alert of that rule. And a key column must be justified by its name: a
+free-text `Description` whose value looks like a URL is evidence, not identity.
 
 Signatures are bounded to 512 characters (`bounded_key()`): a Splunk
 `process_hash` can carry a multi-line blob of every hash of a file, and an
@@ -183,8 +287,10 @@ pair is linked when score ≥ θ = 3
   wall-clock proximity, and only when both sides carry rule event times.
 
 **Ambient values are not evidence on their own.** A key is ambient when it is
-weak *and* its kind is a name-space kind (`host`, `user`, `domain`); IPs, hashes
-and host-scoped GUIDs are never ambient. Ambient detection is absolute
+weak and its kind is a high-reuse/typed-weak kind (`host`, `user`, `domain`, user
+agent, signature, email address/subject, service, registry value, cloud resource,
+or certificate). IPs and hashes are never ambient; medium/strong typed artifacts
+remain usable evidence. Ambient detection is absolute
 (`H_HUB=500`, `T_USER_COMMON=50`, `T_COMMON_DOMAIN=100` per 30 days) **and**
 relative — a `domain` on ≥ 25 % of the window's alerts (from 8 alerts up) is
 tenant-wide even when it sits far below the absolute bar. Hosts keep only the
@@ -212,12 +318,22 @@ The engine claims an alert atomically (`correlation_owner` = its
 so one alert can never land in two cases. Rows claimed by the retired promoter
 still carry `legacy`; both values are honoured when ownership is checked.
 
-Stale claims are retried after `AISOC_CORRELATION_CLAIM_TTL_MINUTES`;
+Stale claims are retried after `AISOC_CORRELATION_CLAIM_TTL_MINUTES` (default `15` minutes);
 `correlation_state='error'` is retried on the next cycle.
 
-`_claim` never resurrects consumed work: `funnel_stage='deduplicated'` and the
-terminal `cased` / `deduplicated_into_case` states are skipped, so a
-shelled-out claim cannot re-offer an already-cased campaign as a new candidate.
+`_claim` never resurrects consumed work: `funnel_stage='deduplicated'`,
+`canonical_alert_id IS NOT NULL`, and the terminal `cased` state are skipped, so
+a shelled-out claim cannot re-offer an already-cased campaign or hidden
+occurrence as a new candidate.
+
+For soft-dedup losers, the effective guards are `funnel_stage='deduplicated'`
+and `canonical_alert_id IS NOT NULL`; both are always set together and each is
+checked on its own in `_claim`, `_load_context`, the worker poll, pending counts,
+candidate discovery, and the TKG settlement trigger. `correlation_state` only
+records engine outcomes (`claimed | cased | no_case | error | deferred |
+suppressed`); dedup is not a correlation outcome and never writes that column.
+Migration 120 normalized legacy `deduplicated` / `deduplicated_into_case` rows:
+cased witnesses became `cased`, uncased losers became NULL.
 
 `POST /api/v1/cases/from-correlation` is the write path. It is tenant-scoped and
 guarded by a dedicated API-key scope, `cases:write:correlation`.
@@ -231,10 +347,10 @@ guarded by a dedicated API-key scope, `cases:write:correlation`.
 | Same open campaign key | `201` with `created: false`, same case id, alert linked |
 | New campaign | `201` with `created: true`, `aisoc_cases` row + UUID `alerts.case_id` |
 
-**Deduplicated alerts are evidence, not members.** The engine groups on them
-(they are how a repeated action is detected) but canonicalises each loser to its
-`deduplicated_into:<id>` winner before submitting. That is what stops a case
-from listing seventy identical notables while still scoring the repetition.
+**Deduplicated alerts are hidden occurrences, not evidence or members.** They
+remain as alert rows and occurrence metadata, but canonical winners alone are
+submitted to cases and observations. This stops a case from listing or scoring
+identical notables as independent evidence.
 
 A soft-dedup winner can represent losers in several components. Components are
 processed strongest-first and a winner is assigned to the first component that
@@ -300,8 +416,8 @@ pinned by `test_candidate_scoring_parity.py`.
 
 The case header and the graph measure different things on purpose: the header is
 the engine's campaign description frozen at open time, `Member alerts` is
-`aisoc_cases.alert_ids`, the `Alerts (N)` tab is the whole evidence set
-(members plus dedup witnesses), and `Peak link` is the strongest single pair
+`aisoc_cases.alert_ids`, the `Alerts (N)` tab is the canonical member evidence set,
+and `Peak link` is the strongest single pair
 score.
 
 ### Projections
@@ -315,10 +431,9 @@ from `AISOC_CORRELATION_GRAPH_EDGES`):
   → a spanning tree over the strongest endpoints; duplicate pairs collapse into
   `×N`. Scored pair links are re-anchored, never re-scored.
 
-The evidence set is `aisoc_cases.alert_ids` ∪ `alerts.case_id` ∪ dedup losers
-whose `deduplicated_into:<winner>` tag points at a member. Without the third
-source a campaign the engine collapsed from 114 advisory alerts to 9 members
-could not explain its own header.
+The evidence set is canonical `aisoc_cases.alert_ids` ∪ canonical
+`alerts.case_id` membership. Deduplicated loser rows are excluded from the header,
+observation ledger, graph evidence and TKG payload.
 
 ### Alert scope
 
@@ -343,11 +458,21 @@ Alerts tab, without excluding an alert or recomputing a score.
 | `AISOC_CORRELATION_THETA` | `3` | Minimum pair score to link |
 | `AISOC_CORRELATION_LOOKBACK_HOURS` | `72` | Context window |
 | `AISOC_CORRELATION_MIN_CASE_ALERTS` | `2` | Distinct canonical alerts a new case needs |
-| `AISOC_CORRELATION_POLL_SECONDS` | `60` | Worker cadence |
-| `AISOC_CORRELATION_CLAIM_TTL_MINUTES` | `60` | Stale-claim recovery |
+| `AISOC_CORRELATION_LOCAL_HUB_ABSOLUTE` | `50` | Minimum host degree before a host-only pair gate applies |
+| `AISOC_CORRELATION_LOCAL_HUB_RATIO` | `0.25` | Minimum host share of the scored window for hub classification |
+| `AISOC_CORRELATION_LOCAL_HUB_MIN_OBSERVATIONS` | `20` | Minimum sample before ratio-based host classification |
+| `AISOC_CORRELATION_POLL_SECONDS` | `60` | Idle worker cadence |
+| `AISOC_CORRELATION_BUSY_POLL_SECONDS` | `5` | Busy worker cadence when queued rebuild, reassessment, entity, or alert work exists |
+| `AISOC_CORRELATION_CLAIM_TTL_MINUTES` | `15` | Stale-claim recovery |
 | `AISOC_CORRELATION_WORKER_ENABLED` | `true` | Run the loop |
 | `AISOC_CORRELATION_KAFKA_ENABLED` | `false` | Kafka as a wake-up hint only |
-| `AISOC_GRAPH_ENABLED` | `true` | Project observations into Neo4j |
+| `AISOC_CORRELATION_NEO4J_PROJECTION_ENABLED` | `false` | Project observations into Neo4j; does not control PostgreSQL/in-memory correlation graphs |
+| `AISOC_CORRELATION_NEO4J_CANDIDATE_MODE` | `off` | `off`, `shadow`, or `enforce` for typed cross-cycle evidence |
+| `AISOC_CORRELATION_NEO4J_CANDIDATE_TIMEOUT_SECONDS` | `5.0` | Read timeout; timeout falls back to local scoring |
+| `AISOC_CORRELATION_NEO4J_CANDIDATE_MAX_RESULTS` | `5000` | Maximum deterministic path rows per read |
+| `AISOC_CORRELATION_NEO4J_CANDIDATE_MAX_HUB_DEGREE` | `50` | Degree ceiling for weak graph entities |
+| `AISOC_CORRELATION_NEO4J_CANDIDATE_MAX_PATH_SPAN_SECONDS` | `259200` | Maximum endpoint/pivot first-seen span for a typed path |
+| `AISOC_CORRELATION_NEO4J_CROSS_CYCLE_ENABLED` | `false` | Allow a persisted Observation outside the current batch as pivot |
 
 Routes: `GET /healthz`, `GET /readyz`, `GET /metrics`,
 `POST /v1/run` (all tenants), `POST /v1/run/{tenant_id}` (backfill),

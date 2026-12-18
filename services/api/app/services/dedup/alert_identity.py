@@ -12,7 +12,10 @@ import json
 import re
 from typing import Any
 
-ALERT_IDENTITY_VERSION = "alert:v1"
+from app._vendor.correlation_core import is_ambient_account
+from app._vendor.outcome_identity import extract_outcome_discriminator
+
+ALERT_IDENTITY_VERSION = "alert:v2"
 
 _IPV4_RE = re.compile(
     r"^(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)$"
@@ -20,8 +23,6 @@ _IPV4_RE = re.compile(
 _HASH_RE = re.compile(r"^[a-fA-F0-9]{32}$|^[a-fA-F0-9]{40}$|^[a-fA-F0-9]{64}$")
 _SID_RE = re.compile(r"^S-1-\d+(-\d+)+$", re.IGNORECASE)
 _NONE = {"", "none", "null", "n/a", "-", "—", "unknown"}
-
-
 def _norm_text(value: Any) -> str:
     text = str(value or "").strip().strip("'\"")
     if not text or text.lower() in _NONE:
@@ -75,6 +76,11 @@ def _first_list(values: Any) -> list[Any]:
     return [values]
 
 
+def _outcome_discriminator(row: dict[str, Any]) -> str:
+    """Return a stable outcome discriminator for exact-dedup identity."""
+    return extract_outcome_discriminator(row)
+
+
 def _from_alert_fields(row: dict[str, Any]) -> dict[str, Any]:
     payload = row.get("llm_payload") if isinstance(row.get("llm_payload"), dict) else {}
     fields = payload.get("alert_fields") if isinstance(payload.get("alert_fields"), dict) else {}
@@ -104,7 +110,23 @@ def extract_identity_entities(row: dict[str, Any]) -> dict[str, list[str]]:
         if value and value not in bucket:
             bucket.append(value)
 
-    for key in ("hostname", "host", "dvc", "Computer", "computer", "dest_host", "endpoint"):
+    for key in (
+        "hostname",
+        "host",
+        "dvc",
+        "Computer",
+        "computer",
+        "dest_host",
+        "dst_host",
+        "source_host",
+        "src_host",
+        "source",
+        "src",
+        "destination_host",
+        "dest",
+        "dst",
+        "endpoint",
+    ):
         add(hosts, _norm_host(row.get(key) or af.get(key)))
     # extracted_host is a separate alias — keep out of primary host identity unless alone
     for item in _first_list(row.get("affected_hosts")):
@@ -123,7 +145,7 @@ def extract_identity_entities(row: dict[str, Any]) -> dict[str, list[str]]:
 
     for key in ("src_ip", "src", "source_ip", "client_ip"):
         add(src_ips, _norm_ip(row.get(key) or af.get(key)))
-    for key in ("dest_ip", "dst_ip", "destination_ip", "dst"):
+    for key in ("dest_ip", "dst_ip", "destination_ip", "dest", "dst"):
         add(dst_ips, _norm_ip(row.get(key) or af.get(key)))
     for item in _first_list(row.get("affected_ips")):
         if isinstance(item, dict):
@@ -183,12 +205,21 @@ def _rule_identity(row: dict[str, Any]) -> str:
     return f"name:{rule_name}" if rule_name else "name:"
 
 
-def _primary_entity_token(entities: dict[str, list[str]]) -> str:
-    """Stable primary entity for identity — prefer host, then user, then IPs, then hash."""
+def _primary_entity_token(
+    entities: dict[str, list[str]],
+    row: dict[str, Any] | None = None,
+) -> str:
+    """Stable primary entity for identity — prefer host, then strong user, then IP/hash."""
     if entities["hosts"]:
         return f"host:{entities['hosts'][0]}"
-    if entities["users"]:
-        return f"user:{entities['users'][0]}"
+
+    strong_users = [
+        value
+        for value in entities["users"]
+        if not is_ambient_account(value)
+    ]
+    if strong_users:
+        return f"user:{strong_users[0]}"
     if entities["dst_ips"]:
         return f"dst:{entities['dst_ips'][0]}"
     if entities["src_ips"]:
@@ -199,8 +230,9 @@ def _primary_entity_token(entities: dict[str, list[str]]) -> str:
         return f"domain:{entities['domains'][0]}"
     if entities["processes"]:
         return f"proc:{entities['processes'][0]}"
-    # Typed unknown — includes rule in outer key so different rules stay apart,
-    # but same-rule unknowns without entities still share a bucket (rare).
+    alert_id = str((row or {}).get("id") or "").strip().lower()
+    if alert_id:
+        return f"entity:unknown:{alert_id}"
     return "entity:unknown"
 
 
@@ -223,13 +255,14 @@ def alert_logical_key_parts(row: dict[str, Any]) -> dict[str, Any]:
         "rule": _rule_identity(row),
         "detection_type": detection_type,
         "security_domain": security_domain,
-        "primary_entity": _primary_entity_token(entities),
+        "primary_entity": _primary_entity_token(entities, row),
         # Secondary anchors reduce false merges when primary is sparse.
         "hosts": entities["hosts"][:5],
         "users": entities["users"][:5],
         "src_ips": entities["src_ips"][:5],
         "dst_ips": entities["dst_ips"][:5],
         "hashes": entities["hashes"][:3],
+        "outcome": _outcome_discriminator(row),
     }
 
 

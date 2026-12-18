@@ -33,9 +33,11 @@ Endpoints
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import time
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -46,7 +48,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, bindparam, text
+from sqlalchemy import and_, bindparam, or_, text
 
 from app.api.v1.deps import AuthUser, CurrentUser, DBSession, require_correlation_writer
 from app.core.config import settings
@@ -61,6 +63,7 @@ from app.services.alert_scope import (
     resolve_scope,
 )
 from app.services.candidate_discovery import CandidateDiscovery, filter_candidates, payload_rule_title
+from app.services.case_entity_rollup import load_case_entity_rollup
 from app.services.case_fanout import (
     FanoutResult,
     fanout_create_case,
@@ -80,6 +83,68 @@ from app.services.emitters import emit_case_created_from_correlation
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/cases", tags=["cases"])
+
+_CASE_TOTALS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CASE_TOTALS_TTL_SECONDS = 30.0
+_CASE_TOTALS_MAX_ENTRIES = 128
+
+
+def _case_totals_cache_key(
+    tenant_id: uuid.UUID,
+    *,
+    severity: str | None,
+    assignee: str | None,
+    search: str | None,
+    entity_type: str | None,
+    entity_value: str | None,
+    creation_method: str | None,
+    include_merged: bool,
+    date_field: Literal["created_at", "updated_at"] | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+) -> str:
+    payload = {
+        "tenant_id": str(tenant_id),
+        "severity": severity,
+        "assignee": assignee,
+        "search": search,
+        "entity_type": entity_type,
+        "entity_value": entity_value,
+        "creation_method": creation_method,
+        "include_merged": include_merged,
+        "date_field": date_field,
+        "date_from": date_from.isoformat() if date_from else None,
+        "date_to": date_to.isoformat() if date_to else None,
+    }
+    return hashlib.sha1(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _get_case_totals_cache(key: str) -> dict[str, Any] | None:
+    entry = _CASE_TOTALS_CACHE.get(key)
+    if entry is None:
+        return None
+    expires_at, payload = entry
+    if expires_at < time.monotonic():
+        _CASE_TOTALS_CACHE.pop(key, None)
+        return None
+    return dict(payload)
+
+
+def _put_case_totals_cache(key: str, payload: dict[str, Any]) -> None:
+    while len(_CASE_TOTALS_CACHE) >= _CASE_TOTALS_MAX_ENTRIES:
+        _CASE_TOTALS_CACHE.pop(next(iter(_CASE_TOTALS_CACHE)))
+    _CASE_TOTALS_CACHE[key] = (
+        time.monotonic() + _CASE_TOTALS_TTL_SECONDS,
+        dict(payload),
+    )
+
+
+def clear_case_totals_cache(tenant_id: uuid.UUID | None = None) -> None:
+    # The cache is process-local and key fingerprints omit bulky payload data.
+    # Clearing tenant-wide is safer than attempting partial key parsing.
+    _CASE_TOTALS_CACHE.clear()
 
 # The agents service owns the actual investigation orchestrator (Pillar-1).
 # We keep the route surface on `/cases/{id}/investigate` and
@@ -128,7 +193,7 @@ class CreateCaseRequest(BaseModel):
     description: str | None = None
     severity: CaseSeverity = "medium"
     assignee: str | None = None
-    alert_ids: list[uuid.UUID] = Field(default_factory=list)
+    alert_ids: list[uuid.UUID] = Field(default_factory=list, max_length=5000)
     mitre_techniques: list[str] = Field(default_factory=list)
     compliance_frameworks: list[str] = Field(default_factory=list)
     tags: dict[str, str] = Field(default_factory=dict)
@@ -187,7 +252,27 @@ class AddCommentRequest(BaseModel):
 class CorrelationEntityMatch(BaseModel):
     """One shared entity that justified the correlation."""
 
-    kind: Literal["host", "user", "ip", "domain", "hash", "process_guid"]
+    kind: Literal[
+        "host",
+        "user",
+        "ip",
+        "domain",
+        "hash",
+        "process_guid",
+        "process_name",
+        "url",
+        "file",
+        "registry",
+        "command",
+        "user_agent",
+        "signature",
+        "email_address",
+        "email_subject",
+        "service",
+        "registry_value",
+        "cloud_resource",
+        "certificate",
+    ]
     value: str = Field(..., min_length=1, max_length=512)
 
 
@@ -215,7 +300,13 @@ class CreateCaseFromCorrelationRequest(BaseModel):
     campaign_theme: str | None = Field(default=None, max_length=80)
     score: int = Field(..., ge=0)
     normalizer_version: str = Field(..., min_length=1, max_length=32)
+    tenant_id_hint: uuid.UUID | None = Field(default=None)
     related_alert_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=5000)
+    target_case_id: uuid.UUID | None = None
+    attachment_source: Literal[
+        "component", "active_case", "reconsideration", "risk_signal"
+    ] = "component"
+    evidence_fingerprint: str | None = Field(default=None, min_length=64, max_length=64)
     title: str | None = Field(default=None, max_length=500)
     description: str | None = None
     severity: CaseSeverity = "medium"
@@ -225,6 +316,20 @@ class CreateCaseFromCorrelationRequest(BaseModel):
     correlated_at: datetime | None = None
     source: str = "correlation-engine"
 
+
+
+class CaseEntityRollup(BaseModel):
+    entity_type: str
+    normalized_value: str
+    display_value: str
+    alert_count: int
+    observation_count: int
+    first_seen: datetime | None = None
+    last_seen: datetime | None = None
+    source: str = "correlation_observations"
+    alert_ids: list[str] = Field(default_factory=list)
+    observation_keys: list[str] = Field(default_factory=list)
+    dns_provenance: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class CaseResponse(BaseModel):
@@ -237,11 +342,17 @@ class CaseResponse(BaseModel):
     assignee: str | None
     mitre_techniques: list[str]
     alert_ids: list[uuid.UUID]
-    #: Count of alert_ids associated with this case. Computed from len(alert_ids).
+    #: Count of canonical winner alerts associated with this case.
     alert_count: int = 0
+    #: Canonical alerts plus the number of raw occurrences represented by each winner.
+    occurrence_count: int = 0
     rules: dict[str, int] = Field(
         default_factory=dict,
         description="Rule name → count of occurrences in member alerts",
+    )
+    entity_rollup: list[CaseEntityRollup] = Field(
+        default_factory=list,
+        description="Projected Case entities with typed provenance",
     )
     observable_graph: dict[str, Any]
     evidence_chain: list[dict[str, Any]]
@@ -258,6 +369,11 @@ class CaseResponse(BaseModel):
     #: ``manual`` a human via ``POST /cases``. Both engines run in parallel, so
     #: this is the field operators filter on to tell them apart.
     creation_method: str | None = None
+    merge_state: Literal["active", "merged"] = "active"
+    merged_into_case_id: uuid.UUID | None = None
+    merged_at: datetime | None = None
+    merged_by: str | None = None
+    split_from_case_id: uuid.UUID | None = None
     tags: dict[str, Any]
     sla_due_at: datetime | None
     # Workstream 8 — populated only by ``POST /cases`` (create-time
@@ -279,6 +395,13 @@ class CorrelationCaseResponse(CaseResponse):
     campaign_key: str | None = None
 
 
+class CaseTotalsResponse(BaseModel):
+    status_totals: dict[str, int] = Field(default_factory=dict)
+    alert_total: int = 0
+    rule_total: int = 0
+    triage_pending_alert_total: int = 0
+
+
 class CaseListResponse(BaseModel):
     """Paginated cases list with accurate totals (not page-length).
 
@@ -297,6 +420,8 @@ class CaseListResponse(BaseModel):
     page_size: int
     pages: int
     status_totals: dict[str, int] = Field(default_factory=dict)
+    alert_total: int = 0
+    rule_total: int = 0
 
 
 class CommentResponse(BaseModel):
@@ -449,6 +574,17 @@ def _optional_str(value: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _optional_uuid(value: Any) -> uuid.UUID | None:
+    if isinstance(value, uuid.UUID):
+        return value
+    if isinstance(value, str):
+        try:
+            return uuid.UUID(value)
+        except ValueError:
+            return None
+    return None
+
+
 async def _get_rule_names(db: DBSession, tenant_id: uuid.UUID, alert_ids: list[Any]) -> dict[str, int]:
     """Retrieve rule_names and their counts from alerts belonging to this case.
 
@@ -502,18 +638,80 @@ async def _get_rule_names_for_case(
     Returns empty dict if no alerts or rule_names are found.
     """
     q = text("""
-        SELECT rule_name, COUNT(*) as count
-        FROM alerts
-        WHERE tenant_id = :tenant_id
-          AND case_id = :case_id
-          AND rule_name IS NOT NULL
-          AND rule_name != ''
-        GROUP BY rule_name
-        ORDER BY count DESC, rule_name
+        WITH winners AS (
+            SELECT id::text AS winner_id
+              FROM alerts
+             WHERE tenant_id = :tenant_id
+               AND case_id = :case_id
+        )
+        SELECT a.rule_name, COUNT(*) AS count
+          FROM alerts a
+         WHERE a.tenant_id = :tenant_id
+           AND (
+             a.case_id = :case_id
+             OR a.canonical_alert_id::text IN (SELECT winner_id FROM winners)
+             OR EXISTS (
+                 SELECT 1
+                   FROM winners w
+                  WHERE a.tags @> to_jsonb(ARRAY['deduplicated_into:' || w.winner_id])
+                     OR a.tags @> to_jsonb(ARRAY['canonical_alert:' || w.winner_id])
+             )
+           )
+           AND a.rule_name IS NOT NULL
+           AND a.rule_name != ''
+         GROUP BY a.rule_name
+         ORDER BY count DESC, a.rule_name
     """).bindparams(tenant_id=tenant_id, case_id=case_id)
 
     rows = (await db.execute(q)).fetchall()
     return {str(row.rule_name): int(row.count) for row in rows if row.rule_name}
+
+
+async def _get_rule_names_for_cases(
+    db: DBSession,
+    tenant_id: uuid.UUID,
+    case_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, dict[str, int]]:
+    """Return rule-name counts for a page of cases in one database query."""
+    if not case_ids:
+        return {}
+
+    q = text("""
+        WITH evidence AS (
+            SELECT DISTINCT a.id, c.id AS case_id, a.rule_name
+              FROM aisoc_cases c
+              JOIN alerts a
+                ON a.tenant_id = c.tenant_id
+               AND (
+                   a.case_id = c.id
+                   OR EXISTS (
+                       SELECT 1
+                         FROM case_observation_members com
+                        WHERE com.tenant_id = c.tenant_id
+                          AND com.case_id = c.id
+                          AND com.alert_id = a.canonical_alert_id
+                   )
+               )
+             WHERE c.tenant_id = :tenant_id
+               AND c.id = ANY(CAST(:case_ids AS UUID[]))
+               AND NULLIF(BTRIM(a.rule_name), '') IS NOT NULL
+        )
+        SELECT case_id, rule_name, COUNT(*) AS count
+          FROM evidence
+         GROUP BY case_id, rule_name
+         ORDER BY case_id, count DESC, rule_name
+    """).bindparams(
+        tenant_id=tenant_id,
+        case_ids=[str(case_id) for case_id in case_ids],
+    )
+    rows = (await db.execute(q)).fetchall()
+
+    result: dict[uuid.UUID, dict[str, int]] = {}
+    for row in rows:
+        case_id = row.case_id
+        rule_name = str(row.rule_name)
+        result.setdefault(case_id, {})[rule_name] = int(row.count)
+    return result
 
 
 async def _get_case_techniques(
@@ -551,7 +749,11 @@ async def _get_case_techniques(
                     a.case_id = :case_id
                     OR (
                         a.funnel_stage = 'deduplicated'
-                        AND a.tags @> to_jsonb(ARRAY['deduplicated_into:' || w.winner])
+                        AND (
+                            a.canonical_alert_id::text = w.winner
+                            OR a.tags @> to_jsonb(ARRAY['deduplicated_into:' || w.winner])
+                            OR a.tags @> to_jsonb(ARRAY['canonical_alert:' || w.winner])
+                        )
                     )
                   )
                 ORDER BY technique
@@ -620,9 +822,19 @@ def _row_to_case(row: Any) -> CaseResponse:
         closed_at=row.closed_at,
         created_at=row.created_at,
         updated_at=row.updated_at,
-        created_by=row.created_by,    # ``getattr`` keeps the API readable on an install that has not run
-    # migration 075 yet (same defensive pattern as ``case_number``).
-    creation_method=_optional_str(getattr(row, "creation_method", None)),
+        created_by=row.created_by,
+        # ``getattr`` keeps the API readable on installs that have not applied
+        # the corresponding additive columns yet (and on typed test doubles).
+        creation_method=_optional_str(getattr(row, "creation_method", None)),
+        merge_state="merged" if getattr(row, "merge_state", "active") == "merged" else "active",
+        merged_into_case_id=_optional_uuid(getattr(row, "merged_into_case_id", None)),
+        merged_at=(
+            getattr(row, "merged_at", None)
+            if isinstance(getattr(row, "merged_at", None), datetime)
+            else None
+        ),
+        merged_by=_optional_str(getattr(row, "merged_by", None)),
+        split_from_case_id=_optional_uuid(getattr(row, "split_from_case_id", None)),
         tags=_coerce_tags(row.tags),
         sla_due_at=row.sla_due_at,
         # Distinct rule_name values from alerts in this case (rule_name → count).
@@ -744,6 +956,21 @@ class CandidateTriage(BaseModel):
     )
 
 
+class CorrelationDecisionCandidate(BaseModel):
+    decision_id: uuid.UUID
+    alert_id: uuid.UUID
+    observation_key: str
+    lane: str
+    mode: str
+    tier: str | None = None
+    target_case_id: uuid.UUID | None = None
+    score: int | None = None
+    reason_code: str | None = None
+    candidate_cases: list[dict[str, Any]] = Field(default_factory=list)
+    evidence_fingerprint: str | None = None
+    decided_at: datetime
+
+
 class CandidateCard(BaseModel):
     """Lightweight summary card for candidate in list view"""
     candidate_key: str = Field(..., description="Unique component identifier")
@@ -768,7 +995,7 @@ class CandidateCard(BaseModel):
         ),
     )
     pair_count: int = Field(0, ge=0, description="Pairs with a non-zero score")
-    alert_count: int = Field(..., ge=1)
+    alert_count: int = Field(..., ge=0)
     entity_summary: dict[str, int] = Field(..., description="Entity kind → count")
     time_first: datetime
     time_last: datetime
@@ -781,6 +1008,80 @@ class CandidateCard(BaseModel):
         default_factory=dict,
         description="Rule name → count of occurrences in member alerts",
     )
+
+
+@router.get(
+    "/correlation-decisions",
+    response_model=list[CorrelationDecisionCandidate],
+    summary="List latest analyst-review correlation decisions",
+)
+async def list_correlation_decision_candidates(
+    db: DBSession,
+    user: AuthUser,
+    limit: int = Query(100, ge=1, le=500),
+) -> list[CorrelationDecisionCandidate]:
+    table_exists = (
+        await db.execute(
+            text("SELECT to_regclass('public.correlation_decisions') IS NOT NULL")
+        )
+    ).scalar_one()
+    if not table_exists:
+        return []
+
+    rows = (
+        await db.execute(
+            text(
+                """
+                WITH ranked AS (
+                    SELECT decisions.*,
+                           row_number() OVER (
+                               PARTITION BY decisions.alert_id
+                               ORDER BY decisions.decided_at DESC, decisions.id DESC
+                           ) AS decision_rank
+                      FROM correlation_decisions decisions
+                      JOIN alerts
+                        ON alerts.tenant_id = decisions.tenant_id
+                       AND alerts.id = decisions.alert_id
+                     WHERE decisions.tenant_id = :tenant_id
+                       AND alerts.case_id IS NULL
+                       AND alerts.canonical_alert_id IS NULL
+                       AND alerts.funnel_stage IS DISTINCT FROM 'deduplicated'
+                )
+                SELECT id, alert_id, observation_key, lane, mode, tier,
+                       target_case_id, score, reason_code, candidate_cases,
+                       evidence_fingerprint, decided_at
+                  FROM ranked
+                 WHERE decision_rank = 1
+                   AND decision = 'candidate'
+                 ORDER BY decided_at DESC, id DESC
+                 LIMIT :limit
+                """
+            ).bindparams(tenant_id=user.tenant_id, limit=limit)
+        )
+    ).mappings().all()
+
+    result: list[CorrelationDecisionCandidate] = []
+    for row in rows:
+        candidate_cases = row["candidate_cases"] or []
+        if isinstance(candidate_cases, str):
+            candidate_cases = json.loads(candidate_cases)
+        result.append(
+            CorrelationDecisionCandidate(
+                decision_id=row["id"],
+                alert_id=row["alert_id"],
+                observation_key=row["observation_key"],
+                lane=row["lane"],
+                mode=row["mode"],
+                tier=row["tier"],
+                target_case_id=row["target_case_id"],
+                score=row["score"],
+                reason_code=row["reason_code"],
+                candidate_cases=list(candidate_cases),
+                evidence_fingerprint=row["evidence_fingerprint"],
+                decided_at=row["decided_at"],
+            )
+        )
+    return result
 
 
 @router.get("/candidates", response_model=list[CandidateCard], summary="List correlation candidates")
@@ -956,6 +1257,12 @@ class CandidateObservation(BaseModel):
     stories: list[str] = Field(default_factory=list)
     #: Splunk/Lockheed kill-chain phases (engine L2 input, shown in the footer).
     kill_chain: list[str] = Field(default_factory=list)
+    #: Persisted inputs that explain where the displayed role label came from.
+    normalizer_version: str = ""
+    catalog_version: str = ""
+    role_family: str = ""
+    role_detail: str = ""
+    c2_family: str = ""
     hosts: list[str] = Field(default_factory=list)
     users: list[str] = Field(default_factory=list)
     ips: list[str] = Field(default_factory=list)
@@ -965,8 +1272,13 @@ class CandidateObservation(BaseModel):
     first_seen: datetime | None = None
     last_seen: datetime | None = None
     time_quality: str | None = None
+    search_windows: list[dict[str, Any]] = Field(default_factory=list)
     #: The keys this observation contributed to scoring, strongest first.
     tokens: list[CandidateObservationToken] = Field(default_factory=list)
+    #: True when this observation was synthesised from a dedup witness.
+    is_witness: bool = False
+    #: Canonical winner of the witness alert (None for normal observations).
+    canonical_alert_id: str | None = None
 
 
 class CandidatePairScore(BaseModel):
@@ -999,6 +1311,10 @@ class CandidateTimelineEvent(BaseModel):
     alert_id: str
     observation_key: str | None = None
     title: str | None = None
+    #: Canonical / Splunk search name for this alert.
+    rule_name: str | None = None
+    #: Legacy-compatible search_name alias used by older clients.
+    search_name: str | None = None
     #: From ``alerts.llm_payload.rule.title`` — the analytic name, when it adds
     #: information beyond ``title`` (which mirrors the Splunk ``search_name``).
     payload_title: str | None = None
@@ -1011,6 +1327,10 @@ class CandidateTimelineEvent(BaseModel):
     #: it is an ordinary visible alert.
     funnel_stage: str | None = None
     deduplicated: bool = False
+    #: True when this event is a dedup witness of the Case.
+    is_witness: bool = False
+    #: Canonical winner for a soft-deduplicated witness row.
+    canonical_alert_id: str | None = None
     #: How many raw events this alert stands for (set by exact dedupe).
     occurrence_count: int | None = None
 
@@ -1018,7 +1338,7 @@ class CandidateTimelineEvent(BaseModel):
 class CandidateGraphNode(BaseModel):
     id: str
     kind: str = Field(
-        ..., description="observation | host | user | ip | domain | hash | process_guid | key"
+        ..., description="observation | time_window | host | user | ip | domain | hash | process_guid | key"
     )
     label: str
     #: Full `kind:value` key for entity/key nodes — the label is truncated.
@@ -1028,6 +1348,20 @@ class CandidateGraphNode(BaseModel):
     #: Kill-chain phases for an observation node (empty for entity nodes).
     kill_chain: list[str] = Field(default_factory=list)
     observation_key: str | None = None
+    earliest: str | None = None
+    latest: str | None = None
+    search_time: str | None = None
+    configured_earliest: str | None = None
+    configured_latest: str | None = None
+    source: str | None = None
+    rule_id: str | None = None
+    rule_name: str | None = None
+    duration_seconds: int = 0
+    quality: str | None = None
+    specificity: str | None = None
+    normalizer_version: str | None = None
+    score_contribution: int = 0
+    observations: list[str] = Field(default_factory=list)
 
 
 class CandidateGraphEdge(BaseModel):
@@ -1037,7 +1371,7 @@ class CandidateGraphEdge(BaseModel):
     kind: str = Field(
         ...,
         description=(
-            "CORRELATION | OBSERVED_ON | INVOLVES_USER | USES_IP | QUERIED_DOMAIN | "
+            "CORRELATION | EVALUATED_IN | OBSERVED_ON | INVOLVES_USER | USES_IP | QUERIED_DOMAIN | "
             "MATCHES_HASH | INVOKES_PROCESS | CONTRIBUTES_KEY"
         ),
     )
@@ -1069,6 +1403,11 @@ class CandidateGraph(BaseModel):
     #: Which projection this payload carries: `node` (observation hubs, the
     #: historical shape) or `edge` (observations drawn as role edges).
     observation_mode: str = "node"
+    truncated: bool = False
+    total_nodes: int = 0
+    total_edges: int = 0
+    node_limit: int = 0
+    edge_limit: int = 0
 
 
 class CandidateScoreBreakdown(BaseModel):
@@ -1118,6 +1457,15 @@ class CandidateDetail(CandidateCard):
     )
     pair_scores: list[CandidatePairScore] = Field(
         default_factory=list, description="L1/L2/L3 per observation pair, strongest first"
+    )
+    pair_payload_truncated: bool = False
+    pair_payload_total: int = 0
+    pair_payload_limit: int = 0
+    graph_node: CandidateGraph | None = Field(
+        default=None, description="Observation-hub node projection"
+    )
+    graph_edge: CandidateGraph | None = Field(
+        default=None, description="Observation-as-edge projection"
     )
     timeline: list[CandidateTimelineEvent] = Field(
         default_factory=list, description="Member alerts in chronological order"
@@ -1284,8 +1632,13 @@ def _detail_model(
         techniques=[str(technique) for technique in candidate.get("techniques", [])],
         observations=candidate.get("observations", []),
         pair_scores=candidate.get("pair_scores", []),
+        pair_payload_truncated=bool(candidate.get("pair_payload_truncated", False)),
+        pair_payload_total=int(candidate.get("pair_payload_total") or 0),
+        pair_payload_limit=int(candidate.get("pair_payload_limit") or 0),
         timeline=candidate.get("timeline", []),
         graph=candidate.get("graph"),
+        graph_node=candidate.get("graph_node"),
+        graph_edge=candidate.get("graph_edge"),
         score_breakdown=candidate.get("score_breakdown"),
         entity_summary={
             "hosts": len(entities.get("hosts", [])),
@@ -1360,6 +1713,9 @@ async def get_candidate_detail(
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
 
+    available_alert_ids = [str(alert_id) for alert_id in candidate.get("alert_ids", [])]
+    rule_alert_ids = await _get_rule_alert_ids(db, tenant_id, available_alert_ids)
+
     scope_echo: CandidateScopeEcho | None = None
     if excluded_ids or scope_filters:
         try:
@@ -1394,6 +1750,7 @@ async def get_candidate_detail(
     alert_ids = candidate.get("alert_ids", [])
     rules = await _get_rule_names(db, user.tenant_id, alert_ids)
     candidate["rules"] = rules
+    candidate["rule_alert_ids"] = rule_alert_ids
 
     return _detail_model(
         candidate,
@@ -1429,8 +1786,13 @@ async def get_candidate_detail(
         techniques=[str(technique) for technique in candidate.get("techniques", [])],
         observations=candidate.get("observations", []),
         pair_scores=candidate.get("pair_scores", []),
+        pair_payload_truncated=bool(candidate.get("pair_payload_truncated", False)),
+        pair_payload_total=int(candidate.get("pair_payload_total") or 0),
+        pair_payload_limit=int(candidate.get("pair_payload_limit") or 0),
         timeline=candidate.get("timeline", []),
         graph=candidate.get("graph"),
+        graph_node=candidate.get("graph_node"),
+        graph_edge=candidate.get("graph_edge"),
         score_breakdown=candidate.get("score_breakdown"),
         entity_summary={
             "hosts": len(candidate.get("entities", {}).get("hosts", [])),
@@ -1443,7 +1805,30 @@ async def get_candidate_detail(
         time_last=candidate["time_last"],
         severity=candidate.get("severity"),
         triage=CandidateTriage(**(candidate.get("triage") or {})),
+        rules=candidate.get("rules") or {},
+        rule_alert_ids=candidate.get("rule_alert_ids") or {},
     )
+
+
+def refresh_case_projection_description(
+    description: str | None,
+    *,
+    observation_count: int,
+    alert_count: int,
+) -> str:
+    """Keep generated case narrative counts aligned with live case ownership."""
+    text = str(description or "")
+    text = re.sub(
+        r"(?m)^Graph correlation grouped \d+ observation\(s\) from \d+ alert\(s\)",
+        f"Graph correlation grouped {observation_count} observation(s) from {alert_count} alert(s)",
+        text,
+    )
+    text = re.sub(
+        r"(?m)^Observations merged: \d+\s*$",
+        f"Observations merged: {observation_count}",
+        text,
+    )
+    return text[:2000]
 
 
 def candidate_observations(candidate: dict[str, Any]) -> list[CorrelationObservation]:
@@ -1775,25 +2160,45 @@ async def attach_alerts_to_case(
         except ValueError:
             raise HTTPException(status_code=400, detail=f"Invalid alert ID: {aid}") from None
 
-    # Update alerts: set case_id and attached_via
-    update_stmt = sqlalchemy_update(Alert).where(
-        Alert.id.in_(alert_uuids)
-    ).values(
-        case_id=case_uuid,
-        attached_via='suggestion',
-        updated_at=datetime.now(UTC),
+    # Update only unowned alerts (or idempotent members of this case) in this tenant.
+    update_stmt = (
+        sqlalchemy_update(Alert)
+        .where(
+            and_(
+                Alert.id.in_(alert_uuids),
+                Alert.tenant_id == tenant_id,
+                or_(Alert.case_id.is_(None), Alert.case_id == case_uuid),
+            )
+        )
+        .values(
+            case_id=case_uuid,
+            attached_via="suggestion",
+            updated_at=datetime.now(UTC),
+        )
+        .returning(Alert.id)
     )
 
     try:
-        await db.execute(update_stmt)
+        updated = (await db.execute(update_stmt)).scalars().all()
+        linked_ids = {uuid_module.UUID(str(value)) for value in updated}
+        requested_ids = set(alert_uuids)
+        if linked_ids != requested_ids:
+            await db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "alerts_not_claimable",
+                    "alert_ids": [str(value) for value in sorted(requested_ids - linked_ids)],
+                },
+            )
 
-        # Add alert IDs to case.alert_ids
         existing_ids = set(case.alert_ids or [])
-        existing_ids.update(str(aid) for aid in alert_uuids)
+        existing_ids.update(str(alert_id) for alert_id in linked_ids)
         case.alert_ids = list(existing_ids)
         case.updated_at = datetime.now(UTC)
-
         await db.commit()
+    except HTTPException:
+        raise
     except Exception as e:
         await db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to attach alerts: {str(e)}") from e
@@ -1801,7 +2206,7 @@ async def attach_alerts_to_case(
     return {
         "status": "attached",
         "case_id": case_id,
-        "attached_count": len(alert_uuids),
+        "attached_count": len(linked_ids),
         "case_alert_count": len(case.alert_ids),
     }
 
@@ -1811,6 +2216,222 @@ async def attach_alerts_to_case(
 # ────────────────────────────────────────────────────────────────────────────
 
 
+def _case_date_where(
+    where_clauses: list[str],
+    params: dict[str, Any],
+    *,
+    date_field: Literal["created_at", "updated_at"] | None,
+    date_from: datetime | None,
+    date_to: datetime | None,
+) -> None:
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=422, detail="date_from must be before or equal to date_to")
+    if date_field is None:
+        return
+    if date_from:
+        where_clauses.append(f"{date_field} >= :date_from")
+        params["date_from"] = date_from
+    if date_to:
+        where_clauses.append(f"{date_field} <= :date_to")
+        params["date_to"] = date_to
+
+
+def _append_case_text_search(
+    where_clauses: list[str],
+    params: dict[str, Any],
+    search: str | None,
+) -> None:
+    if not isinstance(search, str) or not search.strip():
+        return
+
+    term = f"%{search.strip()}%"
+    entity_search = f"%{search.strip().lower().rstrip('.')}%"
+    case_entity_search_sql = """
+        EXISTS (
+            SELECT 1 FROM case_entities ce
+             WHERE ce.tenant_id = :tenant_id
+               AND ce.case_id = aisoc_cases.id
+               AND (
+                   ce.normalized_value ILIKE :entity_search
+                   OR ce.display_value ILIKE :entity_search
+               )
+        )
+    """
+    case_member_alert_search_sql = """
+        EXISTS (
+            SELECT 1
+              FROM case_observation_members com
+              JOIN alerts a
+                ON a.tenant_id = com.tenant_id
+               AND a.id = com.alert_id
+             WHERE com.tenant_id = :tenant_id
+               AND com.case_id = aisoc_cases.id
+               AND (
+                   COALESCE(a.title, '') ILIKE :search
+                   OR COALESCE(a.description, '') ILIKE :search
+                   OR (a.llm_payload IS NOT NULL AND a.llm_payload::text ILIKE :search)
+               )
+        )
+    """
+    where_clauses.append(
+        "(title ILIKE :search OR COALESCE(case_number, '') ILIKE :search "
+        "OR COALESCE(description, '') ILIKE :search OR "
+        f"{case_entity_search_sql} OR {case_member_alert_search_sql})"
+    )
+    params["search"] = term
+    params["entity_search"] = entity_search
+
+
+@router.get("/totals", response_model=CaseTotalsResponse, summary="Get filter-aware case totals")
+async def get_case_totals(
+    db: DBSession,
+    user: AuthUser,
+    severity: str | None = Query(None),
+    assignee: str | None = Query(None),
+    search: str | None = Query(None, max_length=200),
+    entity_type: str | None = Query(None, max_length=40),
+    entity_value: str | None = Query(None, max_length=500),
+    creation_method: str | None = Query(None, max_length=40),
+    include_merged: bool = False,
+    date_field: Literal["created_at", "updated_at"] | None = Query(None),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+) -> CaseTotalsResponse:
+    if date_field not in (None, "created_at", "updated_at"):
+        date_field = None
+    if not isinstance(date_from, datetime):
+        date_from = None
+    if not isinstance(date_to, datetime):
+        date_to = None
+
+    cache_key = _case_totals_cache_key(
+        user.tenant_id,
+        severity=severity,
+        assignee=assignee,
+        search=search,
+        entity_type=entity_type,
+        entity_value=entity_value,
+        creation_method=creation_method,
+        include_merged=include_merged,
+        date_field=date_field,
+        date_from=date_from,
+        date_to=date_to,
+    )
+    cached = _get_case_totals_cache(cache_key)
+    if cached is not None:
+        return CaseTotalsResponse(**cached)
+
+    clauses = ["tenant_id = :tenant_id"]
+    params: dict[str, Any] = {"tenant_id": user.tenant_id}
+    if severity:
+        clauses.append("severity = :severity")
+        params["severity"] = severity
+    if assignee:
+        clauses.append("assignee = :assignee")
+        params["assignee"] = assignee
+    _append_case_text_search(clauses, params, search)
+    if entity_type:
+        normalized_type = entity_type.strip().lower()
+        normalized_value = (entity_value or "").strip().lower().rstrip(".")
+        if normalized_value:
+            clauses.append("EXISTS (SELECT 1 FROM case_entities ce WHERE ce.tenant_id = aisoc_cases.tenant_id AND ce.case_id = aisoc_cases.id AND ce.entity_type = :entity_type AND ce.normalized_value = :entity_value)")
+            params["entity_type"] = normalized_type
+            params["entity_value"] = normalized_value
+    if creation_method:
+        clauses.append("creation_method = :creation_method")
+        params["creation_method"] = creation_method
+    if not include_merged:
+        clauses.append("COALESCE(merge_state, 'active') = 'active'")
+    _case_date_where(
+        clauses,
+        params,
+        date_field=date_field,
+        date_from=date_from,
+        date_to=date_to,
+    )
+
+    where_sql = " AND ".join(clauses)
+
+    status_row_sql = text(f"""
+        SELECT status, COUNT(*) AS n
+          FROM aisoc_cases
+         WHERE {where_sql}
+         GROUP BY status
+    """).bindparams(**params)
+
+    alert_row_sql = text(f"""
+        WITH filtered_cases AS (
+            SELECT id
+              FROM aisoc_cases
+             WHERE {where_sql}
+        )
+        SELECT COUNT(*) AS alert_total
+          FROM alerts a
+          JOIN filtered_cases c ON c.id = a.case_id
+         WHERE a.tenant_id = :tenant_id
+           AND a.canonical_alert_id IS NULL
+           AND a.funnel_stage IS DISTINCT FROM 'deduplicated'
+    """).bindparams(**params)
+
+    rule_row_sql = text(f"""
+        WITH filtered_cases AS (
+            SELECT id
+              FROM aisoc_cases
+             WHERE {where_sql}
+        )
+        SELECT COUNT(DISTINCT a.rule_name) AS rule_total
+          FROM filtered_cases c
+          JOIN alerts a
+            ON a.tenant_id = :tenant_id
+           AND a.case_id = c.id
+         WHERE NULLIF(BTRIM(a.rule_name), '') IS NOT NULL
+    """).bindparams(**params)
+
+    try:
+        triage_grace_seconds = int(os.getenv("AISOC_CORRELATION_TRIAGE_GRACE_SECONDS", "1800").strip() or "1800")
+    except (TypeError, ValueError):
+        triage_grace_seconds = 1800
+    triage_grace_seconds = max(0, triage_grace_seconds)
+    pending_row_sql = text("""
+        SELECT COUNT(*) AS triage_pending_alert_total
+          FROM alerts a
+         WHERE a.tenant_id = :tenant_id
+           AND NULLIF(BTRIM(COALESCE(a.disposition, '')), '') IS NULL
+           AND a.created_at > now() - make_interval(secs => :triage_grace_seconds)
+           AND a.case_id IS NULL
+           AND a.canonical_alert_id IS NULL
+           AND a.funnel_stage IS DISTINCT FROM 'deduplicated'
+           AND a.funnel_stage IS DISTINCT FROM 'suppressed'
+           AND COALESCE(a.correlation_state, '') NOT IN
+               ('cased', 'claimed', 'no_case')
+           AND COALESCE(a.status, '') NOT IN ('resolved', 'closed', 'false_positive')
+    """).bindparams(
+        tenant_id=user.tenant_id,
+        triage_grace_seconds=triage_grace_seconds,
+    )
+
+    status_rows = (await db.execute(status_row_sql)).fetchall()
+    status_totals: dict[str, int] = {}
+    for row in status_rows:
+        status_totals[str(row.status)] = _row_count(row, count_attr="n", count_index=1)
+
+    alert_row = (await db.execute(alert_row_sql)).fetchone()
+    rule_row = (await db.execute(rule_row_sql)).fetchone()
+    pending_row = (await db.execute(pending_row_sql)).fetchone()
+    payload = {
+        "status_totals": status_totals,
+        "alert_total": _row_count(alert_row, count_attr="alert_total", count_index=0),
+        "rule_total": _row_count(rule_row, count_attr="rule_total", count_index=0),
+        "triage_pending_alert_total": _row_count(
+            pending_row,
+            count_attr="triage_pending_alert_total",
+            count_index=0,
+        ),
+    }
+    _put_case_totals_cache(cache_key, payload)
+    return CaseTotalsResponse(**payload)
+
+
 @router.get("", response_model=CaseListResponse, summary="List cases")
 async def list_cases(
     db: DBSession,
@@ -1818,16 +2439,42 @@ async def list_cases(
     status_filter: str | None = Query(None, alias="status"),
     severity: str | None = Query(None),
     assignee: str | None = Query(None),
+    search: str | None = Query(None, max_length=200),
+    entity_type: str | None = Query(None, max_length=40),
+    entity_value: str | None = Query(None, max_length=500),
     #: ``graph_correlation`` | ``agentic_funnel`` | ``manual`` | ``system``.
     creation_method: str | None = Query(None, max_length=40),
+    include_merged: bool = False,
+    date_field: Literal["created_at", "updated_at"] | None = Query(None),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    sort_field: str = Query("updated_at", alias="sort_field", pattern="^(created_at|updated_at)$"),
+    sort_direction: str = Query("desc", alias="sort_direction", pattern="^(asc|desc)$"),
 ) -> CaseListResponse:
     # Tenant scoping is non-optional. The aisoc_cases table has carried a
     # tenant_id column since migration 012; until P2-W1 the API simply
     # ignored it, exposing every tenant's caseload to every authenticated
     # caller. Anchor the WHERE clause on tenant_id so the filter is always
     # present even when the operator passes no other filters.
+    if not isinstance(search, str):
+        search = None
+    if not isinstance(entity_type, str):
+        entity_type = None
+    if not isinstance(entity_value, str):
+        entity_value = None
+    if not isinstance(sort_field, str):
+        sort_field = "updated_at"
+    if not isinstance(sort_direction, str):
+        sort_direction = "desc"
+    if date_field not in (None, "created_at", "updated_at"):
+        date_field = None
+    if not isinstance(date_from, datetime):
+        date_from = None
+    if not isinstance(date_to, datetime):
+        date_to = None
+
     where_clauses = ["tenant_id = :tenant_id"]
     params: dict[str, Any] = {
         "limit": limit,
@@ -1843,65 +2490,83 @@ async def list_cases(
     if assignee:
         where_clauses.append("assignee = :assignee")
         params["assignee"] = assignee
+    case_entity_exact_sql = """
+        EXISTS (
+            SELECT 1 FROM case_entities ce
+             WHERE ce.tenant_id = :tenant_id
+               AND ce.case_id = aisoc_cases.id
+               AND ce.entity_type = :entity_type
+               AND ce.normalized_value = :entity_value
+        )
+    """
+    _append_case_text_search(where_clauses, params, search)
+    if entity_type:
+        normalized_type = entity_type.strip().lower()
+        normalized_value = (entity_value or "").strip().lower().rstrip(".")
+        if normalized_value:
+            where_clauses.append(case_entity_exact_sql)
+            params["entity_type"] = normalized_type
+            params["entity_value"] = normalized_value
     if creation_method:
         where_clauses.append("creation_method = :creation_method")
         params["creation_method"] = creation_method
+    if not include_merged:
+        where_clauses.append("COALESCE(merge_state, 'active') = 'active'")
+    _case_date_where(
+        where_clauses,
+        params,
+        date_field=date_field,
+        date_from=date_from,
+        date_to=date_to,
+    )
 
     where_sql = " AND ".join(where_clauses)
-    # Status chip totals ignore the status filter (so "All / Open / …" stay
-    # meaningful while browsing a filtered page) but keep severity/assignee.
-    totals_clauses = ["tenant_id = :tenant_id"]
-    totals_params: dict[str, Any] = {"tenant_id": user.tenant_id}
-    if severity:
-        totals_clauses.append("severity = :severity")
-        totals_params["severity"] = severity
-    if assignee:
-        totals_clauses.append("assignee = :assignee")
-        totals_params["assignee"] = assignee
-    if creation_method:
-        totals_clauses.append("creation_method = :creation_method")
-        totals_params["creation_method"] = creation_method
-    totals_where = " AND ".join(totals_clauses)
-
+    sort_column = "updated_at" if sort_field == "updated_at" else "created_at"
+    sort_order = "ASC" if sort_direction == "asc" else "DESC"
     q = f"""
         SELECT * FROM aisoc_cases
         WHERE {where_sql}
-        ORDER BY created_at DESC
+        ORDER BY {sort_column} {sort_order}, id DESC
         LIMIT :limit OFFSET :offset
     """
     count_q = f"SELECT COUNT(*) AS n FROM aisoc_cases WHERE {where_sql}"
-    status_q = f"""
-        SELECT status, COUNT(*) AS n
-          FROM aisoc_cases
-         WHERE {totals_where}
-         GROUP BY status
-    """
     try:
         rows = await db.execute(text(q).bindparams(**params))
         cases = [_row_to_case(r) for r in rows.fetchall()]
-        # Populate rules and alert counts for each case (including deduplicated alerts)
-        for case in cases:
-            case.rules = await _get_rule_names_for_case(db, user.tenant_id, case.id)
-            # Count actual alerts (canonical + deduplicated) that belong to this case
-            actual_alert_count = await db.execute(
-                text("""
-                    SELECT COUNT(*) as count
-                    FROM alerts
-                    WHERE tenant_id = :tenant_id AND case_id = :case_id
-                """).bindparams(tenant_id=user.tenant_id, case_id=case.id)
+        # Populate live rule and canonical membership counts for the current page.
+        try:
+            case_rule_names = await _get_rule_names_for_cases(
+                db,
+                user.tenant_id,
+                [case.id for case in cases],
             )
-            count_row = actual_alert_count.fetchone()
-            case.alert_count = int(count_row.count) if count_row else 0
+        except Exception as exc:
+            logger.warning("cases.rule_enrichment_failed", tenant=str(user.tenant_id), error=str(exc)[:200])
+            case_rule_names = {}
+
+        for case in cases:
+            try:
+                case.rules = case_rule_names.get(case.id, {})
+            except TimeoutError:
+                logger.warning("cases.rule_enrichment_timeout", tenant=str(user.tenant_id), case=str(case.id))
+                case.rules = {}
+            except Exception as exc:
+                logger.warning("cases.rule_enrichment_failed", tenant=str(user.tenant_id), case=str(case.id), error=str(exc)[:200])
+                case.rules = {}
+            try:
+                case.alert_count, case.occurrence_count = await _live_case_alert_counts(
+                    db, user.tenant_id, case.id
+                )
+            except TimeoutError:
+                logger.warning("cases.alert_enrichment_timeout", tenant=str(user.tenant_id), case=str(case.id))
+            except Exception as exc:
+                logger.warning("cases.alert_enrichment_failed", tenant=str(user.tenant_id), case=str(case.id), error=str(exc)[:200])
         count_params = {k: v for k, v in params.items() if k not in ("limit", "offset")}
         total_row = (await db.execute(text(count_q).bindparams(**count_params))).fetchone()
         total = _row_count(total_row)
-        status_rows = (await db.execute(text(status_q).bindparams(**totals_params))).fetchall()
         status_totals: dict[str, int] = {}
-        for row in status_rows:
-            status_key = _row_field(row, "status", 0)
-            if status_key is None:
-                continue
-            status_totals[str(status_key)] = _row_count(row, count_attr="n", count_index=1)
+        alert_total = 0
+        rule_total = 0
         page = (offset // limit) + 1 if limit else 1
         pages = max(1, (total + limit - 1) // limit) if limit else 1
         return CaseListResponse(
@@ -1914,6 +2579,8 @@ async def list_cases(
             page_size=limit,
             pages=pages,
             status_totals=status_totals,
+            alert_total=0,
+            rule_total=0,
         )
     except Exception as exc:
         logger.exception("Database error in cases endpoint")
@@ -1939,62 +2606,189 @@ def _row_count(row: Any, *, count_attr: str = "n", count_index: int = 0) -> int:
         return 0
 
 
+async def _live_case_alert_counts(
+    db: DBSession,
+    tenant_id: uuid.UUID,
+    case_id: uuid.UUID,
+) -> tuple[int, int]:
+    result = await db.execute(
+        text(
+            "SELECT "
+            "  COUNT(*) FILTER ("
+            "    WHERE canonical_alert_id IS NULL "
+            "      AND funnel_stage IS DISTINCT FROM 'deduplicated'"
+            "  ) AS distinct_alerts, "
+            "  COALESCE(SUM(COALESCE(occurrence_count, 1)) FILTER ("
+            "    WHERE canonical_alert_id IS NULL "
+            "      AND funnel_stage IS DISTINCT FROM 'deduplicated'"
+            "  ), 0) AS occurrences, "
+            "  COUNT(*) AS count "
+            "FROM alerts "
+            "WHERE tenant_id = :tenant_id AND case_id = :case_id"
+        ).bindparams(tenant_id=tenant_id, case_id=case_id)
+    )
+    row = result.fetchone()
+    if row is None:
+        return 0, 0
+    distinct = _row_count(row, count_attr="distinct_alerts")
+    if not distinct and int(_row_count(row, count_attr="count")):
+        distinct = _row_count(row, count_attr="count")
+    occurrences = _row_count(row, count_attr="occurrences")
+    return distinct, occurrences or distinct
+
+
 @router.post("", response_model=CaseResponse, status_code=status.HTTP_201_CREATED, summary="Create case")
 async def create_case(body: CreateCaseRequest, db: DBSession, user: AuthUser) -> CaseResponse:
     import json as _json
 
     case_id = uuid.uuid4()
     now = datetime.now(UTC)
-    # Note: PostgreSQL ``::type`` casts inside text() confuse SQLAlchemy's
-    # bind-parameter parser; use ``CAST(:param AS TYPE)`` so the bind survives
-    # the round-trip (see also Batch 2 / hunts.py for the same gotcha).
-    q = text("""
-        INSERT INTO aisoc_cases (
-            id, tenant_id, title, description, severity, status, assignee,
-            mitre_techniques, alert_ids, compliance_frameworks, tags,
-            sla_due_at, opened_at, created_at, updated_at, created_by,
-            creation_method
-        ) VALUES (
-            :id, :tenant_id, :title, :description, :severity, 'new', :assignee,
-            CAST(:mitre AS JSONB), CAST(:alert_ids AS UUID[]),
-            CAST(:frameworks AS TEXT[]), CAST(:tags AS JSONB),
-            :sla, :now, :now, :now, :user,
-            'manual'
-        ) RETURNING *
-    """).bindparams(
-        id=case_id,
-        tenant_id=user.tenant_id,
-        title=body.title,
-        description=body.description,
-        severity=body.severity,
-        assignee=body.assignee,
-        mitre=_json.dumps(body.mitre_techniques),
-        alert_ids=list(map(str, body.alert_ids)) or [],
-        frameworks=body.compliance_frameworks or [],
-        tags=_json.dumps(body.tags),
-        sla=body.sla_due_at,
-        now=now,
-        user=getattr(user, "email", None) or "system",
-    )
+    selected_alert_ids = list(dict.fromkeys(body.alert_ids))
+    selected_alert_ids_str = [str(alert_id) for alert_id in selected_alert_ids]
+
     try:
-        row = (await db.execute(q)).fetchone()
+        if selected_alert_ids:
+            selected_rows = (
+                await db.execute(
+                    text(
+                        """
+                        SELECT id, case_id, canonical_alert_id, funnel_stage
+                          FROM alerts
+                         WHERE tenant_id = :tenant_id
+                           AND id = ANY(CAST(:ids AS UUID[]))
+                         FOR UPDATE
+                        """
+                    ).bindparams(
+                        tenant_id=user.tenant_id,
+                        ids=selected_alert_ids_str,
+                    )
+                )
+            ).fetchall()
+            eligible_ids = {
+                str(row.id)
+                for row in selected_rows
+                if row.case_id is None
+                and row.canonical_alert_id is None
+                and str(row.funnel_stage or "") != "deduplicated"
+            }
+            unavailable_ids = [
+                alert_id
+                for alert_id in selected_alert_ids_str
+                if alert_id not in eligible_ids
+            ]
+            if unavailable_ids:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "alerts_not_claimable",
+                        "reason": (
+                            "selected alerts must be tenant-owned canonical alerts "
+                            "that are not already assigned to a case"
+                        ),
+                        "alert_ids": unavailable_ids,
+                    },
+                )
+
+        # Note: PostgreSQL ``::type`` casts inside text() confuse SQLAlchemy's
+        # bind-parameter parser; use ``CAST(:param AS TYPE)`` so the bind survives.
+        row = (
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO aisoc_cases (
+                        id, tenant_id, title, description, severity, status, assignee,
+                        mitre_techniques, alert_ids, compliance_frameworks, tags,
+                        sla_due_at, opened_at, created_at, updated_at, created_by,
+                        creation_method
+                    ) VALUES (
+                        :id, :tenant_id, :title, :description, :severity, 'new', :assignee,
+                        CAST(:mitre AS JSONB), CAST(:alert_ids AS UUID[]),
+                        CAST(:frameworks AS TEXT[]), CAST(:tags AS JSONB),
+                        :sla, :now, :now, :now, :user,
+                        'manual'
+                    ) RETURNING *
+                    """
+                ).bindparams(
+                    id=case_id,
+                    tenant_id=user.tenant_id,
+                    title=body.title,
+                    description=body.description,
+                    severity=body.severity,
+                    assignee=body.assignee,
+                    mitre=_json.dumps(body.mitre_techniques),
+                    alert_ids=selected_alert_ids_str,
+                    frameworks=body.compliance_frameworks or [],
+                    tags=_json.dumps(body.tags),
+                    sla=body.sla_due_at,
+                    now=now,
+                    user=getattr(user, "email", None) or "system",
+                )
+            )
+        ).fetchone()
         if row is None:
             raise HTTPException(status_code=503, detail="Database error: INSERT returned no row")
+
+        if selected_alert_ids_str:
+            claimed_rows = (
+                await db.execute(
+                    text(
+                        """
+                        UPDATE alerts
+                           SET case_id = :case_id,
+                               attached_via = 'manual',
+                               funnel_stage = CASE
+                                   WHEN funnel_stage IN ('jira_pushed', 'ready_for_jira') THEN funnel_stage
+                                   ELSE 'cased'
+                               END,
+                               status = CASE
+                                   WHEN status IN ('new', 'triaging') THEN 'in_progress'
+                                   ELSE status
+                               END,
+                               correlation_state = 'cased',
+                               updated_at = :now
+                         WHERE tenant_id = :tenant_id
+                           AND id = ANY(CAST(:ids AS UUID[]))
+                           AND case_id IS NULL
+                           AND canonical_alert_id IS NULL
+                           AND funnel_stage IS DISTINCT FROM 'deduplicated'
+                        RETURNING id
+                        """
+                    ).bindparams(
+                        case_id=case_id,
+                        tenant_id=user.tenant_id,
+                        ids=selected_alert_ids_str,
+                        now=now,
+                    )
+                )
+            ).fetchall()
+            claimed_ids = {str(claimed_row[0]) for claimed_row in claimed_rows}
+            if claimed_ids != set(selected_alert_ids_str):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "alerts_claim_changed",
+                        "reason": "selected alert ownership changed before the case could be created",
+                        "alert_ids": [
+                            alert_id
+                            for alert_id in selected_alert_ids_str
+                            if alert_id not in claimed_ids
+                        ],
+                    },
+                )
+
         await db.commit()
+        clear_case_totals_cache(user.tenant_id)
+    except HTTPException:
+        await db.rollback()
+        raise
     except Exception as exc:
         await db.rollback()
         logger.exception("Database error in cases endpoint")
         raise HTTPException(status_code=503, detail="Database error") from exc
 
     response = _row_to_case(row)
-    # Populate rules from associated alerts
     response.rules = await _get_rule_names(db, user.tenant_id, response.alert_ids)
 
-    # Workstream 8 — fan out to operator-selected ITSM connectors. The
-    # case is already persisted (commit above) so a flaky Jira can't
-    # block the create. ``fanout_create_case`` swallows per-backend
-    # errors into the FanoutResult.status field; we only need to
-    # commit the ``case_external_refs`` writes it staged.
     if body.push_to_connector_ids:
         try:
             results = await fanout_create_case(
@@ -2003,14 +2797,11 @@ async def create_case(body: CreateCaseRequest, db: DBSession, user: AuthUser) ->
                 tenant_id=user.tenant_id,
                 connector_ids=body.push_to_connector_ids,
                 pushed_by=getattr(user, "email", None),
-                # Operator selected ITSM targets on create ⇒ analyst approval.
                 analyst_approved=True,
             )
             await db.commit()
             response.fanout_results = results
         except Exception:
-            # Persistence of external refs failed but the AiSOC case
-            # itself is fine; surface the partial result and move on.
             logger.exception("cases.create.fanout_persistence_failed case=%s", row.id)
             await db.rollback()
             response.fanout_results = []
@@ -2085,6 +2876,16 @@ async def create_case_from_correlation(
     import json as _json
 
     severity_rank = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+    if body.tenant_id_hint is not None and body.tenant_id_hint != user.tenant_id:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "tenant_mismatch",
+                "tenant_id_hint": str(body.tenant_id_hint),
+                "authenticated_tenant_id": str(user.tenant_id),
+            },
+        )
+
     requested = list(dict.fromkeys(body.related_alert_ids))
     requested_str = [str(a) for a in requested]
 
@@ -2103,7 +2904,11 @@ async def create_case_from_correlation(
         ).fetchall()
     except Exception as exc:
         await db.rollback()
-        logger.exception("Database error in cases.from_correlation")
+        logger.exception(
+            "Database error in cases.from_correlation",
+            error_type=type(exc).__name__,
+            error_detail=str(exc).replace("\r", " ").replace("\n", " ")[:500],
+        )
         raise HTTPException(status_code=503, detail="Database error") from exc
 
     found = {row.id for row in rows}
@@ -2128,21 +2933,79 @@ async def create_case_from_correlation(
     now = datetime.now(UTC)
 
     try:
-        existing = (
-            await db.execute(
-                text(
-                    """
-                    SELECT * FROM aisoc_cases
-                     WHERE tenant_id = :tenant_id
-                       AND created_by = 'correlation-engine'
-                       AND status NOT IN ('resolved', 'closed')
-                       AND tags->>'campaign_key' = :campaign_key
-                     ORDER BY opened_at ASC
-                     LIMIT 1
-                    """
-                ).bindparams(tenant_id=user.tenant_id, campaign_key=body.campaign_key)
-            )
-        ).fetchone()
+        if body.target_case_id is not None:
+            existing = (
+                await db.execute(
+                    text(
+                        """
+                        SELECT * FROM aisoc_cases
+                         WHERE tenant_id = :tenant_id
+                           AND id = :target_case_id
+                           AND created_by = 'correlation-engine'
+                           AND status NOT IN ('resolved', 'closed')
+                           AND merge_state = 'active'
+                           AND merged_into_case_id IS NULL
+                         FOR UPDATE
+                        """
+                    ).bindparams(
+                        tenant_id=user.tenant_id,
+                        target_case_id=body.target_case_id,
+                    )
+                )
+            ).fetchone()
+            if existing is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "target_case_unavailable",
+                        "reason": "target is missing, foreign, closed, resolved, or merged",
+                        "target_case_id": str(body.target_case_id),
+                    },
+                )
+        else:
+            existing = (
+                await db.execute(
+                    text(
+                        """
+                        SELECT * FROM aisoc_cases
+                         WHERE tenant_id = :tenant_id
+                           AND created_by = 'correlation-engine'
+                           AND status NOT IN ('resolved', 'closed')
+                           AND merge_state = 'active'
+                           AND merged_into_case_id IS NULL
+                           AND tags->>'campaign_key' = :campaign_key
+                         ORDER BY opened_at ASC
+                         LIMIT 1
+                         FOR UPDATE
+                        """
+                    ).bindparams(tenant_id=user.tenant_id, campaign_key=body.campaign_key)
+                )
+            ).fetchone()
+
+            if existing is None:
+                fallback_prefix = body.campaign_key.split("|lineage:", 1)[0]
+                if "|" in fallback_prefix:
+                    existing = (
+                        await db.execute(
+                            text(
+                                """
+                                SELECT * FROM aisoc_cases
+                                 WHERE tenant_id = :tenant_id
+                                   AND created_by = 'correlation-engine'
+                                   AND status NOT IN ('resolved', 'closed')
+                                   AND merge_state = 'active'
+                                   AND merged_into_case_id IS NULL
+                                   AND tags->>'campaign_key' LIKE :campaign_prefix
+                                 ORDER BY opened_at ASC
+                                 LIMIT 1
+                                 FOR UPDATE
+                                """
+                            ).bindparams(
+                                tenant_id=user.tenant_id,
+                                campaign_prefix=f"{fallback_prefix}%",
+                            )
+                        )
+                    ).fetchone()
 
         # An alert that already belongs to a *different* case can never be
         # claimed: the claim UPDATE below only accepts ``case_id IS NULL`` or the
@@ -2176,6 +3039,49 @@ async def create_case_from_correlation(
                 if severity_rank.get(body.severity, 2) > severity_rank.get(current_severity, 2)
                 else current_severity
             )
+            projection = (await db.execute(
+                text(
+                    """
+                    SELECT
+                        (SELECT count(*)
+                           FROM correlation_observations o
+                          WHERE o.tenant_id = :tenant_id
+                            AND EXISTS (
+                                SELECT 1 FROM alerts a
+                                 WHERE a.tenant_id = :tenant_id
+                                   AND a.id = ANY(o.alert_ids)
+                                   AND a.case_id = :case_id
+                            )) AS observation_count,
+                        (SELECT count(*)
+                           FROM alerts
+                          WHERE tenant_id = :tenant_id
+                            AND case_id = :case_id
+                            AND funnel_stage IS DISTINCT FROM 'deduplicated'
+                            AND canonical_alert_id IS NULL) AS alert_count
+                    """
+                ).bindparams(
+                    tenant_id=user.tenant_id,
+                    case_id=existing.id,
+                )
+            )).fetchone()
+            observation_count = int(projection.observation_count)
+            alert_count = int(projection.alert_count)
+            refreshed_description = refresh_case_projection_description(
+                body.description or existing.description,
+                observation_count=observation_count,
+                alert_count=alert_count,
+            )
+            refreshed_tags = {
+                "observation_count": observation_count,
+                "correlation_score": max(
+                    int((existing.tags or {}).get("correlation_score") or 0)
+                    if isinstance(existing.tags, dict)
+                    else 0,
+                    body.score,
+                ),
+                "normalizer_version": body.normalizer_version,
+                "entity_matches": [m.model_dump() for m in body.entity_matches][:50],
+            }
             row = (
                 await db.execute(
                     text(
@@ -2185,6 +3091,8 @@ async def create_case_from_correlation(
                                  SELECT DISTINCT unnest(alert_ids || CAST(:new_ids AS UUID[]))
                                ),
                                severity = :severity,
+                               description = :description,
+                               tags = COALESCE(tags, '{}'::jsonb) || CAST(:new_tags AS JSONB),
                                mitre_techniques = (
                                  SELECT COALESCE(jsonb_agg(DISTINCT v), '[]'::jsonb)
                                    FROM jsonb_array_elements_text(
@@ -2200,6 +3108,8 @@ async def create_case_from_correlation(
                         tenant_id=user.tenant_id,
                         new_ids=eligible_ids,
                         severity=severity,
+                        description=refreshed_description,
+                        new_tags=_json.dumps(refreshed_tags),
                         mitre=_json.dumps(body.mitre_techniques),
                         now=now,
                     )
@@ -2265,6 +3175,7 @@ async def create_case_from_correlation(
                     """
                     UPDATE alerts
                        SET case_id = :case_id,
+                           attached_via = :attached_via,
                            funnel_stage = CASE
                                WHEN funnel_stage IN ('jira_pushed', 'ready_for_jira') THEN funnel_stage
                                ELSE 'cased'
@@ -2289,6 +3200,7 @@ async def create_case_from_correlation(
                     """
                 ).bindparams(
                     case_id=case_id,
+                    attached_via=body.attachment_source,
                     tenant_id=user.tenant_id,
                     ids=eligible_ids,
                     now=now,
@@ -2328,12 +3240,17 @@ async def create_case_from_correlation(
             )
 
         await db.commit()
+        clear_case_totals_cache(user.tenant_id)
     except HTTPException:
         await db.rollback()
         raise
     except Exception as exc:
         await db.rollback()
-        logger.exception("Database error in cases.from_correlation")
+        logger.exception(
+            "Database error in cases.from_correlation error_type=%s error_detail=%s",
+            type(exc).__name__,
+            str(exc).replace("\r", " ").replace("\n", " ")[:500],
+        )
         raise HTTPException(status_code=503, detail="Database error") from exc
 
     # Timeline entry is best-effort and must not fail the create (the case is
@@ -2388,16 +3305,17 @@ async def get_case(case_id: str, db: DBSession, user: AuthUser) -> CaseResponse:
     if live_mitre:
         case.mitre_techniques = live_mitre
 
-    # Count actual alerts (canonical + deduplicated) that belong to this case
-    actual_alert_count = await db.execute(
-        text("""
-            SELECT COUNT(*) as count
-            FROM alerts
-            WHERE tenant_id = :tenant_id AND case_id = :case_id
-        """).bindparams(tenant_id=user.tenant_id, case_id=case.id)
+    case.alert_count, case.occurrence_count = await _live_case_alert_counts(
+        db, user.tenant_id, case.id
     )
-    count_row = actual_alert_count.fetchone()
-    case.alert_count = int(count_row.count) if count_row else 0
+    case.entity_rollup = [
+        CaseEntityRollup(**item)
+        for item in await load_case_entity_rollup(
+            db,
+            tenant_id=user.tenant_id,
+            case_id=case.id,
+        )
+    ]
 
     return case
 
@@ -2469,6 +3387,7 @@ async def update_case(case_id: str, body: UpdateCaseRequest, db: DBSession, user
         if row is None:
             raise HTTPException(status_code=404, detail="Case not found.")
         await db.commit()
+        clear_case_totals_cache(user.tenant_id)
     except Exception as exc:
         await db.rollback()
         logger.exception("Database error in cases endpoint")
@@ -3127,10 +4046,8 @@ async def _case_evidence(
     case is dropped — otherwise a stale entry would drag another case's alerts
     into this graph and make the evidence look like something it is not.
 
-    NOTE: Deduplicated alerts (funnel_stage='deduplicated') ARE included in the
-    evidence set. They are case members in the database and part of the full
-    evidence picture (though they are soft-collapsed duplicates, they still
-    contribute to the timeline and entity graph).
+    NOTE: Deduplicated alert rows are hidden occurrences of a canonical winner;
+    they are not Case members and do not contribute independent Case evidence.
     """
 
     row = (
@@ -3164,26 +4081,19 @@ async def _case_evidence(
         if member.case_id is None and str(member.id) in cached_ids:
             alert_ids.add(str(member.id))
 
-    # Third source: soft-dedup **losers**. The correlation engine only links the
-    # canonical winner to the case and marks the losers `deduplicated_into:<winner>`
-    # in their tags, never `case_id`. Without this join the campaign reads as 9
-    # alerts in the graph while the narrative that opened the case describes 114
-    # — the modal then rebuilds a graph that cannot explain its own header. A
-    # loser is evidence for this case only through a winner that is already in
-    # the set, so the join is anchored on ``alert_ids`` rather than on tags alone.
-    if alert_ids:
-        losers = (
-            await db.execute(
-                text(
-                    "SELECT a.id FROM alerts a "
-                    "CROSS JOIN unnest(CAST(:winners AS text[])) AS w(winner) "
-                    "WHERE a.tenant_id = :tenant_id "
-                    "  AND a.funnel_stage = 'deduplicated' "
-                    "  AND a.tags @> to_jsonb(ARRAY['deduplicated_into:' || w.winner])"
-                ).bindparams(tenant_id=tenant_id, winners=sorted(alert_ids))
-            )
-        ).all()
-        alert_ids |= {str(member.id) for member in losers}
+    witness_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT alert_id
+                  FROM case_dedup_witnesses
+                 WHERE tenant_id = :tenant_id
+                   AND case_id = :id
+                """
+            ).bindparams(id=cid, tenant_id=tenant_id)
+        )
+    ).all()
+    alert_ids |= {str(member.alert_id) for member in witness_rows}
 
     return row, sorted(alert_ids)
 
@@ -3254,6 +4164,27 @@ async def case_correlation(
 
     cid = await _resolve_case_id(case_id, db, user.tenant_id)
     row, evidence_ids = await _case_evidence(db, cid, user.tenant_id)
+    scoped_member_ids = (
+        await db.execute(
+            text(
+                "SELECT alert_id FROM case_observation_members "
+                "WHERE tenant_id = :tenant_id AND case_id = :case_id "
+                "ORDER BY alert_id"
+            ).bindparams(tenant_id=user.tenant_id, case_id=cid)
+        )
+    ).all()
+    witness_ids = (
+        await db.execute(
+            text(
+                "SELECT alert_id FROM case_dedup_witnesses "
+                "WHERE tenant_id = :tenant_id AND case_id = :case_id "
+                "ORDER BY alert_id"
+            ).bindparams(tenant_id=user.tenant_id, case_id=cid)
+        )
+    ).all()
+    scoped_ids = {str(member.alert_id) for member in scoped_member_ids}
+    scoped_ids |= {str(member.alert_id) for member in witness_ids}
+    evidence_ids = sorted(scoped_ids if scoped_ids else set(evidence_ids))
 
     stored_excluded, stored_filters = await _load_case_scope(db, cid, user.tenant_id)
     transient_excluded, transient_filters = _parse_scope_request(exclude, flt)
@@ -3275,7 +4206,10 @@ async def case_correlation(
         db, user.tenant_id, evidence_ids, excluded_ids=excluded, filters=parsed
     )
     payload = await discovery.describe_alert_set(
-        user.tenant_id, scoped.kept_ids, observation_mode=_observation_mode(observations)
+        user.tenant_id,
+        scoped.kept_ids,
+        case_id=str(cid),
+        observation_mode=_observation_mode(observations),
     )
     if payload is None:
         payload = _empty_component({"severity": row.severity}, scoped.kept_ids)
@@ -3286,8 +4220,9 @@ async def case_correlation(
             alert_rows = (
                 await db.execute(
                     text("""
-                        SELECT id, created_at, event_time, severity, title,
-                               llm_payload, mitre_techniques, funnel_stage
+                        SELECT id, created_at, event_time, severity, title, rule_name,
+                               llm_payload, mitre_techniques, funnel_stage,
+                               canonical_alert_id
                         FROM alerts
                         WHERE tenant_id = :tenant_id
                           AND id::text = ANY(:ids)
@@ -3304,13 +4239,24 @@ async def case_correlation(
                 timeline.append({
                     "alert_id": str(alert_row.id),
                     "observation_key": None,
-                    "title": alert_row.title,
-                    "payload_title": payload_rule_title(alert_row.llm_payload, alert_row.title),
+                    "title": alert_row.rule_name or alert_row.title,
+                    "rule_name": alert_row.rule_name,
+                    "search_name": alert_row.rule_name or alert_row.title,
+                    "payload_title": payload_rule_title(
+                        alert_row.llm_payload,
+                        alert_row.rule_name or alert_row.title,
+                    ),
                     "severity": alert_row.severity,
                     "time": alert_row.event_time or alert_row.created_at,
                     "techniques": list(alert_row.mitre_techniques or []),
                     "funnel_stage": alert_row.funnel_stage,
                     "deduplicated": alert_row.funnel_stage == "deduplicated",
+                    "is_witness": alert_row.funnel_stage == "deduplicated",
+                    "canonical_alert_id": (
+                        str(alert_row.canonical_alert_id)
+                        if alert_row.canonical_alert_id is not None
+                        else None
+                    ),
                 })
             payload["timeline"] = timeline
 

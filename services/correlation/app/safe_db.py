@@ -1,195 +1,172 @@
-"""Safe database operation wrappers with resilience and error recovery.
+"""Small database helpers for the correlation service.
 
-Wraps all asyncpg pool operations to handle connection pool exhaustion,
-socket errors, and unexpected disconnections gracefully.
+The engine is single-threaded and uses one small asyncpg pool (see ``app.db``).
+Queries run one at a time through ``async with pool.acquire()``. Only
+connection-level errors are retried, once; SQL errors and timeouts are raised
+as ``SafeDbUnavailableError`` immediately so bugs are not hidden.
 """
 
 from __future__ import annotations
 
 import asyncio
-from typing import Any, TypeVar, Callable, Awaitable
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Awaitable, Callable, TypeVar
 
 import asyncpg
 import structlog
+
+from app.core.config import settings
 
 logger = structlog.get_logger()
 
 T = TypeVar("T")
 
-# Common socket/connection errors that may indicate pool exhaustion
-_TRANSIENT_ERRORS = (
-    asyncpg.PostgresError,
+# Errors that mean "the connection is unusable", not "the SQL is wrong".
+_CONNECTION_ERRORS = (
+    asyncpg.PostgresConnectionError,
+    asyncpg.InterfaceError,
     ConnectionError,
-    TimeoutError,
-    asyncio.TimeoutError,
     OSError,
 )
 
 
-async def safe_acquire_and_run(
-    pool: asyncpg.Pool | asyncpg.Connection,
-    operation: Callable[[asyncpg.Connection], Awaitable[T]],
-    operation_name: str,
-    max_retries: int = 3,
-    backoff_ms: int = 200,
-) -> T | None:
-    """Safely run an operation against an asyncpg pool or a direct connection.
+class SafeDbUnavailableError(RuntimeError):
+    """A database operation could not complete because the connection failed."""
 
-    Direct connections cannot be retried — the same broken connection won't
-    heal on a second attempt — so they execute once with no acquire/release.
+    def __init__(self, operation_name: str, detail: str) -> None:
+        sanitized = str(detail).replace("\r", " ").replace("\n", " ")[:200]
+        super().__init__(
+            f"database operation '{operation_name}' unavailable: {sanitized}"
+        )
+        self.operation_name = operation_name
+        self.detail = sanitized
+
+
+def _short(exc: BaseException) -> str:
+    return str(exc).replace("\r", " ").replace("\n", " ")[:200]
+
+
+@asynccontextmanager
+async def _connection(pool: Any) -> AsyncIterator[Any]:
+    """Yield a connection from the pool, or the given connection directly.
+
+    If the task is cancelled while a query runs, the connection is terminated
+    so the pool does not reuse a half-cancelled connection.
     """
-    is_pool = hasattr(pool, "acquire") and hasattr(pool, "release")
-
-    if not is_pool:
-        # Direct connection: one attempt only, no acquire/release cycle.
+    if not hasattr(pool, "acquire"):
+        yield pool
+        return
+    async with pool.acquire() as conn:
         try:
-            return await operation(pool)
-        except Exception as exc:
-            logger.warning(
-                "safe_db.operation_failed",
+            yield conn
+        except asyncio.CancelledError:
+            terminate = getattr(conn, "terminate", None)
+            if callable(terminate):
+                terminate()
+            raise
+
+
+async def _run(
+    operation_name: str,
+    operation: Callable[[], Awaitable[T]],
+) -> T:
+    async def attempt() -> T:
+        try:
+            async with asyncio.timeout(settings.db_acquire_timeout_seconds):
+                return await operation()
+        except TimeoutError as exc:
+            logger.error("db.timeout", operation=operation_name)
+            raise SafeDbUnavailableError(
+                operation_name, f"timed out after {settings.db_acquire_timeout_seconds}s"
+            ) from exc
+
+    try:
+        return await attempt()
+    except _CONNECTION_ERRORS as first_error:
+        logger.warning(
+            "db.connection_retry",
+            operation=operation_name,
+            error_type=type(first_error).__name__,
+            error=_short(first_error),
+        )
+        await asyncio.sleep(0.5)
+        try:
+            return await attempt()
+        except _CONNECTION_ERRORS as exc:
+            logger.error(
+                "db.unavailable",
                 operation=operation_name,
                 error_type=type(exc).__name__,
-                error=str(exc)[:200],
+                error=_short(exc),
             )
-            return None
-
-    for attempt in range(1, max_retries + 1):
-        conn = None
-        try:
-            conn = await asyncio.wait_for(pool.acquire(), timeout=30.0)
-            return await operation(conn)
-        except asyncio.TimeoutError:
-            logger.warning(
-                "safe_db.pool_acquire_timeout",
-                operation=operation_name,
-                attempt=attempt,
-                max_retries=max_retries,
-            )
-            if attempt >= max_retries:
-                logger.error(
-                    "safe_db.pool_acquire_exhausted",
-                    operation=operation_name,
-                    after_attempts=attempt,
-                )
-                return None
-            await asyncio.sleep(backoff_ms / 1000.0)
-            backoff_ms = min(backoff_ms * 2, 2000)
-        except Exception as exc:
-            logger.warning(
-                "safe_db.operation_failed",
-                operation=operation_name,
-                attempt=attempt,
-                max_retries=max_retries,
-                error_type=type(exc).__name__,
-                error=str(exc)[:200],
-            )
-            if attempt >= max_retries:
-                logger.error(
-                    "safe_db.operation_exhausted",
-                    operation=operation_name,
-                    after_attempts=attempt,
-                    final_error=str(exc)[:100],
-                )
-                return None
-            if isinstance(exc, _TRANSIENT_ERRORS):
-                await asyncio.sleep(backoff_ms / 1000.0)
-                backoff_ms = min(backoff_ms * 2, 2000)
-            else:
-                logger.error(
-                    "safe_db.operation_permanent_error",
-                    operation=operation_name,
-                    error_type=type(exc).__name__,
-                )
-                return None
-        finally:
-            if conn is not None:
-                try:
-                    await pool.release(conn)
-                except Exception as rel_exc:
-                    logger.warning(
-                        "safe_db.connection_release_failed",
-                        operation=operation_name,
-                        error=str(rel_exc)[:100],
-                    )
+            raise SafeDbUnavailableError(operation_name, _short(exc)) from exc
 
 
 async def safe_fetch(
-    pool: asyncpg.Pool,
+    pool: Any,
     query: str,
     *args: Any,
     operation_name: str = "fetch",
 ) -> list[Any]:
-    """Safely fetch rows from the database.
-    
-    Returns:
-        List of rows, or empty list if operation fails
-    """
-    async def _fetch(conn: asyncpg.Connection) -> list[Any]:
-        return await conn.fetch(query, *args)
-    
-    result = await safe_acquire_and_run(pool, _fetch, operation_name)
-    return result or []
+    """Fetch rows from the database."""
+
+    async def _fetch() -> list[Any]:
+        async with _connection(pool) as conn:
+            return list(await conn.fetch(query, *args))
+
+    return await _run(operation_name, _fetch)
 
 
 async def safe_execute(
-    pool: asyncpg.Pool,
+    pool: Any,
     query: str,
     *args: Any,
     operation_name: str = "execute",
 ) -> bool:
-    """Safely execute a query (INSERT/UPDATE/DELETE).
-    
-    Returns:
-        True if operation succeeded, False otherwise
-    """
-    async def _execute(conn: asyncpg.Connection) -> bool:
-        await conn.execute(query, *args)
-        return True
-    
-    result = await safe_acquire_and_run(pool, _execute, operation_name)
-    return bool(result)
+    """Execute one statement."""
+
+    async def _execute() -> None:
+        async with _connection(pool) as conn:
+            await conn.execute(query, *args)
+
+    await _run(operation_name, _execute)
+    return True
 
 
 async def safe_executemany(
-    pool: asyncpg.Pool,
+    pool: Any,
     query: str,
     args_list: list[Any],
     operation_name: str = "executemany",
 ) -> bool:
-    """Safely execute multiple queries in a batch.
-    
-    Returns:
-        True if operation succeeded, False otherwise
-    """
-    async def _executemany(conn: asyncpg.Connection) -> bool:
-        await conn.executemany(query, args_list)
-        return True
-    
-    result = await safe_acquire_and_run(pool, _executemany, operation_name)
-    return bool(result)
+    """Execute one statement for many parameter sets."""
+
+    async def _executemany() -> None:
+        async with _connection(pool) as conn:
+            await conn.executemany(query, args_list)
+
+    await _run(operation_name, _executemany)
+    return True
 
 
 async def safe_transaction(
-    pool: asyncpg.Pool,
-    operation: Callable[[asyncpg.Connection], Awaitable[None]],
+    pool: Any,
+    operation: Callable[[Any], Awaitable[None]],
     operation_name: str = "transaction",
 ) -> bool:
-    """Safely run an operation within a transaction.
-    
-    Returns:
-        True if operation succeeded, False otherwise
-    """
-    async def _transaction(conn: asyncpg.Connection) -> bool:
-        async with conn.transaction():
-            await operation(conn)
-        return True
-    
-    result = await safe_acquire_and_run(pool, _transaction, operation_name)
-    return bool(result)
+    """Run an operation inside one transaction."""
+
+    async def _transaction() -> None:
+        async with _connection(pool) as conn:
+            async with conn.transaction():
+                await operation(conn)
+
+    await _run(operation_name, _transaction)
+    return True
 
 
 __all__ = [
-    "safe_acquire_and_run",
+    "SafeDbUnavailableError",
     "safe_fetch",
     "safe_execute",
     "safe_executemany",

@@ -23,7 +23,7 @@
  *     views) and would deserve its own controller.
  */
 
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import useSWR from 'swr';
 import toast from 'react-hot-toast';
 import { clsx } from 'clsx';
@@ -85,7 +85,13 @@ export function SavedViewsBar<TFilters extends object>({
   // Track which preset is currently "active" so the chip can light up. We
   // identify by id rather than deep-comparing filters (which would be
   // brittle once columns join the picture).
-  const [activeViewId, setActiveViewId] = useState<string | null>(null);
+  const activeStorageKey = `aisoc:saved-view-active:${viewType}`;
+  const noActiveView = '__none__';
+  const [activeViewId, setActiveViewId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const stored = window.sessionStorage.getItem(activeStorageKey);
+    return stored && stored !== noActiveView ? stored : null;
+  });
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [isSaveDialogOpen, setSaveDialogOpen] = useState(false);
   const [renamingViewId, setRenamingViewId] = useState<string | null>(null);
@@ -94,26 +100,75 @@ export function SavedViewsBar<TFilters extends object>({
   // a useEffect dependency on ``views`` because we only ever want to fire
   // once per mount; subsequent SWR revalidations shouldn't re-clobber the
   // analyst's current filters.
-  const [defaultApplied, setDefaultApplied] = useState(false);
-  if (!defaultApplied && !isLoading && views.length > 0) {
-    const def = views.find((v) => v.is_default);
+  const defaultAppliedRef = useRef(false);
+  useEffect(() => {
+    if (defaultAppliedRef.current || isLoading) return;
+    defaultAppliedRef.current = true;
+
+    if (typeof window === 'undefined') return;
+    const stored = window.sessionStorage.getItem(activeStorageKey);
+    if (stored && stored !== noActiveView) {
+      const storedView = views.find((view) => view.id === stored);
+      if (storedView) {
+        setActiveViewId(storedView.id);
+        onApply(storedView.filters as TFilters);
+        onDefaultLoaded?.(storedView);
+      } else {
+        window.sessionStorage.removeItem(activeStorageKey);
+        setActiveViewId(null);
+      }
+      return;
+    }
+    if (stored === noActiveView) return;
+
+    const def = views.find((view) => view.is_default);
     if (def) {
-      setDefaultApplied(true);
+      window.sessionStorage.setItem(activeStorageKey, def.id);
       setActiveViewId(def.id);
       onApply(def.filters as TFilters);
       onDefaultLoaded?.(def);
-    } else {
-      setDefaultApplied(true);
     }
-  }
+  }, [activeStorageKey, isLoading, onApply, onDefaultLoaded, views]);
+
+  const setStoredActiveView = useCallback(
+    (viewId: string | null) => {
+      if (typeof window === 'undefined') return;
+      if (viewId) {
+        window.sessionStorage.setItem(activeStorageKey, viewId);
+      } else {
+        window.sessionStorage.setItem(activeStorageKey, noActiveView);
+      }
+    },
+    [activeStorageKey, noActiveView],
+  );
 
   const apply = useCallback(
     (view: SavedView) => {
+      if (activeViewId === view.id) {
+        setActiveViewId(null);
+        setStoredActiveView(null);
+        setOpenMenuId(null);
+        onApply({} as TFilters);
+        toast.success(`Cleared saved view "${view.name}"`);
+        return;
+      }
       setActiveViewId(view.id);
+      setStoredActiveView(view.id);
       setOpenMenuId(null);
       onApply(view.filters as TFilters);
     },
-    [onApply],
+    [activeViewId, noActiveView, onApply, setStoredActiveView],
+  );
+
+  const clearActiveView = useCallback(
+    (view: SavedView) => {
+      setActiveViewId(null);
+      setStoredActiveView(null);
+      setOpenMenuId(null);
+      onApply({} as TFilters);
+      toast.success(`Cleared saved view "${view.name}"`);
+    },
+    [onApply, setStoredActiveView],
   );
 
   const handleCreate = useCallback(
@@ -127,6 +182,7 @@ export function SavedViewsBar<TFilters extends object>({
         });
         await mutate();
         setActiveViewId(created.id);
+        setStoredActiveView(created.id);
         toast.success(`Saved view "${created.name}"`);
         setSaveDialogOpen(false);
       } catch (err) {
@@ -139,7 +195,7 @@ export function SavedViewsBar<TFilters extends object>({
         toast.error(message);
       }
     },
-    [filters, mutate, viewType],
+    [filters, mutate, setStoredActiveView, viewType],
   );
 
   const handleRename = useCallback(
@@ -185,13 +241,14 @@ export function SavedViewsBar<TFilters extends object>({
         });
         await mutate();
         setActiveViewId(view.id);
+        setStoredActiveView(view.id);
         toast.success(`Updated "${view.name}"`);
         setOpenMenuId(null);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : 'Update failed');
       }
     },
-    [filters, mutate],
+    [filters, mutate, setStoredActiveView],
   );
 
   const handleDelete = useCallback(
@@ -201,14 +258,17 @@ export function SavedViewsBar<TFilters extends object>({
       try {
         await savedViewsApi.delete(view.id);
         await mutate();
-        if (activeViewId === view.id) setActiveViewId(null);
+        if (activeViewId === view.id) {
+          setActiveViewId(null);
+          setStoredActiveView(null);
+        }
         setOpenMenuId(null);
         toast.success(`Deleted "${view.name}"`);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : 'Delete failed');
       }
     },
-    [activeViewId, mutate],
+    [activeViewId, mutate, setStoredActiveView],
   );
 
   return (
@@ -290,6 +350,11 @@ export function SavedViewsBar<TFilters extends object>({
               <MenuItem onClick={() => handleSetDefault(view)}>
                 {view.is_default ? 'Clear default' : 'Set as default'}
               </MenuItem>
+              {activeViewId === view.id && (
+                <MenuItem onClick={() => clearActiveView(view)}>
+                  Clear applied view
+                </MenuItem>
+              )}
               <MenuItem
                 onClick={() => {
                   setRenamingViewId(view.id);

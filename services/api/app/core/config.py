@@ -482,6 +482,7 @@ class Settings(BaseSettings):
     # AISOC_INTERNAL_TOKEN to authorize internal push fan-out.
     REALTIME_BASE_URL: str = "http://realtime:8086"
     REALTIME_INTERNAL_TOKEN: str = ""
+    AISOC_INTERNAL_TOKEN: str = ""
 
     # SAML/OIDC session token signing secret. Consumed by ``app/auth/saml.py``
     # and ``app/auth/oidc.py`` to mint AiSOC session JWTs after an external
@@ -623,6 +624,8 @@ class Settings(BaseSettings):
     # 5-minute poll cadence documented in services/connectors.
     AISOC_PIPELINE_STALE_WARN_SECONDS: int = 600  # 10 minutes
     AISOC_PIPELINE_STALE_DOWN_SECONDS: int = 1800  # 30 minutes
+    AISOC_CORRELATION_HEARTBEAT_STALE_SECONDS: int = 300
+    AISOC_CORRELATION_CLAIM_TTL_MINUTES: int = 15
 
     # ------------------------------------------------------------------
     # Air-gapped operating mode (Tier 3.1 — air-gapped certification).

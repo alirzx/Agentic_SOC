@@ -214,7 +214,7 @@ You don't need a plan for bug fixes, small features, or docs.
 - Location: `docs/plans/<short-slug>.md` (create the directory if it doesn't
   yet exist).
 - Filename: lowercase, hyphenated, descriptive — e.g.
-  `docs/plans/auto-triage-confidence-rework.md`.
+  the [agent architecture documentation](../../architecture/agents.md).
 - Required sections:
   - **Context** — what problem this solves and why now.
   - **Goals / Non-goals** — explicit list of each.

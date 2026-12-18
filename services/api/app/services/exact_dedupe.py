@@ -6,7 +6,7 @@ soft-dedup remains compatible, while exact case merge/delete mutations require
 
 CASE KIND (not creation): merges/deletes duplicate cases; it never opened one.
 Case merge/delete stays retired. Alert soft-dedup remains, and the correlation
-engine treats dedup losers as evidence, never as case members.
+engine keeps dedup losers as hidden occurrences of canonical winners, never as case members or independent evidence.
 
 Collapse repeated logical alerts and cases within a tenant.
 
@@ -29,6 +29,7 @@ import json
 import os
 import re
 import uuid
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import text
@@ -73,6 +74,16 @@ def _dedup_flags() -> tuple[bool, bool, int]:
         return v2, shadow, max(1, window)
     except Exception:  # noqa: BLE001 — tests without settings
         return True, False, _DEFAULT_WINDOW_SECONDS
+
+
+def should_delete_fragmented_case(canonical_member_count: int) -> bool:
+    """Retired: exact dedupe never deletes or empties a Case.
+
+    Case lifecycle belongs to `services/correlation`; a Case with fewer than two
+    canonical members is flagged for review, never removed.
+    """
+    del canonical_member_count
+    return False
 
 
 def normalize_case_description(description: str | None, *, created_by: str | None) -> str:
@@ -164,6 +175,96 @@ def pick_canonical_case(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return sorted(rows, key=sort_key)[0]
 
 
+def _event_sort_timestamp(value: Any) -> float:
+    if value is None:
+        return 0.0
+    if hasattr(value, "timestamp"):
+        try:
+            return float(value.timestamp())
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return float(parsed.timestamp())
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _resolve_canonical_root_from_map(
+    alert_id: uuid.UUID,
+    pointers: dict[uuid.UUID, uuid.UUID | None],
+) -> tuple[uuid.UUID | None, int, int]:
+    """Resolve one in-memory canonical chain for deterministic unit testing."""
+    current = alert_id
+    visited: set[uuid.UUID] = set()
+    hops = 0
+
+    for _ in range(64):
+        if current in visited:
+            raise RuntimeError("canonical alert pointer cycle detected")
+        visited.add(current)
+
+        if current not in pointers:
+            if hops:
+                return None, 0, 1
+            return current, 0, 0
+
+        pointer = pointers[current]
+        if pointer is None:
+            return current, hops, 0
+
+        hops += 1
+        current = pointer
+
+    raise RuntimeError("canonical alert pointer chain exceeded maximum depth")
+
+
+async def _resolve_canonical_root(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    alert_id: uuid.UUID,
+) -> tuple[uuid.UUID | None, int, int]:
+    """Resolve a live canonical pointer chain and report nested/dangling results."""
+    current = alert_id
+    visited: set[uuid.UUID] = set()
+    hops = 0
+
+    for _ in range(64):
+        if current in visited:
+            raise RuntimeError("canonical alert pointer cycle detected")
+        visited.add(current)
+
+        row = (
+            await db.execute(
+                text(
+                    """
+                    SELECT id, canonical_alert_id
+                      FROM alerts
+                     WHERE tenant_id = :tid AND id = :id
+                    """
+                ).bindparams(tid=tenant_id, id=current)
+            )
+        ).mappings().first()
+
+        if not row:
+            return None, 0, 1
+
+        pointer = row.get("canonical_alert_id")
+        if pointer is None:
+            return current, hops, 0
+
+        hops += 1
+        current = pointer if isinstance(pointer, uuid.UUID) else uuid.UUID(str(pointer))
+
+    raise RuntimeError("canonical alert pointer chain exceeded maximum depth")
+
+
 def pick_canonical_alert(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Prefer cased / further-along funnel stage, then oldest created_at."""
     stage_rank = {
@@ -180,8 +281,8 @@ def pick_canonical_alert(rows: list[dict[str, Any]]) -> dict[str, Any]:
     def sort_key(row: dict[str, Any]) -> tuple:
         has_case = 1 if row.get("case_id") else 0
         stage = stage_rank.get(str(row.get("funnel_stage") or "ingested"), 1)
-        created = row.get("created_at")
-        return (-has_case, -stage, created or 0)
+        created = row.get("created_at") or row.get("event_time")
+        return (-has_case, -stage, _event_sort_timestamp(created))
 
     return sorted(rows, key=sort_key)[0]
 
@@ -194,102 +295,145 @@ async def _mark_alerts_deduplicated(
     canonical_id: uuid.UUID,
     preserve_case_membership: bool = True,
     logical_key: str | None = None,
+    case_id: uuid.UUID | str | None = None,
 ) -> None:
-    """Soft-collapse losers while preserving linked Case membership.
+    """Convert loser rows into hidden canonical occurrences.
 
-    V2 preserves case membership for every loser. Legacy mode distinguishes
-    cased losers (keep ``case_id``) from uncased losers (clear and remove from
-    their Case alert arrays defensively).
+    When ``case_id`` is given the losers are members of that Case: they stay
+    linked through ``alerts.case_id`` but leave ``aisoc_cases.alert_ids`` and
+    are attached to ``case_dedup_witnesses``.
     """
+    del preserve_case_membership
+    canonical_uuid = uuid.UUID(str(canonical_id))
+    loser_ids = list(dict.fromkeys(
+        uuid.UUID(str(loser_id))
+        for loser_id in loser_ids
+        if uuid.UUID(str(loser_id)) != canonical_uuid
+    ))
     if not loser_ids:
         return
+
+    if case_id is not None:
+        # Transaction-local opt-in for the membership guard trigger.
+        await db.execute(
+            text("SELECT set_config('aisoc.allow_case_dedupe','on',true)")
+        )
+
+    await db.execute(
+        text(
+            """
+            UPDATE alerts
+               SET canonical_alert_id = NULL,
+                   updated_at = now()
+             WHERE tenant_id = :tid AND id = :cid
+            """
+        ).bindparams(tid=tenant_id, cid=canonical_uuid)
+    )
+
     for i in range(0, len(loser_ids), _DELETE_CHUNK):
         chunk = loser_ids[i : i + _DELETE_CHUNK]
-        ids = [str(x) for x in chunk]
+        ids = [uuid.UUID(str(x)) for x in chunk]
 
-        if preserve_case_membership:
-            update_ids = ids
-            clear_case_ids: list[str] = []
-        else:
-            loser_case_check = await db.execute(
-                text(
-                    """
-                    SELECT id, case_id FROM alerts
-                     WHERE tenant_id = :tid
-                       AND id = ANY(CAST(:ids AS uuid[]))
-                    """
-                ).bindparams(tid=tenant_id, ids=ids)
+        await db.execute(
+            text(
+                """
+                UPDATE alerts
+                   SET canonical_alert_id = :cid,
+                       alert_dedup_key = COALESCE(:lkey, alert_dedup_key),
+                       updated_at = now()
+                 WHERE tenant_id = :tid
+                   AND canonical_alert_id = ANY(CAST(:ids AS uuid[]))
+                """
+            ).bindparams(
+                tid=tenant_id,
+                cid=canonical_uuid,
+                ids=ids,
+                lkey=logical_key,
             )
-            clear_case_ids = [
-                str(row["id"])
-                for row in loser_case_check.mappings().all()
-                if row["case_id"] is None
-            ]
-            update_ids = ids
-
-            if clear_case_ids and legacy_case_mutations_enabled():
-                await db.execute(
-                    text(
-                        """
-                        UPDATE aisoc_cases
-                           SET alert_ids = ARRAY(
-                                 SELECT x FROM unnest(alert_ids) AS t(x)
-                                  WHERE NOT (x = ANY(CAST(:ids AS uuid[])))
-                               ),
-                               updated_at = now()
-                         WHERE tenant_id = :tid
-                           AND alert_ids && CAST(:ids AS uuid[])
-                        """
-                    ).bindparams(tid=tenant_id, ids=clear_case_ids)
-                )
+        )
 
         extra = json.dumps(
             [
                 "deduplicated",
-                f"deduplicated_into:{canonical_id}",
+                f"canonical_alert:{canonical_uuid}",
+                f"deduplicated_into:{canonical_uuid}",
                 "occurrence_of_logical_alert",
             ]
         )
 
         await db.execute(
             text(
-                f"""
-                UPDATE alerts
+                """
+                                    UPDATE alerts
                    SET funnel_stage = 'deduplicated',
-                       {('case_id = NULL,' if clear_case_ids else '')}
+                       canonical_alert_id = :cid,
+                       alert_dedup_key = COALESCE(:lkey, alert_dedup_key),
                        tags = COALESCE(tags, '[]'::jsonb) || CAST(:extra AS jsonb),
                        updated_at = now()
                  WHERE tenant_id = :tid
                    AND id = ANY(CAST(:ids AS uuid[]))
-                   AND funnel_stage IS DISTINCT FROM 'deduplicated'
+                   AND canonical_alert_id IS NULL
                 """
             ).bindparams(
                 tid=tenant_id,
-                ids=clear_case_ids if clear_case_ids else update_ids,
+                cid=canonical_uuid,
+                ids=ids,
+                lkey=logical_key,
                 extra=extra,
             )
         )
 
-        if clear_case_ids:
-            cased_ids = [item for item in ids if item not in clear_case_ids]
-            if cased_ids:
-                await db.execute(
-                    text(
-                        """
-                        UPDATE alerts
-                           SET funnel_stage = 'deduplicated',
-                               tags = COALESCE(tags, '[]'::jsonb) || CAST(:extra AS jsonb),
-                               updated_at = now()
-                         WHERE tenant_id = :tid
-                           AND id = ANY(CAST(:ids AS uuid[]))
-                           AND funnel_stage IS DISTINCT FROM 'deduplicated'
-                        """
-                    ).bindparams(
-                        tid=tenant_id,
-                        ids=cased_ids,
-                        extra=extra,
+        if case_id is not None:
+            # Cased losers keep case_id but stop being members: attach them as
+            # witnesses of the Case and remove them from the cached alert_ids.
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO case_dedup_witnesses (
+                        tenant_id, case_id, alert_id, canonical_alert_id,
+                        observation_key, attached_by, source
                     )
-                )
+                    SELECT a.tenant_id,
+                           a.case_id,
+                           a.id,
+                           a.canonical_alert_id,
+                           (
+                               SELECT o.observation_key
+                                 FROM correlation_observations o
+                                WHERE o.tenant_id = a.tenant_id
+                                  AND a.id = ANY(o.alert_ids)
+                                ORDER BY o.observation_key
+                                LIMIT 1
+                           ),
+                           'remove-duplicates',
+                           'exact-dedupe'
+                      FROM alerts a
+                     WHERE a.tenant_id = :tid
+                       AND a.id = ANY(CAST(:ids AS uuid[]))
+                       AND a.case_id IS NOT NULL
+                       AND a.canonical_alert_id IS NOT NULL
+                    ON CONFLICT (tenant_id, case_id, alert_id) DO NOTHING
+                    """
+                ).bindparams(tid=tenant_id, ids=ids)
+            )
+            await db.execute(
+                text(
+                    """
+                    UPDATE aisoc_cases c
+                       SET alert_ids = ARRAY(
+                             SELECT x
+                               FROM unnest(COALESCE(c.alert_ids, '{}'::uuid[])) AS t(x)
+                              WHERE NOT (x = ANY(CAST(:ids AS uuid[])))
+                           ),
+                           updated_at = now()
+                     WHERE c.tenant_id = :tid
+                       AND c.alert_ids && CAST(:ids AS uuid[])
+                    """
+                ).bindparams(tid=tenant_id, ids=ids)
+            )
+
+        # The observation ledger keeps the loser ids: witnesses attach to it via
+        # case_dedup_witnesses. Case alert_ids never contained uncased losers.
         await db.execute(
             text(
                 """
@@ -298,7 +442,7 @@ async def _mark_alerts_deduplicated(
                        updated_at = now()
                  WHERE tenant_id = :tid AND id = :cid
                 """
-            ).bindparams(tid=tenant_id, cid=canonical_id, n=len(chunk))
+            ).bindparams(tid=tenant_id, cid=canonical_uuid, n=len(chunk))
         )
         # Migration 074 columns — best-effort.
         try:
@@ -313,7 +457,7 @@ async def _mark_alerts_deduplicated(
                        AND id = ANY(CAST(:ids AS uuid[]))
                     """
                 ).bindparams(
-                    tid=tenant_id, ids=ids, cid=canonical_id, lkey=logical_key
+                    tid=tenant_id, ids=ids, cid=canonical_uuid, lkey=logical_key
                 )
             )
             await db.execute(
@@ -324,7 +468,7 @@ async def _mark_alerts_deduplicated(
                            updated_at = now()
                      WHERE tenant_id = :tid AND id = :cid
                     """
-                ).bindparams(tid=tenant_id, cid=canonical_id, lkey=logical_key)
+                ).bindparams(tid=tenant_id, cid=canonical_uuid, lkey=logical_key)
             )
         except Exception:  # noqa: BLE001
             pass
@@ -352,7 +496,7 @@ async def _mark_alerts_deduplicated(
                     ).bindparams(
                         oid=uuid.uuid4(),
                         tid=tenant_id,
-                        cid=canonical_id,
+                        cid=canonical_uuid,
                         sid=loser_id,
                         meta=json.dumps(
                             {
@@ -378,19 +522,29 @@ def _group_alerts_for_dedupe(
         within_dedup_window,
     )
 
+    # Existing dedup witnesses never join a dedupe group. Cased alerts may be
+    # grouped, but only with alerts that belong to the same Case: dedup never
+    # collapses alerts across different Cases.
+    rows = [r for r in rows if not r.get("has_witness")]
+
+    def _scoped_key(row: dict[str, Any], key: str) -> str:
+        case_id = row.get("case_id")
+        return f"case:{case_id}|{key}" if case_id else key
+
     groups: dict[str, list[dict[str, Any]]] = {}
     if not v2:
         for r in rows:
-            groups.setdefault(alert_display_key(r), []).append(r)
+            groups.setdefault(_scoped_key(r, alert_display_key(r)), []).append(r)
         return groups
 
-    # V2: bucket by logical key, then only collapse members inside the window
-    # of the canonical (oldest) row — out-of-window stays independent.
+    # V2: bucket by (case scope + logical key), then only collapse members
+    # inside the window of the canonical (oldest) row — out-of-window stays
+    # independent.
     by_key: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         r = dict(r)
         r["_logical_key"] = alert_logical_key({**r, "tenant_id": r.get("tenant_id")})
-        by_key.setdefault(r["_logical_key"], []).append(r)
+        by_key.setdefault(_scoped_key(r, r["_logical_key"]), []).append(r)
 
     for key, members in by_key.items():
         if len(members) < 2:
@@ -398,7 +552,9 @@ def _group_alerts_for_dedupe(
             continue
         members_sorted = sorted(
             members,
-            key=lambda m: m.get("created_at") or m.get("event_time") or 0,
+            key=lambda m: _event_sort_timestamp(
+                m.get("created_at") or m.get("event_time")
+            ),
         )
         # Greedy window clusters from earliest.
         clusters: list[list[dict[str, Any]]] = []
@@ -426,7 +582,7 @@ async def dedupe_exact_alerts(
 ) -> dict[str, Any]:
     """Soft-collapse repeated logical alerts into the Deduplicated column.
 
-    V2 (default): entity-aware key + time window; preserves case membership.
+    V2 (default): entity-aware key + time window; preserves canonical winner ownership and occurrence metadata.
     Legacy: title|severity|rule|disposition display key.
     """
     v2, shadow, window_seconds = _dedup_flags()
@@ -438,10 +594,34 @@ async def dedupe_exact_alerts(
                        rule_id, rule_name, source_event_ids, affected_hosts,
                        affected_ips, affected_users, ai_summary, funnel_stage,
                        created_at, event_time, connector_type, llm_payload,
-                       raw_event, enrichment_data, iocs, mitre_tactics
+                       raw_event, enrichment_data, iocs, mitre_tactics,
+                       status, correlation_decision_reason,
+                       EXISTS (
+                           SELECT 1 FROM case_dedup_witnesses w
+                            WHERE w.tenant_id = alerts.tenant_id
+                              AND w.alert_id = alerts.id
+                       ) AS has_witness
                   FROM alerts
                  WHERE tenant_id = :tid
-                   AND COALESCE(funnel_stage, 'ingested') <> 'deduplicated'
+                   AND canonical_alert_id IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM case_dedup_witnesses w
+                        WHERE w.tenant_id = alerts.tenant_id
+                          AND w.alert_id = alerts.id
+                   )
+                   AND COALESCE(funnel_stage, 'ingested') NOT IN ('deduplicated', 'suppressed')
+                   AND (
+                         case_id IS NOT NULL
+                      OR (
+                           COALESCE(disposition, '') NOT IN
+                               ('false_positive', 'benign', 'benign_true_positive')
+                           AND NOT (COALESCE(tags, '[]'::jsonb) @> '["false_positive"]'::jsonb)
+                           AND NOT (
+                                 jsonb_typeof(COALESCE(tags, '{}'::jsonb)) = 'object'
+                             AND COALESCE((tags->>'false_positive')::boolean, false)
+                           )
+                      )
+                   )
                 """
             ).bindparams(tid=tenant_id)
         )
@@ -458,29 +638,11 @@ async def dedupe_exact_alerts(
         row_dicts, v2=v2, window_seconds=window_seconds
     )
 
-    # Same dedup_hash still merges (true Layer-1 twins) even across display keys.
-    hash_to_key: dict[str, str] = {}
-    merge_into: dict[str, str] = {}
-    for key, members in groups.items():
-        for m in members:
-            h = m.get("dedup_hash")
-            if not h or str(h).startswith("legacy_dup:"):
-                continue
-            hs = str(h)
-            if hs in hash_to_key and hash_to_key[hs] != key:
-                merge_into[key] = hash_to_key[hs]
-            else:
-                hash_to_key[hs] = key
-    if merge_into:
-        for src, dst in list(merge_into.items()):
-            while dst in merge_into:
-                dst = merge_into[dst]
-            if src == dst or src not in groups:
-                continue
-            groups.setdefault(dst, []).extend(groups.pop(src))
-
     collapsed: list[str] = []
     kept: list[str] = []
+    case_witnesses_attached = 0
+    nested_pointers_relinked = 0
+    dangling_pointers = 0
     for members in groups.values():
         by_id: dict[str, dict[str, Any]] = {str(m["id"]): m for m in members}
         unique = list(by_id.values())
@@ -491,22 +653,10 @@ async def dedupe_exact_alerts(
         losers = [m for m in unique if m["id"] != canonical["id"]]
         loser_ids = [m["id"] for m in losers]
         collapsed.extend(str(x) for x in loser_ids)
+        if canonical.get("case_id"):
+            case_witnesses_attached += len(losers)
         if dry_run:
             continue
-        if not canonical.get("case_id"):
-            for m in losers:
-                if m.get("case_id"):
-                    await db.execute(
-                        text(
-                            """
-                            UPDATE alerts SET case_id = :cid, updated_at = now()
-                             WHERE id = :id AND tenant_id = :tid
-                            """
-                        ).bindparams(
-                            cid=m["case_id"], id=canonical["id"], tid=tenant_id
-                        )
-                    )
-                    break
         merged = merge_alert_entities(unique)
         await db.execute(
             text(
@@ -531,13 +681,27 @@ async def dedupe_exact_alerts(
             from app.services.dedup.alert_identity import alert_logical_key
 
             logical_key = alert_logical_key(canonical)
+
+        root_id, nested_delta, dangling_delta = await _resolve_canonical_root(
+            db,
+            tenant_id=tenant_id,
+            alert_id=canonical["id"],
+        )
+        nested_pointers_relinked += nested_delta
+        dangling_pointers += dangling_delta
+        if root_id is None:
+            raise RuntimeError("dedupe winner is dangling")
+        if dangling_delta:
+            raise RuntimeError("dedupe winner has dangling canonical pointer")
+
         await _mark_alerts_deduplicated(
             db,
             tenant_id=tenant_id,
             loser_ids=loser_ids,
-            canonical_id=canonical["id"],
+            canonical_id=root_id,
             preserve_case_membership=v2,
             logical_key=logical_key if isinstance(logical_key, str) else None,
+            case_id=canonical.get("case_id"),
         )
 
     result: dict[str, Any] = {
@@ -546,11 +710,14 @@ async def dedupe_exact_alerts(
         ),
         "alerts_deleted": len(collapsed),
         "alerts_deduplicated": len(collapsed),
+        "case_witnesses_attached": case_witnesses_attached,
         "alerts_kept": len(kept),
         "deleted_ids": collapsed[:50],
         "dry_run": dry_run,
         "dedup_mode": "v2" if v2 else "legacy_display",
         "window_seconds": window_seconds if v2 else None,
+        "nested_pointers_relinked": nested_pointers_relinked,
+        "dangling_pointers": dangling_pointers,
     }
     if shadow_report is not None:
         result["shadow"] = shadow_report
@@ -563,7 +730,12 @@ async def dedupe_exact_cases(
     tenant_id: uuid.UUID,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Merge/delete exact-duplicate cases; keep one per content group."""
+    """Retired: exact case merge/delete moved to the correlation engine.
+
+    Kept as a signature-compatible no-op so rollback flags cannot re-enable
+    case deletion or membership unlink mutations.
+    """
+    del db, tenant_id
     if not dry_run and not legacy_case_mutations_enabled():
         return {
             "ok": False,
@@ -574,118 +746,30 @@ async def dedupe_exact_cases(
             "deleted_ids": [],
             "dry_run": dry_run,
         }
-
-    has_refs = (
-        await db.execute(text("SELECT to_regclass('public.case_external_refs') IS NOT NULL"))
-    ).scalar()
-
-    if has_refs:
-        rows = (
-            await db.execute(
-                text(
-                    """
-                    SELECT c.id, c.title, c.description, c.severity, c.status,
-                           c.alert_ids, c.created_by, c.opened_at,
-                           EXISTS(
-                             SELECT 1 FROM case_external_refs r WHERE r.case_id = c.id
-                           ) AS has_external_ref
-                      FROM aisoc_cases c
-                     WHERE c.tenant_id = :tid
-                    """
-                ).bindparams(tid=tenant_id)
-            )
-        ).mappings().all()
-    else:
-        rows = (
-            await db.execute(
-                text(
-                    """
-                    SELECT id, title, description, severity, status,
-                           alert_ids, created_by, opened_at,
-                           false AS has_external_ref
-                      FROM aisoc_cases
-                     WHERE tenant_id = :tid
-                    """
-                ).bindparams(tid=tenant_id)
-            )
-        ).mappings().all()
-
-    groups: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        r = dict(row)
-        key = case_content_key(
-            title=str(r.get("title") or ""),
-            severity=str(r.get("severity") or "medium"),
-            description=r.get("description"),
-            created_by=r.get("created_by"),
-        )
-        groups.setdefault(key, []).append(r)
-
-    deleted: list[str] = []
-    kept: list[str] = []
-    alerts_relinked = 0
-    for members in groups.values():
-        if len(members) < 2:
-            continue
-        canonical = pick_canonical_case(members)
-        kept.append(str(canonical["id"]))
-        losers = [m for m in members if m["id"] != canonical["id"]]
-        if dry_run:
-            deleted.extend(str(m["id"]) for m in losers)
-            continue
-
-        merged_alerts: list[uuid.UUID] = list(canonical.get("alert_ids") or [])
-        seen = {str(a) for a in merged_alerts}
-        for loser in losers:
-            for aid in loser.get("alert_ids") or []:
-                sid = str(aid)
-                if sid not in seen:
-                    seen.add(sid)
-                    merged_alerts.append(aid if isinstance(aid, uuid.UUID) else uuid.UUID(sid))
-            await db.execute(
-                text(
-                    """
-                    UPDATE alerts
-                       SET case_id = :cid, updated_at = now()
-                     WHERE tenant_id = :tid AND case_id = :old
-                    """
-                ).bindparams(cid=canonical["id"], tid=tenant_id, old=loser["id"])
-            )
-            alerts_relinked += 1
-            if has_refs:
-                await db.execute(
-                    text("DELETE FROM case_external_refs WHERE case_id = :cid").bindparams(
-                        cid=loser["id"]
-                    )
-                )
-            await db.execute(
-                text("DELETE FROM aisoc_cases WHERE id = :cid AND tenant_id = :tid").bindparams(
-                    cid=loser["id"], tid=tenant_id
-                )
-            )
-            deleted.append(str(loser["id"]))
-
-        await db.execute(
-            text(
-                """
-                UPDATE aisoc_cases
-                   SET alert_ids = CAST(:aids AS uuid[]),
-                       updated_at = now()
-                 WHERE id = :cid AND tenant_id = :tid
-                """
-            ).bindparams(
-                aids=[str(a) for a in merged_alerts],
-                cid=canonical["id"],
-                tid=tenant_id,
-            )
-        )
-
     return {
-        "groups_collapsed": sum(1 for m in groups.values() if len(m) >= 2),
-        "cases_deleted": len(deleted),
-        "cases_kept": len(kept),
-        "alerts_relinked_batches": alerts_relinked,
-        "deleted_ids": deleted[:50],
+        "ok": False,
+        "error": "legacy_case_mutations_retired",
+        "cases_deleted": 0,
+        "cases_kept": 0,
+        "alerts_relinked_batches": 0,
+        "deleted_ids": [],
+        "dry_run": dry_run,
+    }
+
+
+async def cleanup_fragmented_correlation_cases(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Retired: fragmented Cases are flagged for review, never deleted."""
+    del db, tenant_id
+    return {
+        "cases_checked": 0,
+        "invalid_cases": 0,
+        "deleted_ids": [],
+        "deferred_to_correlation": True,
         "dry_run": dry_run,
     }
 
@@ -697,8 +781,16 @@ async def dedupe_exact(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run case then alert display-dedupe (cases first so alert_ids stay coherent)."""
-    cases = await dedupe_exact_cases(db, tenant_id=tenant_id, dry_run=dry_run)
+    cases = {
+        "ok": False,
+        "error": "case_mutation_retires_to_correlation_engine",
+        "cases_deleted": 0,
+        "cases_kept": 0,
+        "alerts_relinked_batches": 0,
+        "deleted_ids": [],
+        "dry_run": dry_run,
+    }
     alerts = await dedupe_exact_alerts(db, tenant_id=tenant_id, dry_run=dry_run)
     if not dry_run:
         await db.commit()
-    return {"cases": cases, "alerts": alerts}
+    return {"cases": cases, "alerts": alerts, "fragmented_cases": {"deferred_to_correlation": True}}

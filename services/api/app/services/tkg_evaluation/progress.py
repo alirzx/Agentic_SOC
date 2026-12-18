@@ -71,8 +71,8 @@ class RunJob:
     #: Seconds left before the wait gives up on its own (-1: no cap at all).
     wait_left_s: int = -1
     wait_timeout_s: int = 0
-    #: Which pass is sending/scoring right now. A run evaluates the distinct
-    #: alerts first and the soft-dedup witnesses second, and the panel says which
+    #: Which canonical pass is sending/scoring right now. Hidden dedup occurrences
+    #: are excluded, and the panel reports only canonical winner work.
     #: one is in flight instead of showing one undifferentiated "materialise".
     #: ``None`` outside the pass loop (precheck/resolve).
     phase: str | None = None

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
-import type { AttackChainTimeline, Case } from '@/lib/api';
+import type { AttackChainTimeline, Case, CaseAttackPath } from '@/lib/api';
+import { caseStatusToBackend } from '@/lib/api';
 
 // We mock SWR rather than the real network layer so the test stays
 // hermetic and so we can exercise both the loaded and fallback paths.
@@ -12,6 +13,9 @@ const swrState = vi.hoisted(() => ({
   attackChainData: undefined as AttackChainTimeline | null | undefined,
   attackChainError: undefined as Error | undefined,
   attackChainLoading: false,
+  attackPathData: undefined as CaseAttackPath | null | undefined,
+  attackPathError: undefined as Error | undefined,
+  attackPathLoading: false,
 }));
 
 function isAttackChainKey(key: unknown): boolean {
@@ -66,12 +70,12 @@ vi.mock('swr', () => ({
       };
     }
     if (isAttackPathKey(key)) {
-      // We don't exercise the attack-path tab in these tests; return an
-      // empty resolved state so it doesn't show a phantom loading skeleton.
       return {
-        data: null,
-        error: undefined,
-        isLoading: false,
+        data: swrState.attackPathData,
+        error: swrState.attackPathError,
+        isLoading:
+          swrState.attackPathLoading ||
+          (swrState.attackPathData === undefined && !swrState.attackPathError),
         mutate: vi.fn(async () => undefined),
       };
     }
@@ -131,7 +135,7 @@ vi.mock('@/components/copilot/ContextualActions', () => ({
   ContextualActions: () => <div data-testid="contextual-actions" />,
 }));
 
-import { CaseWorkspace } from './CaseWorkspace';
+import { CaseWorkspace, getAllowedCaseStatusOptions } from './CaseWorkspace';
 
 const fakeCase: Case = {
   id: 'INC-001',
@@ -144,6 +148,31 @@ const fakeCase: Case = {
   mitre: ['T1021.002', 'T1078'],
   alertIds: ['alert-1'],
   alertCount: 1,
+  entityRollup: [
+    {
+      entityType: 'domain',
+      normalizedValue: 'tracker.dler.org',
+      displayValue: 'tracker.dler.org',
+      alertCount: 15,
+      observationCount: 3,
+      source: 'correlation_observations',
+      alertIds: ['alert-1'],
+      observationKeys: ['network_flow|tracker.dler.org'],
+      dnsProvenance: [
+        {
+          observation_key: 'network_flow|tracker.dler.org',
+          search_windows: [
+            {
+              window_id: 'window-1',
+              earliest: '2026-12-04T12:50:00+03:30',
+              latest: '2026-12-04T13:50:00+03:30',
+              alert_ids: ['alert-1'],
+            },
+          ],
+        },
+      ],
+    },
+  ],
   createdBy: 'system',
   createdAt: new Date(Date.now() - 60_000).toISOString(),
   updatedAt: new Date(Date.now() - 30_000).toISOString(),
@@ -152,12 +181,31 @@ const fakeCase: Case = {
 };
 
 describe('CaseWorkspace', () => {
+  it('offers only legal manual status transitions', () => {
+    expect(getAllowedCaseStatusOptions('open')).toEqual(['open', 'pending']);
+    expect(getAllowedCaseStatusOptions('pending')).toEqual(['pending', 'in_progress']);
+    expect(getAllowedCaseStatusOptions('in_progress')).toEqual(['in_progress', 'resolved']);
+    expect(getAllowedCaseStatusOptions('resolved')).toEqual(['resolved', 'closed']);
+    expect(getAllowedCaseStatusOptions('closed')).toEqual(['closed']);
+  });
+
+  it('maps UI status values to canonical backend lifecycle values', () => {
+    expect(caseStatusToBackend('open')).toBe('new');
+    expect(caseStatusToBackend('pending')).toBe('triaged');
+    expect(caseStatusToBackend('in_progress')).toBe('investigating');
+    expect(caseStatusToBackend('resolved')).toBe('resolved');
+    expect(caseStatusToBackend('closed')).toBe('closed');
+  });
+
   beforeEach(() => {
     swrState.caseData = fakeCase;
     swrState.caseError = undefined;
     swrState.attackChainData = undefined;
     swrState.attackChainError = undefined;
     swrState.attackChainLoading = false;
+    swrState.attackPathData = undefined;
+    swrState.attackPathError = undefined;
+    swrState.attackPathLoading = false;
     searchParamsState.params = new URLSearchParams();
   });
 
@@ -180,6 +228,57 @@ describe('CaseWorkspace', () => {
       'href',
       'https://attack.mitre.org/techniques/T1078/',
     );
+  });
+
+  it('shows projected entity rollup and DNS provenance on the detail overview', () => {
+    render(<CaseWorkspace caseId="INC-001" />);
+
+    expect(screen.getByText(/Entities & DNS evidence \(1\)/i)).toBeInTheDocument();
+    expect(screen.getAllByText('tracker.dler.org').length).toBeGreaterThan(0);
+    expect(screen.getByText(/DNS provenance/i)).toBeInTheDocument();
+    expect(screen.getByText(/1 direct alerts/i)).toBeInTheDocument();
+  });
+
+  it('renders a tenant-scoped loaded attack path tab', () => {
+    swrState.attackPathData = {
+      caseId: 'INC-001',
+      nodes: [
+        { id: 'case:INC-001', label: 'Case', properties: { title: 'FINANCE-01' } },
+        { id: 'domain:tracker.dler.org', label: 'Domain', properties: { value: 'tracker.dler.org', entity_type: 'domain' } },
+        { id: 'alert:alert-1', label: 'Alert', properties: { alert_id: 'alert-1' } },
+      ],
+      edges: [
+        { source: 'case:INC-001', target: 'alert:alert-1', type: 'INCLUDES_ENTITY' },
+        { source: 'alert:alert-1', target: 'domain:tracker.dler.org', type: 'USES_ENTITY' },
+      ],
+      nodeCount: 3,
+      edgeCount: 2,
+    };
+    searchParamsState.params = new URLSearchParams('tab=attack-path');
+
+    render(<CaseWorkspace caseId="INC-001" />);
+
+    expect(screen.getByText(/Reconstructed attack path/i)).toBeInTheDocument();
+    expect(screen.getByText(/3 nodes/)).toBeInTheDocument();
+    expect(screen.getByText('tracker.dler.org')).toBeInTheDocument();
+  });
+
+  it('renders empty attack path state for a tenant-safe empty graph', () => {
+    swrState.attackPathData = null;
+    searchParamsState.params = new URLSearchParams('tab=attack-path');
+
+    render(<CaseWorkspace caseId="INC-001" />);
+
+    expect(screen.getByText(/No attack path yet/i)).toBeInTheDocument();
+  });
+
+  it('renders attack path error state without synthetic topology', () => {
+    swrState.attackPathError = new Error('Graph query failed');
+    searchParamsState.params = new URLSearchParams('tab=attack-path');
+
+    render(<CaseWorkspace caseId="INC-001" />);
+
+    expect(screen.getByText(/Failed to load attack path/i)).toBeInTheDocument();
   });
 
   it('shows case-not-found instead of a synthetic workspace when the API 404s', () => {

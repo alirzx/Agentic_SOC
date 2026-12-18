@@ -20,7 +20,10 @@ Algorithm:
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 from collections.abc import Iterable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -28,10 +31,57 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app._vendor.correlation_core import (
+    PureObservation as CoreObservation,
+)
+from app._vendor.correlation_core import (
+    is_ambient_account,
+    normalize_account_identity,
+)
+from app._vendor.correlation_core import (
+    TenantGraph as CoreTenantGraph,
+)
+from app._vendor.correlation_core import (
+    score_pair as core_score_pair,
+)
+from app.services.dedup.alert_identity import extract_identity_entities
+
 #: Entity buckets a candidate can be filtered on. ``techniques`` is not an
 #: entity, but analysts think of "has a MITRE technique" and "has a host" the
 #: same way in a filter bar, so it shares the vocabulary.
-ENTITY_KINDS: tuple[str, ...] = ("hosts", "users", "ips", "domains", "techniques")
+ENTITY_KINDS: tuple[str, ...] = (
+    "hosts",
+    "users",
+    "ips",
+    "domains",
+    "hashes",
+    "process_guids",
+    "process_names",
+    "urls",
+    "files",
+    "registry_keys",
+    "commands",
+    "user_agents",
+    "signatures",
+    "email_addresses",
+    "email_subjects",
+    "services",
+    "registry_values",
+    "cloud_resources",
+    "certificates",
+    "techniques",
+)
+
+_ARTIFACT_BUCKETS = {
+    "user_agent": "user_agents",
+    "signature": "signatures",
+    "email_address": "email_addresses",
+    "email_subject": "email_subjects",
+    "service": "services",
+    "registry_value": "registry_values",
+    "cloud_resource": "cloud_resources",
+    "certificate": "certificates",
+}
 
 #: Triage buckets a candidate can be filtered on. Keys are the auto-triage
 #: verdicts (`services/agents/app/agents/dispositions.py`) plus ``unreviewed``
@@ -50,25 +100,75 @@ TRIAGE_FILTERS: tuple[str, ...] = (
 CANDIDATE_SORTS: tuple[str, ...] = ("score", "recent", "alerts")
 
 
+def payload_search_name(
+    payload: Any,
+    alert_title: Any = None,
+    db_rule_name: Any = None,
+) -> str | None:
+    """Resolve a Splunk/search rule name without hiding it behind a template."""
+    if isinstance(payload, str):
+        try:
+            parsed = json.loads(payload)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        payload = parsed
+    if isinstance(payload, dict):
+        rule = payload.get("rule") if isinstance(payload.get("rule"), dict) else {}
+        candidates = (
+            payload.get("rule_name"),
+            payload.get("search_name"),
+            rule.get("name"),
+            rule.get("search_name"),
+        )
+    else:
+        candidates = ()
+    for value in (*candidates, db_rule_name, alert_title):
+        if isinstance(value, str):
+            title = " ".join(value.split())
+            if title:
+                return title
+    return None
+
+
 def payload_rule_title(payload: Any, alert_title: Any = None) -> str | None:
     """Human-readable analytic title from an alert's ``llm_payload``.
 
-    ``alerts.title`` is populated from the Splunk notable's ``search_name``
-    (``ESCU - Windows Possible Credential Dumping - Rule``), so it duplicates
-    ``alerts.search_name`` rather than naming the analytic. The payload keeps
-    both: ``rule_name`` (the search name) and ``rule.title`` /
-    ``rule.title_template`` (``Windows Possible Credential Dumping``). Surface
-    the latter so the candidate view can show what fired, not just its search.
-
-    Returns ``None`` when the payload is absent, malformed, or only repeats the
-    value the caller already has — callers must not render a duplicate line.
+    Supports dict payloads and legacy JSON strings. Splunk payload variants
+    use ``rule.title_template``, ``orig_rule_title``, ``rule_title``, or
+    ``rule.title``. Search names are excluded so the UI does not duplicate a
+    line that the alert already shows.
     """
 
+    if isinstance(payload, str):
+        try:
+            parsed = json.loads(payload)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        payload = parsed
     if not isinstance(payload, dict):
         return None
+
     rule = payload.get("rule") if isinstance(payload.get("rule"), dict) else {}
-    candidates = (rule.get("title"), rule.get("title_template"), payload.get("title"))
-    existing = {str(v).strip().lower() for v in (alert_title, payload.get("rule_name")) if v}
+    candidates = (
+        rule.get("title"),
+        rule.get("title_template"),
+        payload.get("rule_title"),
+        payload.get("title_template"),
+        payload.get("orig_rule_title"),
+        payload.get("rule_title_template"),
+        payload.get("title"),
+    )
+    existing = {
+        str(v).strip().lower()
+        for v in (
+            alert_title,
+            payload.get("rule_name"),
+            payload.get("search_name"),
+            rule.get("name"),
+            rule.get("search_name"),
+        )
+        if v
+    }
     for value in candidates:
         if not isinstance(value, str):
             continue
@@ -91,6 +191,14 @@ class Observation:
     users: list[str]
     ips: list[str]
     domains: list[str]
+    hashes: list[str] = field(default_factory=list)
+    process_guids: list[str] = field(default_factory=list)
+    process_names: list[str] = field(default_factory=list)
+    urls: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
+    registry_keys: list[str] = field(default_factory=list)
+    commands: list[str] = field(default_factory=list)
+    entity_artifacts: dict[str, list[str]] = field(default_factory=dict)
     score: int = 0
     #: Weighted `kind:value` keys persisted by the correlation engine. Empty for
     #: rows written before migration 079 — callers fall back to the entity
@@ -101,9 +209,15 @@ class Observation:
     token_weights: dict[str, int] = field(default_factory=dict)
     stories: list[str] = field(default_factory=list)
     kill_chain: list[str] = field(default_factory=list)
+    normalizer_version: str = ""
+    catalog_version: str = ""
+    role_family: str = ""
+    role_detail: str = ""
+    c2_family: str = ""
     first_seen: Any | None = None
     last_seen: Any | None = None
     time_quality: str | None = None
+    search_windows: list[dict[str, Any]] = field(default_factory=list)
 
 
 def drop_cased_observations(
@@ -157,6 +271,16 @@ def keep_alert_ids(
         if not remaining:
             continue
         observation.alert_ids = remaining
+        scoped_windows: list[dict[str, Any]] = []
+        for window in observation.search_windows:
+            source_ids = [str(value) for value in (window.get("alert_ids") or [])]
+            matched = [alert_id for alert_id in source_ids if alert_id in wanted]
+            if not matched:
+                continue
+            scoped_window = dict(window)
+            scoped_window["alert_ids"] = matched
+            scoped_windows.append(scoped_window)
+        observation.search_windows = scoped_windows
         kept[key] = observation
     return kept
 
@@ -175,8 +299,20 @@ def entity_tokens(observation: Observation) -> set[str]:
         ("users", "user"),
         ("ips", "ip"),
         ("domains", "domain"),
+        ("hashes", "hash"),
+        ("process_guids", "process_guid"),
+        ("process_names", "process_name"),
+        ("urls", "url"),
+        ("files", "file"),
+        ("registry_keys", "registry"),
+        ("commands", "command"),
     ):
         for value in getattr(observation, bucket) or []:
+            text = str(value).strip().lower()
+            if text:
+                tokens.add(f"{kind}:{text}")
+    for kind, values in (observation.entity_artifacts or {}).items():
+        for value in values:
             text = str(value).strip().lower()
             if text:
                 tokens.add(f"{kind}:{text}")
@@ -227,11 +363,33 @@ _FALLBACK_TOKEN_WEIGHTS: dict[str, int] = {
     "domain": 2,
     "host": 2,
     "user": 2,
+    "email_address": 2,
+    "service": 2,
+    "cloud_resource": 2,
+    "certificate": 2,
+    "user_agent": 1,
+    "signature": 1,
+    "email_subject": 1,
+    "registry_value": 1,
 }
 
 
 def fallback_token_weight(kind: str) -> int:
     return _FALLBACK_TOKEN_WEIGHTS.get(kind, 1)
+
+
+def core_token_weights(observation: Observation) -> dict[str, int]:
+    """Fill legacy ledger rows with the engine's kind defaults."""
+    return {
+        **{
+            token: fallback_token_weight(token.split(":", 1)[0])
+            for token in observation_tokens(observation)
+        },
+        **{
+            str(token): int(weight)
+            for token, weight in observation.token_weights.items()
+        },
+    }
 
 
 def phase_rank(observation: Observation) -> int | None:
@@ -270,7 +428,9 @@ def is_ambient_token(token: str, weight: int) -> bool:
 
     if weight > AMBIENT_WEIGHT:
         return False
-    kind, _, _ = token.partition(":")
+    kind, _, value = token.partition(":")
+    if kind == "user":
+        return is_ambient_account(value)
     return kind in AMBIENT_KINDS
 
 
@@ -365,11 +525,80 @@ _OBSERVATION_TOKEN_NODES: dict[str, tuple[str, str]] = {
     "domain": ("domain", "QUERIED_DOMAIN"),
     "hash": ("hash", "MATCHES_HASH"),
     "process_guid": ("process_guid", "INVOKES_PROCESS"),
+    "process_name": ("process_name", "INVOLVES_PROCESS"),
+    "url": ("url", "USES_URL"),
+    "file": ("file", "TOUCHES_FILE"),
+    "registry": ("registry", "WRITES_REGISTRY"),
+    "command": ("command", "EXECUTES_COMMAND"),
 }
 
 #: An observation with more endpoints than this is projected as a spanning tree
 #: rather than a complete graph: 20 endpoints would otherwise emit 190 edges.
 MAX_OBSERVATION_EDGE_ENDPOINTS = 4
+
+_CASE_DETAIL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def _bounded_env_int(name: str, default: int, *, minimum: int = 1, maximum: int = 100_000) -> int:
+    try:
+        value = int(os.getenv(name, str(default)) or default)
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+def _case_detail_cache_key(tenant_id: str, case_id: str, wanted: set[str]) -> str:
+    fingerprint = "|".join(sorted(wanted))
+    return hashlib.sha1(
+        f"case-correlation:{tenant_id}:{case_id}:{fingerprint}".encode("utf-8")
+    ).hexdigest()
+
+
+def _case_detail_cache_get(key: str) -> dict[str, Any] | None:
+    ttl = _bounded_env_int(
+        "AISOC_CORRELATION_CASE_CACHE_TTL_SECONDS",
+        30,
+        minimum=0,
+        maximum=3600,
+    )
+    if ttl == 0:
+        return None
+    entry = _CASE_DETAIL_CACHE.get(key)
+    if entry is None:
+        return None
+    expires_at, payload = entry
+    if expires_at < datetime.now(UTC).timestamp():
+        _CASE_DETAIL_CACHE.pop(key, None)
+        return None
+    return deepcopy(payload)
+
+
+def _case_detail_cache_put(key: str, payload: dict[str, Any]) -> None:
+    ttl = _bounded_env_int(
+        "AISOC_CORRELATION_CASE_CACHE_TTL_SECONDS",
+        30,
+        minimum=0,
+        maximum=3600,
+    )
+    if ttl == 0:
+        return
+    max_entries = _bounded_env_int(
+        "AISOC_CORRELATION_CASE_CACHE_MAX_ENTRIES",
+        128,
+        minimum=1,
+        maximum=4096,
+    )
+    while len(_CASE_DETAIL_CACHE) >= max_entries:
+        _CASE_DETAIL_CACHE.pop(next(iter(_CASE_DETAIL_CACHE)))
+    _CASE_DETAIL_CACHE[key] = (
+        datetime.now(UTC).timestamp() + ttl,
+        deepcopy(payload),
+    )
+
+
+def clear_case_detail_cache() -> None:
+    """Test/reset hook for the process-local Case detail cache."""
+    _CASE_DETAIL_CACHE.clear()
 
 
 def observation_endpoint_id(token: Mapping[str, Any]) -> str | None:
@@ -495,7 +724,7 @@ def _alias_group(token: str) -> tuple[str, str]:
     if kind in {"host", "domain"}:
         return ("host", lowered.split(".", 1)[0])
     if kind == "user":
-        return ("user", lowered.split("@", 1)[0].rsplit("\\", 1)[-1])
+        return ("user", normalize_account_identity(value))
     return (kind, lowered)
 
 
@@ -558,6 +787,35 @@ class TokenIndex:
     def has_three_hop_path(self, left: str, right: str) -> bool:
         return self.three_hop_path(left, right) is not None
 
+    def candidate_pairs(
+        self,
+        max_pairs: int | None = None,
+    ) -> set[tuple[str, str]]:
+        """Return pairs sharing at least one scored token once.
+
+        Large dense Cases can create millions of combinations from a shared
+        host/domain bucket. ``max_pairs`` gives the inspect view a deterministic
+        candidate budget while discovery retains its existing unbounded behavior.
+        """
+        pairs: set[tuple[str, str]] = set()
+        if max_pairs is not None and max_pairs <= 0:
+            return pairs
+        # Rare buckets usually carry the strongest discriminating evidence.
+        # Ordered token buckets keep the budget deterministic and avoid a dense
+        # first bucket monopolizing every candidate slot.
+        buckets = sorted(
+            self._index.values(),
+            key=lambda members: (len(members), sorted(members)[0]),
+        )
+        for members in buckets:
+            ordered = sorted(members)
+            for left_index, left in enumerate(ordered):
+                for right in ordered[left_index + 1 :]:
+                    pairs.add((left, right))
+                    if max_pairs is not None and len(pairs) >= max_pairs:
+                        return pairs
+        return pairs
+
 
 class UnionFind:
     """Standard union-find with path compression and union by rank"""
@@ -611,6 +869,9 @@ class CandidateDiscovery:
         # ``_score_pairs`` so the inspect payload can explain *why* two
         # observations were merged — the exact L1/L2/L3 split the engine used.
         self.pair_details: dict[tuple[str, str], dict[str, Any]] = {}
+        # Set by ``describe_alert_set`` while building a Case view so witness
+        # expansion is limited to that Case's ``case_dedup_witnesses`` rows.
+        self._case_scope_id: str | None = None
 
     async def run(
         self,
@@ -681,7 +942,12 @@ class CandidateDiscovery:
         )
 
     async def describe_alert_set(
-        self, tenant_id: str, alert_ids: Iterable[str], *, observation_mode: str = "node"
+        self,
+        tenant_id: str,
+        alert_ids: Iterable[str],
+        *,
+        case_id: str | None = None,
+        observation_mode: str = "node",
     ) -> dict[str, Any] | None:
         """Re-inspect an arbitrary alert set as one campaign.
 
@@ -701,12 +967,31 @@ class CandidateDiscovery:
         if not wanted:
             return None
 
-        observations = await self._load_observations(tenant_id, lookback_hours=0)
+        cache_key = None
+        if case_id:
+            cache_key = _case_detail_cache_key(tenant_id, case_id, wanted)
+            cached = _case_detail_cache_get(cache_key)
+            if cached is not None:
+                return cached
+
+        observations = await self._load_observations(
+            tenant_id,
+            lookback_hours=0,
+            case_id=case_id,
+        )
         observations = keep_alert_ids(observations, wanted)
         if not observations:
             return None
 
-        scores = self._score_pairs(observations)
+        scores = self._score_pairs(
+            observations,
+            max_pairs=_bounded_env_int(
+                "AISOC_CORRELATION_CASE_MAX_PAIR_CANDIDATES",
+                12_000,
+                minimum=100,
+                maximum=100_000,
+            ),
+        )
         members = sorted(observations.keys())
         # An excluded alert must not linger in the output: alert ids are trimmed
         # to the requested set, not to whatever the ledger row still lists.
@@ -714,15 +999,22 @@ class CandidateDiscovery:
             observation.alert_ids = [
                 alert_id for alert_id in observation.alert_ids if str(alert_id) in wanted
             ]
-        return await self._assemble_component(
-            tenant_id,
-            members,
-            observations,
-            scores,
-            include_graph=True,
-            require_theta=False,
-            observation_mode=observation_mode,
-        )
+        self._case_scope_id = case_id
+        try:
+            payload = await self._assemble_component(
+                tenant_id,
+                members,
+                observations,
+                scores,
+                include_graph=True,
+                require_theta=False,
+                observation_mode=observation_mode,
+            )
+        finally:
+            self._case_scope_id = None
+        if payload is not None and cache_key:
+            _case_detail_cache_put(cache_key, payload)
+        return payload
 
     async def _assemble_component(
         self,
@@ -748,17 +1040,27 @@ class CandidateDiscovery:
 
         for sig in members:
             obs = observations[sig]
-            all_alert_ids.update(obs.alert_ids)
+            all_alert_ids.update(str(alert_id) for alert_id in obs.alert_ids)
             all_techniques.update(obs.techniques or [])
 
             # Aggregate entities
-            for kind in ["hosts", "users", "ips", "domains"]:
+            for kind in [
+                "hosts", "users", "ips", "domains", "hashes",
+                "process_guids", "process_names", "urls", "files",
+                "registry_keys", "commands",
+            ]:
                 if kind not in all_entities:
                     all_entities[kind] = set()
                 all_entities[kind].update(getattr(obs, kind) or [])
+            for kind, values in (obs.entity_artifacts or {}).items():
+                bucket = _ARTIFACT_BUCKETS.get(kind)
+                if bucket:
+                    all_entities.setdefault(bucket, set()).update(values)
 
-        # Query alert table to get timestamps and severity
+        # Query alert table for canonical plus loser witnesses. Loser rows carry
+        # canonical/deduplicated_into tags and must remain timeline evidence.
         alert_data = await self._load_alert_data(tenant_id, list(all_alert_ids))
+        all_alert_ids.update(str(alert["id"]) for alert in alert_data)
 
         if not alert_data:
             return None
@@ -823,19 +1125,15 @@ class CandidateDiscovery:
     ) -> dict[str, Observation]:
         """Drop alerts already attached to a case (see :func:`drop_cased_observations`).
 
-    ``deduplicated_into_case`` counts as consumed as well. Those alerts are the
-    soft-dedup losers of a campaign the engine already cased: they carry no
-    ``case_id`` of their own, so leaving them in discovery made every run offer
-    the same campaign again as a brand-new candidate (86 alerts at score 5 next
-    to the 15-alert case they had just produced). They stay evidence *of that
-    case*; they are not new evidence.
+    ``deduplicated`` and ``canonical_alert_id`` count as consumed as well.
+    Those alerts are hidden occurrence rows for a canonical winner and must not
+    create a second candidate or contribute independent evidence.
 
     ``funnel_stage='deduplicated'`` is consumed on its own, whatever the
-    correlation columns say. Soft-dedup clears ``case_id`` and the correlation
-    engine rewrites ``correlation_state`` when it retries a stale claim, so the
-    stage is the one marker that always survives; keying the decision on it too
-    is what stops the all-in-one ghost candidate (61 dedup losers re-offered at
-    score 6 after a claim-TTL cycle).
+    correlation columns say. The stage marker always survives dedup (including
+    case-member witnesses), so keying the decision on it too stops the
+    all-in-one ghost candidate (61 dedup losers re-offered at score 6 after a
+    claim-TTL cycle).
     """
 
         alert_ids = sorted({str(a) for obs in observations.values() for a in obs.alert_ids})
@@ -852,7 +1150,8 @@ class CandidateDiscovery:
                    AND (
                          case_id IS NOT NULL
                       OR funnel_stage = 'deduplicated'
-                      OR correlation_state IN ('cased', 'deduplicated_into_case')
+                      OR canonical_alert_id IS NOT NULL
+                      OR correlation_state = 'cased'
                    )
                 """
             ),
@@ -862,7 +1161,11 @@ class CandidateDiscovery:
         return drop_cased_observations(observations, cased)
 
     async def _load_observations(
-        self, tenant_id: str, *, lookback_hours: int | None = None
+        self,
+        tenant_id: str,
+        *,
+        lookback_hours: int | None = None,
+        case_id: str | None = None,
     ) -> dict[str, Observation]:
         """Fetch observations from the correlation ledger.
 
@@ -872,35 +1175,73 @@ class CandidateDiscovery:
         """
 
         hours = self.lookback_hours if lookback_hours is None else lookback_hours
-        window = "" if hours == 0 else "AND created_at >= now() - make_interval(hours => :hours)"
+        window = "" if hours == 0 else "AND o.created_at >= now() - make_interval(hours => :hours)"
+        scope_join = ""
+        scope_param: dict[str, Any] = {}
+        if case_id:
+            scope_join = """
+                AND (
+                    EXISTS (
+                        SELECT 1
+                          FROM case_observation_members com
+                         WHERE com.tenant_id = o.tenant_id
+                           AND com.observation_key = o.observation_key
+                           AND com.case_id = CAST(:case_id AS uuid)
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                          FROM case_dedup_witnesses w
+                         WHERE w.tenant_id = o.tenant_id
+                           AND w.case_id = CAST(:case_id AS uuid)
+                           AND w.alert_id = ANY(o.alert_ids)
+                    )
+                )
+            """
+            scope_param = {"case_id": case_id}
         result = await self.session.execute(
             text(
                 f"""
-                SELECT
-                    observation_key,
-                    alert_ids,
-                    role,
-                    techniques,
-                    hosts,
-                    users,
-                    ips,
-                    domains,
-                    tokens,
-                    token_weights,
-                    stories,
-                    kill_chain,
-                    first_seen,
-                    last_seen,
-                    time_quality
-                FROM correlation_observations
-                WHERE tenant_id = :tenant_id
+                SELECT DISTINCT
+                    o.observation_key,
+                    o.alert_ids,
+                    o.role,
+                    o.techniques,
+                    o.hosts,
+                    o.users,
+                    o.ips,
+                    o.domains,
+                    o.process_names,
+                    o.urls,
+                    o.files,
+                    o.registry_keys,
+                    o.commands,
+                    o.entity_artifacts,
+                    o.hashes,
+                    o.process_guids,
+                    o.tokens,
+                    o.token_weights,
+                    o.stories,
+                    o.kill_chain,
+                    o.normalizer_version,
+                    o.catalog_version,
+                    o.role_family,
+                    o.role_detail,
+                    o.c2_family,
+                    o.first_seen,
+                    o.last_seen,
+                    o.time_quality,
+                    o.search_windows
+                FROM correlation_observations o
+                WHERE o.tenant_id = :tenant_id
                   {window}
-                ORDER BY observation_key
+                  {scope_join}
+                ORDER BY o.observation_key
                 """
             ),
             {
                 "tenant_id": tenant_id,
                 "hours": hours,
+                **scope_param,
             },
         )
 
@@ -915,6 +1256,17 @@ class CandidateDiscovery:
                 users=list(row["users"]) if row["users"] else [],
                 ips=list(row["ips"]) if row["ips"] else [],
                 domains=list(row["domains"]) if row["domains"] else [],
+                process_names=list(row["process_names"]) if row.get("process_names") else [],
+                urls=list(row["urls"]) if row.get("urls") else [],
+                files=list(row["files"]) if row.get("files") else [],
+                registry_keys=list(row["registry_keys"]) if row.get("registry_keys") else [],
+                commands=list(row["commands"]) if row.get("commands") else [],
+                entity_artifacts={
+                    str(kind): [str(value) for value in (values or [])]
+                    for kind, values in (row.get("entity_artifacts") or {}).items()
+                },
+                hashes=list(row["hashes"]) if row.get("hashes") else [],
+                process_guids=list(row["process_guids"]) if row.get("process_guids") else [],
                 tokens={str(token) for token in (row["tokens"] or [])},
                 token_weights={
                     str(token): int(weight)
@@ -922,16 +1274,28 @@ class CandidateDiscovery:
                 },
                 stories=[str(story) for story in (row["stories"] or [])],
                 kill_chain=[str(phase) for phase in (row["kill_chain"] or [])],
+                normalizer_version=str(row.get("normalizer_version") or ""),
+                catalog_version=str(row.get("catalog_version") or ""),
+                role_family=str(row.get("role_family") or ""),
+                role_detail=str(row.get("role_detail") or ""),
+                c2_family=str(row.get("c2_family") or ""),
                 first_seen=row["first_seen"],
                 last_seen=row["last_seen"],
                 time_quality=row["time_quality"],
+                search_windows=[
+                    dict(window) if isinstance(window, dict) else {}
+                    for window in (row.get("search_windows") or [])
+                ],
             )
             observations[row["observation_key"]] = obs
 
         return observations
 
     def _score_pairs(
-        self, observations: dict[str, Observation]
+        self,
+        observations: dict[str, Observation],
+        *,
+        max_pairs: int | None = None,
     ) -> dict[tuple[str, str], int]:
         """Score every pair of observations: L1 + L2 + L3.
 
@@ -942,11 +1306,43 @@ class CandidateDiscovery:
 
         scores: dict[tuple[str, str], int] = {}
         self.pair_details = {}
-        obs_keys = list(observations.keys())
         index = TokenIndex(observations)
+        core_index = CoreTenantGraph(
+            [
+                CoreObservation(
+                    key=key,
+                    alert_ids=tuple(str(alert_id) for alert_id in obs.alert_ids),
+                    tokens=frozenset(observation_tokens(obs)),
+                    token_weights=core_token_weights(obs),
+                    role=obs.role,
+                    stories=tuple(obs.stories),
+                    kill_chain=tuple(obs.kill_chain),
+                    techniques=tuple(obs.techniques),
+                    time_quality_ok=obs.time_quality == "first_event",
+                    first_seen=obs.first_seen,
+                    last_seen=obs.last_seen,
+                )
+                for key, obs in observations.items()
+            ],
+            hub_host_absolute=int(os.getenv("AISOC_CORRELATION_LOCAL_HUB_ABSOLUTE", "50")),
+            hub_host_ratio=float(os.getenv("AISOC_CORRELATION_LOCAL_HUB_RATIO", "0.25")),
+            hub_host_min_observations=int(
+                os.getenv("AISOC_CORRELATION_LOCAL_HUB_MIN_OBSERVATIONS", "20")
+            ),
+        )
 
-        for i, key_a in enumerate(obs_keys):
-            for key_b in obs_keys[i + 1 :]:
+        pair_budget = (
+            max_pairs
+            if max_pairs is not None
+            else _bounded_env_int(
+                "AISOC_CORRELATION_DISCOVERY_MAX_PAIR_CANDIDATES",
+                0,
+                minimum=0,
+                maximum=100_000,
+            )
+        )
+        candidate_pairs = index.candidate_pairs(pair_budget or None)
+        for key_a, key_b in sorted(candidate_pairs):
                 obs_a = observations[key_a]
                 obs_b = observations[key_b]
 
@@ -958,42 +1354,45 @@ class CandidateDiscovery:
                 if set(obs_a.alert_ids) == set(obs_b.alert_ids):
                     continue
 
-                # L1: weighted sum over shared correlation keys
+                core_left = CoreObservation(
+                    key=key_a,
+                    alert_ids=tuple(str(alert_id) for alert_id in obs_a.alert_ids),
+                    tokens=frozenset(observation_tokens(obs_a)),
+                    token_weights=core_token_weights(obs_a),
+                    role=obs_a.role,
+                    stories=tuple(obs_a.stories),
+                    kill_chain=tuple(obs_a.kill_chain),
+                    techniques=tuple(obs_a.techniques),
+                    time_quality_ok=obs_a.time_quality == "first_event",
+                    first_seen=obs_a.first_seen,
+                    last_seen=obs_a.last_seen,
+                )
+                core_right = CoreObservation(
+                    key=key_b,
+                    alert_ids=tuple(str(alert_id) for alert_id in obs_b.alert_ids),
+                    tokens=frozenset(observation_tokens(obs_b)),
+                    token_weights=core_token_weights(obs_b),
+                    role=obs_b.role,
+                    stories=tuple(obs_b.stories),
+                    kill_chain=tuple(obs_b.kill_chain),
+                    techniques=tuple(obs_b.techniques),
+                    time_quality_ok=obs_b.time_quality == "first_event",
+                    first_seen=obs_b.first_seen,
+                    last_seen=obs_b.last_seen,
+                )
+                core_pair = core_score_pair(core_left, core_right, graph=core_index)
+
+                # Keep the existing UI explanation, but take formation and veto
+                # decisions from the shared scoring core.
                 l1, matched = self._score_l1(obs_a, obs_b)
-
-                # Merge veto, same rule as the engine: two different C2
-                # frameworks never share a case, however many keys they share.
-                if l1 and roles_conflict(obs_a.role, obs_b.role):
+                if core_pair.veto:
                     continue
 
-                # Same rule as the engine's ``ambient_keys_only`` veto: a pair
-                # that shares nothing but hub hosts / common domains does not
-                # become a candidate. Skipping it here keeps the list honest —
-                # those pairs were never merged into a case.
-                if only_ambient_keys(obs_a, obs_b):
-                    continue
+                l1 = core_pair.l1
+                l2 = core_pair.l2
+                l3 = core_pair.l3
 
-                # L2: shared analytic story / kill-chain progression
-                time_ok_pair = (
-                    obs_a.time_quality == "first_event"
-                    and obs_b.time_quality == "first_event"
-                )
-                l2 = self._score_l2(obs_a, obs_b, l1) if time_ok_pair else 0
-
-                # L3: graph proximity — 3-hop path through a third observation,
-                # over the tokens the engine persisted in the ledger (migration
-                # 079), so this reproduces the engine's own L3 exactly. Same
-                # guards as scoring.py: both sides need rule event time (an
-                # alert-clock fallback must not earn context points) and L3 only
-                # upgrades an existing link, so L1 has to be meaningful first.
-                # Keep the explanation, not just the point: the UI has to be
-                # able to show which third observation and keys produced L3.
-                l3_via = (
-                    index.three_hop_path(key_a, key_b)
-                    if time_ok_pair and l1 >= 2
-                    else None
-                )
-                l3 = 1 if l3_via else 0
+                l3_via = index.three_hop_path(key_a, key_b) if l3 else None
 
                 total = l1 + l2 + l3
                 if total > 0:
@@ -1148,18 +1547,55 @@ class CandidateDiscovery:
         if not alert_ids:
             return []
 
+        # When describing a Case, witness rows come only from the
+        # ``case_dedup_witnesses`` table for that Case — not from legacy tags.
+        case_scope = getattr(self, "_case_scope_id", None)
         result = await self.session.execute(
             text(
                 """
-                SELECT id, created_at, event_time, severity, title,
+                SELECT id, created_at, event_time, severity, title, rule_name,
                        mitre_techniques, llm_payload, disposition, confidence,
-                       funnel_stage, correlation_state, occurrence_count
+                       funnel_stage, correlation_state, occurrence_count,
+                       canonical_alert_id,
+                       EXISTS (
+                           SELECT 1 FROM case_dedup_witnesses w
+                            WHERE w.tenant_id = alerts.tenant_id
+                              AND w.alert_id = alerts.id
+                              AND (
+                                    CAST(:case_id AS uuid) IS NULL
+                                    OR w.case_id = CAST(:case_id AS uuid)
+                              )
+                       ) AS is_case_witness
                 FROM alerts
-                WHERE tenant_id = :tenant_id AND id = ANY(:ids)
+                WHERE tenant_id = :tenant_id
+                  AND (
+                    id = ANY(:ids)
+                    OR (
+                        CAST(:case_id AS uuid) IS NULL
+                        AND (
+                            canonical_alert_id::text = ANY(CAST(:ids AS text[]))
+                            OR EXISTS (
+                                SELECT 1
+                                  FROM unnest(CAST(:ids AS text[])) AS w(winner_id)
+                                 WHERE tags @> to_jsonb(ARRAY['deduplicated_into:' || w.winner_id])
+                                    OR tags @> to_jsonb(ARRAY['canonical_alert:' || w.winner_id])
+                            )
+                        )
+                    )
+                    OR (
+                        CAST(:case_id AS uuid) IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM case_dedup_witnesses w
+                             WHERE w.tenant_id = alerts.tenant_id
+                               AND w.case_id = CAST(:case_id AS uuid)
+                               AND w.alert_id = alerts.id
+                        )
+                    )
+                  )
                 ORDER BY created_at
                 """
             ),
-            {"tenant_id": tenant_id, "ids": alert_ids},
+            {"tenant_id": tenant_id, "ids": alert_ids, "case_id": case_scope},
         )
 
         return [
@@ -1168,19 +1604,30 @@ class CandidateDiscovery:
                 "created_at": row["created_at"],
                 "severity": row["severity"],
                 "event_time": row["event_time"],
-                "title": row["title"],
-                "payload_title": payload_rule_title(row["llm_payload"], row["title"]),
+                "title": payload_search_name(row["llm_payload"], row["title"], row["rule_name"]),
+                "rule_name": row["rule_name"] or payload_search_name(row["llm_payload"], row["title"], None),
+                "search_name": payload_search_name(row["llm_payload"], row["title"], row["rule_name"]),
+                "payload_title": payload_rule_title(
+                    row["llm_payload"],
+                    payload_search_name(row["llm_payload"], row["title"], row["rule_name"]),
+                ),
                 "mitre_techniques": row["mitre_techniques"],
                 # Display-only: the auto-triage verdict/confidence the engine does
                 # not score with (see ``_triage_summary``).
                 "disposition": row["disposition"],
                 "confidence": row["confidence"],
-                # Soft-dedup evidence: these rows stay case witnesses but are
-                # hidden from the alerts workbench, so the inspect view has to
+                # Hidden dedup occurrences: these rows are excluded from canonical
+                # Case evidence and should not appear as independent alerts.
                 # label them explicitly or they read as ordinary alerts.
                 "funnel_stage": row["funnel_stage"],
                 "correlation_state": row["correlation_state"],
                 "occurrence_count": row["occurrence_count"],
+                "canonical_alert_id": str(row["canonical_alert_id"])
+                if row["canonical_alert_id"] is not None
+                else None,
+                "is_witness": bool(row.get("is_case_witness"))
+                if isinstance(row, Mapping)
+                else False,
             }
             for row in result.mappings()
         ]
@@ -1209,6 +1656,33 @@ class CandidateDiscovery:
 
         member_set = set(members)
 
+        graph_observations = dict(observations)
+        witness_observation_keys: list[str] = []
+        for alert in alert_data:
+            if alert.get("funnel_stage") != "deduplicated":
+                continue
+            alert_id = str(alert.get("id") or "")
+            if not alert_id:
+                continue
+            entities = extract_identity_entities(alert)
+            witness_key = f"dedup:{alert_id}"
+            graph_observations[witness_key] = Observation(
+                signature=witness_key,
+                alert_ids=[alert_id],
+                role="deduplicated:witness",
+                techniques=[str(t) for t in (alert.get("mitre_techniques") or [])],
+                hosts=entities["hosts"],
+                users=entities["users"],
+                ips=entities["src_ips"] + entities["dst_ips"],
+                domains=entities["domains"],
+                hashes=entities["hashes"],
+                process_names=entities["processes"],
+                first_seen=alert.get("event_time") or alert.get("created_at"),
+                last_seen=alert.get("event_time") or alert.get("created_at"),
+                time_quality="deduplicated",
+            )
+            witness_observation_keys.append(witness_key)
+
         observation_payload: list[dict[str, Any]] = []
         alert_to_observation: dict[str, str] = {}
         for key in members:
@@ -1225,19 +1699,72 @@ class CandidateDiscovery:
                     "users": [str(v) for v in (obs.users or [])],
                     "ips": [str(v) for v in (obs.ips or [])],
                     "domains": [str(v) for v in (obs.domains or [])],
+                    "hashes": [str(v) for v in (obs.hashes or [])],
+                    "process_guids": [str(v) for v in (obs.process_guids or [])],
+                    "process_names": [str(v) for v in (obs.process_names or [])],
+                    "urls": [str(v) for v in (obs.urls or [])],
+                    "files": [str(v) for v in (obs.files or [])],
+                    "registry_keys": [str(v) for v in (obs.registry_keys or [])],
+                    "commands": [str(v) for v in (obs.commands or [])],
+                    "entity_artifacts": {
+                        str(kind): [str(value) for value in values]
+                        for kind, values in (obs.entity_artifacts or {}).items()
+                    },
                     "alert_ids": alert_ids,
                     "alert_count": len(alert_ids),
                     "first_seen": obs.first_seen,
                     "last_seen": obs.last_seen,
                     "time_quality": obs.time_quality,
+                    "search_windows": [dict(window) for window in obs.search_windows],
                     # The engine already scored with these (L2 reads both); the
                     # inspect view needs them to show the campaign's ATT&CK
                     # stories and kill-chain coverage instead of only counts.
                     "stories": [str(story) for story in (obs.stories or [])],
                     "kill_chain": [str(phase) for phase in (obs.kill_chain or [])],
+                    "normalizer_version": obs.normalizer_version,
+                    "catalog_version": obs.catalog_version,
+                    "role_family": obs.role_family,
+                    "role_detail": obs.role_detail,
+                    "c2_family": obs.c2_family,
                     "tokens": observation_token_payload(obs),
                 }
             )
+
+        for witness_key in witness_observation_keys:
+            witness = graph_observations[witness_key]
+            witness_alert = next(
+                (a for a in alert_data if str(a.get("id")) == witness_key.split(":", 1)[-1]),
+                {},
+            )
+            observation_payload.append({
+                "observation_key": witness_key,
+                "role": "deduplicated:witness",
+                "is_witness": True,
+                "canonical_alert_id": witness_alert.get("canonical_alert_id"),
+                "techniques": [str(t) for t in witness.techniques],
+                "hosts": witness.hosts,
+                "users": witness.users,
+                "ips": witness.ips,
+                "domains": witness.domains,
+                "hashes": witness.hashes,
+                "process_guids": witness.process_guids,
+                "process_names": witness.process_names,
+                "urls": witness.urls,
+                "files": witness.files,
+                "registry_keys": witness.registry_keys,
+                "commands": witness.commands,
+                "entity_artifacts": witness.entity_artifacts,
+                "alert_ids": witness.alert_ids,
+                "alert_count": len(witness.alert_ids),
+                "first_seen": witness.first_seen,
+                "last_seen": witness.last_seen,
+                "time_quality": witness.time_quality,
+                "search_windows": [],
+                "stories": witness.stories,
+                "kill_chain": witness.kill_chain,
+                "tokens": observation_token_payload(witness),
+                "deduplicated": True,
+            })
 
         pair_payload: list[dict[str, Any]] = [
             {
@@ -1255,15 +1782,32 @@ class CandidateDiscovery:
             if key_a in member_set and key_b in member_set
         ]
         pair_payload.sort(key=lambda pair: pair["score"], reverse=True)
+        full_pair_payload = pair_payload
+        pair_limit = _bounded_env_int(
+            "AISOC_CORRELATION_PAIR_DETAIL_LIMIT",
+            500,
+            minimum=50,
+            maximum=5_000,
+        )
+        pair_payload = full_pair_payload[:pair_limit]
 
         timeline: list[dict[str, Any]] = []
         for alert in alert_data:
             alert_id = str(alert.get("id"))
+            is_deduplicated = (
+                alert.get("funnel_stage") == "deduplicated"
+                or bool(alert.get("is_witness"))
+            )
             timeline.append(
                 {
                     "alert_id": alert_id,
-                    "observation_key": alert_to_observation.get(alert_id),
+                    "observation_key": (
+                        f"dedup:{alert_id}" if is_deduplicated
+                        else alert_to_observation.get(alert_id)
+                    ),
                     "title": alert.get("title"),
+                    "rule_name": alert.get("rule_name"),
+                    "search_name": alert.get("search_name") or alert.get("rule_name"),
                     # Analytic name from llm_payload.rule.title — distinct from
                     # alerts.title, which mirrors the search_name.
                     "payload_title": alert.get("payload_title"),
@@ -1273,28 +1817,46 @@ class CandidateDiscovery:
                         str(t) for t in (alert.get("mitre_techniques") or [])
                     ],
                     "funnel_stage": alert.get("funnel_stage"),
-                    "deduplicated": alert.get("funnel_stage") == "deduplicated",
+                    "deduplicated": is_deduplicated,
+                    "is_witness": is_deduplicated,
+                    "canonical_alert_id": alert.get("canonical_alert_id"),
                     "occurrence_count": alert.get("occurrence_count"),
                 }
             )
         # Deterministic order even when a row's time is NULL.
         timeline.sort(key=lambda event: str(event.get("time") or ""))
 
+        node_graph = self._build_graph(
+            members + witness_observation_keys,
+            graph_observations,
+            pair_payload,
+            observation_mode="node",
+        )
+        edge_graph = self._build_graph(
+            members + witness_observation_keys,
+            graph_observations,
+            pair_payload,
+            observation_mode="edge",
+        )
+
         return {
             "observations": observation_payload,
             "pair_scores": pair_payload,
+            "pair_payload_truncated": len(full_pair_payload) > pair_limit,
+            "pair_payload_total": len(full_pair_payload),
+            "pair_payload_limit": pair_limit,
             "timeline": timeline,
-            "graph": self._build_graph(
-                members, observations, pair_payload, observation_mode=observation_mode
-            ),
+            "graph": edge_graph if observation_mode == "edge" else node_graph,
+            "graph_node": node_graph,
+            "graph_edge": edge_graph,
             "score_breakdown": {
-                "l1": sum(pair["l1"] for pair in pair_payload),
-                "l2": sum(pair["l2"] for pair in pair_payload),
-                "l3": sum(pair["l3"] for pair in pair_payload),
+                "l1": sum(pair["l1"] for pair in full_pair_payload),
+                "l2": sum(pair["l2"] for pair in full_pair_payload),
+                "l3": sum(pair["l3"] for pair in full_pair_payload),
                 "theta": self.theta,
                 # Strongest link (the θ comparison) and the evidence total. The
                 # inspect view shows both and never calls one of them "score".
-                "peak_score": pair_payload[0]["score"] if pair_payload else 0,
+                "peak_score": full_pair_payload[0]["score"] if full_pair_payload else 0,
                 "component_score": evidence_score,
             },
         }
@@ -1337,6 +1899,7 @@ class CandidateDiscovery:
         endpoints_by_observation: dict[str, list[dict[str, Any]]] = {}
         #: Unordered entity pair → the accumulated role edge between them.
         role_edges: dict[tuple[str, str], dict[str, Any]] = {}
+        window_alert_ids: dict[str, set[str]] = {}
 
         def ensure_entity_node(token: dict[str, Any], entity_id: str, entity_kind: str) -> None:
             entity_node = nodes.get(entity_id)
@@ -1367,11 +1930,66 @@ class CandidateDiscovery:
                     "id": node_id,
                     "kind": "observation",
                     "label": str(label),
+                    "deduplicated": key.startswith("dedup:"),
                     "alert_count": len(obs.alert_ids or []),
                     "techniques": [str(t) for t in (obs.techniques or [])],
                     "kill_chain": [str(phase) for phase in (obs.kill_chain or [])],
                     "observation_key": key,
                 }
+
+            for window in obs.search_windows:
+                if not isinstance(window, dict):
+                    continue
+                window_id = str(window.get("window_id") or "")
+                if not window_id:
+                    continue
+                window_node_id = f"window:{window_id}"
+                earliest = str(window.get("earliest") or "unknown")
+                latest = str(window.get("latest") or "unknown")
+                scoped_window_alerts = {
+                    str(alert_id) for alert_id in (window.get("alert_ids") or [])
+                }
+                window_alert_ids.setdefault(window_node_id, set()).update(scoped_window_alerts)
+                existing_window = nodes.get(window_node_id)
+                nodes.setdefault(window_node_id, {
+                    "id": window_node_id,
+                    "kind": "time_window",
+                    "label": f"{earliest} → {latest}",
+                    "alert_count": len(scoped_window_alerts),
+                    "earliest": earliest,
+                    "latest": latest,
+                    "search_time": window.get("search_time"),
+                    "configured_earliest": window.get("configured_earliest"),
+                    "configured_latest": window.get("configured_latest"),
+                    "source": window.get("source"),
+                    "rule_id": window.get("rule_id"),
+                    "rule_name": window.get("rule_name"),
+                    "duration_seconds": window.get("duration_seconds", 0),
+                    "quality": window.get("quality"),
+                    "specificity": window.get("specificity"),
+                    "normalizer_version": window.get("normalizer_version"),
+                    "score_contribution": 0,
+                    "observations": [key],
+                })
+                if existing_window is not None:
+                    existing_window["alert_count"] = len(window_alert_ids[window_node_id])
+                    existing_window["observations"] = sorted(set(existing_window.get("observations") or []) | {key})
+                source_node = node_id if keep_node else (
+                    str(endpoints[0]["node_id"])
+                    if endpoints
+                    else None
+                )
+                if source_node and source_node in nodes:
+                    edges.append({
+                        "id": f"{source_node}~{window_node_id}",
+                        "source": source_node,
+                        "target": window_node_id,
+                        "kind": "EVALUATED_IN",
+                        "weight": 0,
+                        "threshold_met": True,
+                        "observations": [key],
+                        "alert_count": len(scoped_window_alerts),
+                    })
 
             linked: set[str] = set()
             for token in tokens:
@@ -1487,11 +2105,20 @@ class CandidateDiscovery:
                 }
             )
 
+        total_nodes = len(nodes)
+        total_edges = len(edges)
+        kept_nodes = {str(node["id"]): node for node in nodes.values()}
+
         return {
-            "nodes": list(nodes.values()),
+            "nodes": list(kept_nodes.values()),
             "edges": edges,
             "theta": self.theta,
             "observation_mode": "node" if node_mode else "edge",
+            "truncated": False,
+            "total_nodes": total_nodes,
+            "total_edges": total_edges,
+            "node_limit": total_nodes,
+            "edge_limit": total_edges,
         }
 
     def _theme_from_entities(

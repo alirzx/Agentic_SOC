@@ -263,6 +263,8 @@ async def backfill(conn, args):
         rows = await conn.fetch(
             """SELECT a.id FROM alerts a WHERE a.tenant_id=$1
             AND ($2::uuid IS NULL OR a.connector_id=$2) AND ($3::uuid IS NULL OR a.id>$3)
+            AND ($5='all' OR (a.canonical_alert_id IS NULL
+              AND a.funnel_stage IS DISTINCT FROM 'deduplicated'))
             AND EXISTS (SELECT 1 FROM workspace_tkg_bindings b WHERE b.enabled
               AND (b.tenant_id,b.connector_id)=(a.tenant_id,a.connector_id))
             ORDER BY a.id LIMIT $4""",
@@ -270,18 +272,21 @@ async def backfill(conn, args):
             args.connector,
             args.after,
             args.batch,
+            getattr(args, "delivery_scope", "canonical"),
         )
         if args.apply:
             await conn.execute(
-                """SELECT tkg_enqueue(a,b) FROM alerts a JOIN workspace_tkg_bindings b
+                """SELECT tkg_enqueue_scoped(a,b,$3) FROM alerts a JOIN workspace_tkg_bindings b
               ON (a.tenant_id,a.connector_id)=(b.tenant_id,b.connector_id)
               WHERE a.tenant_id=$1 AND a.id=ANY($2::uuid[]) AND b.enabled""",
                 args.workspace,
                 [r["id"] for r in rows],
+                getattr(args, "delivery_scope", "canonical"),
             )
     if rows:
         await asyncio.sleep(len(rows) / args.rate)
-    print(json.dumps({"apply": args.apply, "examined": len(rows), "after": str(rows[-1]["id"]) if rows else None}))
+    print(json.dumps({"apply": args.apply, "delivery_scope": getattr(args, "delivery_scope", "canonical"),
+                      "examined": len(rows), "after": str(rows[-1]["id"]) if rows else None}))
 
 
 async def refresh_receipts(conn, http, args):
@@ -327,6 +332,7 @@ async def main():
     parser.add_argument("--after", type=UUID)
     parser.add_argument("--batch", type=int, choices=range(1, 101), default=10, metavar="1..100")
     parser.add_argument("--rate", type=int, choices=range(1, 6))
+    parser.add_argument("--delivery-scope", choices=("canonical", "all"), default="canonical")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     if args.mode != "run" and not args.workspace:

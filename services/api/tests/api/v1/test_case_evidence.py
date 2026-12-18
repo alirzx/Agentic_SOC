@@ -1,9 +1,7 @@
-"""Evidence-union tests for a case's correlation view.
+"""Canonical-winner witness evidence tests for a case's correlation view.
 
-A case's evidence is ``alert_ids`` ∪ ``alerts.case_id`` ∪ soft-dedup losers
-whose ``deduplicated_into:<winner>`` tag points at a member. The third source is
-what lets a campaign the engine collapsed (114 alerts → 9 canonical) be drawn
-and scored at full size.
+A case's member evidence is canonical ``alert_ids`` ∪ canonical ``alerts.case_id``.
+Soft-dedup loser IDs are attached as witness evidence but never member IDs.
 """
 
 from __future__ import annotations
@@ -56,8 +54,9 @@ def _alert(alert_id, *, case_id=None):
     return SimpleNamespace(id=UUID(alert_id), case_id=case_id)
 
 
-def test_union_covers_ownership_and_dedup_losers():
-    a, b, c, loser = (str(uuid4()) for _ in range(4))
+def test_union_covers_canonical_winners_and_dedup_witnesses():
+    a, b, c = (str(uuid4()) for _ in range(3))
+    loser = str(uuid4())
     # a is cached and owned, b is cached but unowned (writer has not stamped it),
     # c is cached but now belongs to another case.
     owned = [_alert(a, case_id=CASE), _alert(b), _alert(c, case_id=OTHER)]
@@ -66,7 +65,7 @@ def test_union_covers_ownership_and_dedup_losers():
     _row, evidence = asyncio.run(_case_evidence(db, CASE, uuid4()))
 
     assert evidence == sorted([a, b, loser])
-    assert any("deduplicated_into" in sql for sql in db.statements)
+    assert any("canonical_alert_id" in sql or "deduplicated_into" in sql for sql in db.statements)
 
 
 def test_foreign_case_alert_is_not_evidence():

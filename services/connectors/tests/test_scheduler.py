@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from app.db.connector_repo import ConnectorInstance
-from app.scheduler import ConnectorScheduler, _coerce_poll_interval
+from app.scheduler import ConnectorScheduler, _canonical_splunk_rule_name, _coerce_poll_interval
 
 
 def _make_instance(
@@ -85,8 +85,129 @@ def test_poll_interval_passes_through_valid():
 
 
 # ---------------------------------------------------------------------------
+# last-event watermark extraction
+# ---------------------------------------------------------------------------
+
+
+def test_extract_last_event_at_accepts_splunk_created_at_and_time():
+    from app.scheduler import _extract_last_event_at
+
+    assert _extract_last_event_at([
+        {
+            "created_at": "2026-12-11T10:00:00+03:30",
+            "@timestamp": None,
+            "timestamp": None,
+        },
+        {
+            "created_at": None,
+            "@timestamp": None,
+            "timestamp": None,
+            "_time": "1796969537",
+        },
+    ]) is not None
+
+
+# ---------------------------------------------------------------------------
 # _poll_one happy path
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_prepare_splunk_rule_context_refreshes_stale_catalog_and_injects_loader(monkeypatch):
+    tenant_id = uuid.uuid4()
+    connector_id = uuid.uuid4()
+    connector = MagicMock()
+    entry = {
+        "rule_name": "Rule A",
+        "spl": "`sysmon` | stats count by dest",
+        "macros": [{"name": "sysmon", "definition": "index=*"}],
+    }
+    connector.fetch_rule_context_entries = AsyncMock(return_value=[entry])
+    scheduler = ConnectorScheduler(
+        engine=_FakeEngine([]),
+        ingest_client=_FakeIngestClient(),
+        vault=_FakeVault(),
+    )
+    # The snapshot TTL is 24h, so only a snapshot older than that is stale.
+    freshness = AsyncMock(return_value=(datetime.now(UTC) - timedelta(hours=25), 1))
+    replace = AsyncMock(return_value=1)
+    load = AsyncMock(return_value={"rule a": entry})
+    monkeypatch.setattr("app.scheduler.latest_rule_context_refresh", freshness)
+    monkeypatch.setattr("app.scheduler.replace_rule_context_snapshot", replace)
+    monkeypatch.setattr("app.scheduler.load_rule_contexts", load)
+
+    snapshot = await scheduler._prepare_splunk_rule_context(
+        tenant_id=tenant_id,
+        connector_id=connector_id,
+        connector=connector,
+        force=False,
+    )
+
+    assert snapshot == [entry]
+    connector.fetch_rule_context_entries.assert_awaited_once_with()
+    connector.set_rule_context_loader.assert_called_once()
+    replace.assert_awaited_once()
+    loader = connector.set_rule_context_loader.call_args.args[0]
+    assert await loader(["Rule A"]) == {"rule a": entry}
+    load.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_prepare_splunk_rule_context_reuses_snapshot_within_24h(monkeypatch):
+    """A two-hour-old snapshot is fresh: no Splunk REST call on that poll."""
+    connector = MagicMock()
+    connector.fetch_rule_context_entries = AsyncMock(return_value=[])
+    scheduler = ConnectorScheduler(
+        engine=_FakeEngine([]),
+        ingest_client=_FakeIngestClient(),
+        vault=_FakeVault(),
+    )
+    monkeypatch.setattr(
+        "app.scheduler.latest_rule_context_refresh",
+        AsyncMock(return_value=(datetime.now(UTC) - timedelta(hours=2), 1500)),
+    )
+    replace = AsyncMock()
+    monkeypatch.setattr("app.scheduler.replace_rule_context_snapshot", replace)
+
+    snapshot = await scheduler._prepare_splunk_rule_context(
+        tenant_id=uuid.uuid4(),
+        connector_id=uuid.uuid4(),
+        connector=connector,
+        force=False,
+    )
+
+    assert snapshot is None
+    connector.fetch_rule_context_entries.assert_not_awaited()
+    replace.assert_not_awaited()
+    connector.set_rule_context_loader.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_prepare_splunk_rule_context_keeps_polling_when_sync_fails(monkeypatch):
+    connector = MagicMock()
+    connector.fetch_rule_context_entries = AsyncMock(side_effect=RuntimeError("Splunk unavailable"))
+    scheduler = ConnectorScheduler(
+        engine=_FakeEngine([]),
+        ingest_client=_FakeIngestClient(),
+        vault=_FakeVault(),
+    )
+    monkeypatch.setattr(
+        "app.scheduler.latest_rule_context_refresh",
+        AsyncMock(return_value=(None, 0)),
+    )
+    replace = AsyncMock()
+    monkeypatch.setattr("app.scheduler.replace_rule_context_snapshot", replace)
+
+    snapshot = await scheduler._prepare_splunk_rule_context(
+        tenant_id=uuid.uuid4(),
+        connector_id=uuid.uuid4(),
+        connector=connector,
+        force=False,
+    )
+
+    assert snapshot is None
+    connector.set_rule_context_loader.assert_called_once()
+    replace.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -976,6 +1097,92 @@ async def test_reload_registers_active_not_paused_job():
         assert all(d["paused"] is False for d in diag), f"a job is paused: {diag}"
     finally:
         aps.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_splunk_rule_catalog_upsert_preserves_tenant_override():
+    class _CatalogConnection:
+        def __init__(self) -> None:
+            self.statements: list[str] = []
+            self.params: list[dict[str, Any]] = []
+
+        async def execute(self, statement: Any, params: dict[str, Any] | None = None) -> None:
+            self.statements.append(str(statement))
+            self.params.append(params or {})
+
+    class _CatalogBegin:
+        def __init__(self, conn: _CatalogConnection) -> None:
+            self.conn = conn
+
+        async def __aenter__(self) -> _CatalogConnection:
+            return self.conn
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+    class _CatalogEngine:
+        def __init__(self) -> None:
+            self.conn = _CatalogConnection()
+
+        def begin(self) -> _CatalogBegin:
+            return _CatalogBegin(self.conn)
+
+    engine = _CatalogEngine()
+    connector = MagicMock()
+    connector.fetch_rule_catalog_entries = AsyncMock()
+    live_entry = {
+        "rule_name": "Access - Account Deleted - Rule",
+        "content_name": "Account Deleted",
+        "rule_id": None,
+        "security_domain": None,
+        "output_fields": ["src_user", "user"],
+    }
+
+    scheduler = ConnectorScheduler(engine=engine, ingest_client=_FakeIngestClient(), vault=_FakeVault())
+    tenant_id = uuid.UUID("00000000-0000-0000-0000-000000000001")
+
+    await scheduler._refresh_splunk_rule_catalog(
+        tenant_id=tenant_id,
+        connector_id=uuid.uuid4(),
+        connector=connector,
+        normalized=[],
+        force=True,
+        live_entries=[live_entry],
+    )
+
+    connector.fetch_rule_catalog_entries.assert_not_awaited()
+    upsert_sql = "\n".join(engine.conn.statements)
+    assert "WHERE NOT EXISTS" not in upsert_sql
+    assert "DELETE FROM correlation_rule_catalog" not in upsert_sql
+    assert "CAST(:rule_name AS varchar)" in upsert_sql
+    assert "CAST(:tenant_id AS uuid)" in upsert_sql
+    assert "LEFT JOIN LATERAL" in upsert_sql
+    assert "FROM correlation_rule_catalog seed" in upsert_sql
+    assert "seed.content_name" not in upsert_sql
+    assert "regexp_replace" not in upsert_sql
+    assert "seed.rule_name IN" in upsert_sql
+    assert "CAST(:canonical_rule_name AS varchar)" in upsert_sql
+    assert "LIMIT 1" in upsert_sql
+    assert engine.conn.params[0]["canonical_rule_name"] == (
+        "ESCU - Access - Account Deleted - Rule"
+    )
+    assert _canonical_splunk_rule_name(" 'ESCU - Access - Account Deleted - Rule' ") == (
+        "ESCU - Access - Account Deleted - Rule"
+    )
+    assert "|| CAST(:field_kinds AS jsonb)" in upsert_sql
+    assert "global_row.output_fields" in upsert_sql
+    assert "jsonb_array_elements_text" in upsert_sql
+    assert "COALESCE(correlation_rule_catalog.output_fields, '[]'::jsonb)" in upsert_sql
+    assert "COALESCE(EXCLUDED.output_fields, '[]'::jsonb)" in upsert_sql
+    assert "global_row.observation_shape" in upsert_sql
+    assert "global_row.observation_key_columns" in upsert_sql
+    assert "THEN global_row.observation_key_columns" in upsert_sql
+    assert "THEN global_row.key_columns_by_kind" in upsert_sql
+    assert "WHEN correlation_rule_catalog.scope = 'operator'" in upsert_sql
+    assert "COALESCE(EXCLUDED.role_family, correlation_rule_catalog.role_family)" in upsert_sql
+    assert "COALESCE(EXCLUDED.role_detail, correlation_rule_catalog.role_detail)" in upsert_sql
+    assert "COALESCE(EXCLUDED.c2_family, correlation_rule_catalog.c2_family)" in upsert_sql
+    assert "NULLIF(EXCLUDED.schema_hash, repeat('0', 64))" in upsert_sql
 
 
 @pytest.mark.asyncio

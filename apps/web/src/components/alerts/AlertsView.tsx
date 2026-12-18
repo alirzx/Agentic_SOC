@@ -306,6 +306,7 @@ const FUNNEL_STAGE_QUERY = new Set<string>([
 export function AlertsView() {
   const searchParams = useSearchParams();
   const stageFromUrl = searchParams.get('funnel_stage');
+  const ruleNamesFromUrl = searchParams.getAll('rule_names');
   const initialStage =
     stageFromUrl && FUNNEL_STAGE_QUERY.has(stageFromUrl)
       ? (stageFromUrl as FunnelStage)
@@ -314,6 +315,7 @@ export function AlertsView() {
     page: 1,
     pageSize: 25,
     funnel_stage: initialStage,
+    rule_names: ruleNamesFromUrl.length > 0 ? ruleNamesFromUrl : undefined,
   });
   // Default to the alert grid; analysts can flip to the entity-centric
   // Risk-Based Alerting queue from the header tabs.

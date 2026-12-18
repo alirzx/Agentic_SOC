@@ -31,7 +31,7 @@ import {
   type CandidateGraphHandle,
 } from '@/components/candidates/CandidateGraphView';
 import { EntityDetailCard } from '@/components/correlation/GraphEntityPanel';
-import { buildEntityTimeline } from '@/lib/entityTimeline';
+import { buildEntityTimeline, buildTimelineFromObservationKeys } from '@/lib/entityTimeline';
 
 import { MAX_EXPAND_LAYERS } from '@/lib/graphBudget';
 
@@ -71,7 +71,7 @@ export interface CorrelationInspectModalProps {
   onExcludeAlert?: (alertId: string) => void;
   /** Shown instead of the view when the payload never arrives. */
   emptyMessage?: string;
-  /** Graph projection in use, and the control that flips it (owner re-fetches). */
+  /** Graph projection in use, and the control that flips it locally. */
   observationMode?: 'node' | 'edge';
   onToggleObservationMode?: (mode: 'node' | 'edge') => void;
 }
@@ -83,6 +83,21 @@ const ENTITY_KINDS: Array<{ key: keyof CandidateDetail['entities']; kind: string
   { key: 'users', kind: 'user' },
   { key: 'ips', kind: 'ip' },
   { key: 'domains', kind: 'domain' },
+  { key: 'hashes', kind: 'hash' },
+  { key: 'process_guids', kind: 'process_guid' },
+  { key: 'process_names', kind: 'process_name' },
+  { key: 'urls', kind: 'url' },
+  { key: 'files', kind: 'file' },
+  { key: 'registry_keys', kind: 'registry' },
+  { key: 'commands', kind: 'command' },
+  { key: 'user_agents', kind: 'user_agent' },
+  { key: 'signatures', kind: 'signature' },
+  { key: 'email_addresses', kind: 'email_address' },
+  { key: 'email_subjects', kind: 'email_subject' },
+  { key: 'services', kind: 'service' },
+  { key: 'registry_values', kind: 'registry_value' },
+  { key: 'cloud_resources', kind: 'cloud_resource' },
+  { key: 'certificates', kind: 'certificate' },
 ];
 
 /**
@@ -123,6 +138,67 @@ function prettyObservationKey(key: string): string {
       : `entity · ${technique}`;
   }
   return key;
+}
+
+export interface ObservationLabelProvenance {
+  observationKey: string;
+  label: string;
+  basis: string;
+  basisValue: string | null;
+  ruleNames: string[];
+  techniques: string[];
+  catalogVersion: string | null;
+  normalizerVersion: string | null;
+}
+
+export function buildObservationLabelProvenance(
+  observation: CandidateObservation,
+  timeline: readonly CandidateTimelineEvent[]
+): ObservationLabelProvenance {
+  const events = timeline.filter((event) =>
+    (observation.alert_ids ?? []).includes(event.alert_id)
+  );
+  const ruleNames = [...new Set([
+    ...events.flatMap((event) => [event.rule_name, event.search_name]),
+    ...(observation.search_windows ?? []).map((window) => window.rule_name),
+  ].filter((value): value is string => Boolean(value?.trim())))];
+  const role = observation.role?.trim() || 'unknown';
+  const normalizedRole = role.toLowerCase();
+  const c2Family = observation.c2_family?.trim();
+  const roleFamily = observation.role_family?.trim();
+  const roleDetail = observation.role_detail?.trim();
+  const catalogRole = roleFamily
+    ? `${roleFamily}${roleDetail ? `:${roleDetail}` : ''}`
+    : null;
+
+  let basis = 'Rule, operator, or MITRE classification';
+  let basisValue: string | null = null;
+  if (role === 'deduplicated:witness') {
+    basis = 'Synthetic deduplicated witness';
+    basisValue = 'Copied from the canonical alert relationship';
+  } else if (c2Family && normalizedRole === `c2:${c2Family.toLowerCase()}`) {
+    basis = 'Rule catalog C2 family';
+    basisValue = c2Family;
+  } else if (catalogRole && normalizedRole === catalogRole.toLowerCase()) {
+    basis = 'Rule catalog role metadata';
+    basisValue = catalogRole;
+  } else if (normalizedRole === 'general:intrusion' || normalizedRole === 'general') {
+    basis = 'Generic fallback';
+    basisValue = 'No specific catalog, rule, C2, or MITRE role resolved';
+  } else if ((observation.techniques ?? []).length > 0) {
+    basisValue = (observation.techniques ?? []).join(', ');
+  }
+
+  return {
+    observationKey: observation.observation_key,
+    label: role,
+    basis,
+    basisValue,
+    ruleNames,
+    techniques: [...new Set(observation.techniques ?? [])],
+    catalogVersion: observation.catalog_version?.trim() || null,
+    normalizerVersion: observation.normalizer_version?.trim() || null,
+  };
 }
 
 /**
@@ -174,6 +250,34 @@ function sameDay(a?: string | null, b?: string | null): boolean {
 }
 
 /** Gap marker between two timeline events, so pauses in an attack are legible. */
+export function filterDeduplicatedGraph<T extends { nodes: CandidateGraphNode[]; edges: CandidateGraphEdge[] }>(
+  graph: T | null,
+  hideDedup: boolean,
+  dedupObservationKeys: ReadonlySet<string>,
+): T | null {
+  if (!graph || !hideDedup || dedupObservationKeys.size === 0) return graph;
+
+  const hiddenNodeIds = new Set(
+    graph.nodes
+      .filter((node) => node.observation_key && dedupObservationKeys.has(node.observation_key))
+      .map((node) => node.id)
+  );
+  const edges = graph.edges.filter((edge) => {
+    if (hiddenNodeIds.has(edge.source) || hiddenNodeIds.has(edge.target)) return false;
+    const keys = edge.observations ?? [];
+    return !(keys.length > 0 && keys.every((key) => dedupObservationKeys.has(key)));
+  });
+  const used = new Set<string>();
+  for (const edge of edges) {
+    used.add(edge.source);
+    used.add(edge.target);
+  }
+  const nodes = graph.nodes.filter(
+    (node) => !hiddenNodeIds.has(node.id) && used.has(node.id)
+  );
+  return { ...graph, nodes, edges };
+}
+
 function gapLabel(previous: string | null | undefined, current: string | null | undefined): string | null {
   if (!previous || !current) return null;
   const delta = new Date(current).getTime() - new Date(previous).getTime();
@@ -184,8 +288,8 @@ function gapLabel(previous: string | null | undefined, current: string | null | 
 /**
  * One row of the Alerts table.
  *
- * Extracted because the canonical alerts and the soft-dedup witnesses behind
- * their own accordion have to render identically — two copies of this markup
+ * Extracted for canonical alerts only. Hidden dedup loser rows are represented
+ * through canonical winner occurrence counts, not separate table markup.
  * would drift apart the first time either side gained a column.
  */
 function AlertRow({
@@ -211,7 +315,7 @@ function AlertRow({
         {event.deduplicated && (
           <span
             className="mt-1 inline-flex items-center gap-1 rounded border border-violet-500/30 bg-violet-500/10 px-1 py-0.5 text-[9px] uppercase tracking-wide text-violet-300"
-            title="Soft-deduplicated evidence: still a case witness and still scored, but hidden from the Alerts workbench. The canonical alert is the one it was merged into."
+            title="Hidden deduplicated occurrence: represented through the canonical winner and excluded from independent evidence."
           >
             {'deduplicated'}
             {event.occurrence_count && event.occurrence_count > 1
@@ -281,14 +385,15 @@ export function CorrelationInspectModal({
   // row: the right side of that row repeated the tab counts and the span, which
   // is the space a control actually worth clicking should use.
   const [scopeOpen, setScopeOpen] = useState(false);
-  // Soft-dedup witnesses are copies of alerts the workbench already shows once —
-  // the same set the TKG attribution table hides behind its `dedup hidden` chip.
-  // They stay in the scores (they are case evidence), but 89 copies of one alert
-  // drown a graph of nine real actions, so the default view leaves them out.
+  // Hidden dedup losers remain occurrence rows behind a canonical winner.
+  // They are excluded from the score and from the visible member/evidence set.
   const [hideDedup, setHideDedup] = useState(true);
   // The dedup rows still exist one click away: an accordion under the table, not
   // a separate tab and not a hidden count.
   const [dedupOpen, setDedupOpen] = useState(false);
+  const [visibleTimelineCount, setVisibleTimelineCount] = useState(50);
+  const [visibleObservationCount, setVisibleObservationCount] = useState(50);
+  const [visibleAlertCount, setVisibleAlertCount] = useState(50);
 
   // The rail is the first thing an analyst wants when the modal opens, so it
   // shows itself — then steps aside after a few seconds so the graph gets the
@@ -310,6 +415,7 @@ export function CorrelationInspectModal({
   // Expand / focus / hide live in the canvas; the rail drives them by handle.
   const graphRef = useRef<CandidateGraphHandle | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [selectedEdge, setSelectedEdge] = useState<CandidateGraphEdge | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
   // How many neighbour layers the Expand button has revealed for the node the
   // inspector is showing. Reset whenever a different node is opened.
@@ -335,6 +441,8 @@ export function CorrelationInspectModal({
   // 'css' = overlay fallback, 'off' = inline.
   const graphPanelRef = useRef<HTMLDivElement>(null);
   const [graphFullscreen, setGraphFullscreen] = useState<'off' | 'native' | 'css'>('off');
+  const graphFullscreenIntentRef = useRef<'off' | 'native' | 'css'>('off');
+  const preserveProjectionFullscreenRef = useRef(false);
   const graphMaximised = graphFullscreen !== 'off';
 
   // Reset the view whenever a different candidate is opened — otherwise the
@@ -347,7 +455,11 @@ export function CorrelationInspectModal({
     setActiveTab('graph');
     setSelectedNode(null);
     setSelectedEdgeId(null);
+    setSelectedEdge(null);
     setFocusId(null);
+    setVisibleTimelineCount(50);
+    setVisibleObservationCount(50);
+    setVisibleAlertCount(50);
   }
 
   useEffect(() => {
@@ -363,11 +475,19 @@ export function CorrelationInspectModal({
   useEffect(() => {
     const onFullscreenChange = () => {
       const panel = graphPanelRef.current;
-      const active = panel !== null && document.fullscreenElement === panel;
-      setGraphFullscreen((current) => {
-        if (active) return 'native';
-        return current === 'native' ? 'off' : current;
-      });
+      const active =
+        document.fullscreenElement === document.documentElement ||
+        document.fullscreenElement === panel;
+      if (active) {
+        graphFullscreenIntentRef.current = 'native';
+        setGraphFullscreen('native');
+        return;
+      }
+      if (graphFullscreenIntentRef.current === 'native') {
+        if (preserveProjectionFullscreenRef.current) return;
+        graphFullscreenIntentRef.current = 'off';
+        setGraphFullscreen('off');
+      }
     };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
@@ -395,7 +515,8 @@ export function CorrelationInspectModal({
     if (!panel) return;
 
     if (graphFullscreen !== 'off') {
-      if (document.fullscreenElement === panel) {
+      graphFullscreenIntentRef.current = 'off';
+      if (document.fullscreenElement) {
         void document.exitFullscreen().catch(() => undefined);
       }
       setGraphFullscreen('off');
@@ -406,14 +527,68 @@ export function CorrelationInspectModal({
     // promise that never settles, so awaiting it left the button looking dead.
     // Assume native and downgrade to the overlay when the document never
     // actually became full screen.
+    graphFullscreenIntentRef.current = 'native';
     setGraphFullscreen('native');
-    const request = panel.requestFullscreen?.();
-    if (request) void request.catch(() => setGraphFullscreen('css'));
-    window.setTimeout(() => {
-      if (document.fullscreenElement !== panel) {
-        setGraphFullscreen((current) => (current === 'native' ? 'css' : current));
+    const request = document.documentElement.requestFullscreen?.();
+    if (!request) {
+      graphFullscreenIntentRef.current = 'css';
+      setGraphFullscreen('css');
+      return;
+    }
+    void request.catch(() => {
+      graphFullscreenIntentRef.current = 'css';
+      setGraphFullscreen('css');
+    });
+  };
+
+  useEffect(() => {
+    if (graphFullscreenIntentRef.current !== 'native') return;
+    const panel = graphPanelRef.current;
+    if (!panel || document.fullscreenElement === document.documentElement) return;
+    const timer = window.setTimeout(() => {
+      if (graphFullscreenIntentRef.current !== 'native') return;
+      if (document.fullscreenElement === document.documentElement) return;
+      const request = document.documentElement.requestFullscreen?.();
+      if (!request) {
+        graphFullscreenIntentRef.current = 'css';
+        setGraphFullscreen('css');
+      } else {
+        void request.catch(() => {
+          graphFullscreenIntentRef.current = 'css';
+          setGraphFullscreen('css');
+        });
       }
-    }, 320);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [observationMode]);
+
+  const toggleObservationProjectionMode = (mode: 'node' | 'edge') => {
+    if (graphFullscreenIntentRef.current === 'native') {
+      preserveProjectionFullscreenRef.current = true;
+    }
+    onToggleObservationMode?.(mode);
+
+    if (graphFullscreenIntentRef.current === 'native') {
+      const panel = graphPanelRef.current;
+      window.setTimeout(() => {
+        if (!panel || graphFullscreenIntentRef.current !== 'native') return;
+        if (document.fullscreenElement !== document.documentElement) {
+          const request = document.documentElement.requestFullscreen?.();
+          if (!request) {
+            graphFullscreenIntentRef.current = 'css';
+            setGraphFullscreen('css');
+          } else {
+            void request.catch(() => {
+              graphFullscreenIntentRef.current = 'css';
+              setGraphFullscreen('css');
+            });
+          }
+        }
+      }, 180);
+      window.setTimeout(() => {
+        preserveProjectionFullscreenRef.current = false;
+      }, 1200);
+    }
   };
 
   const breakdown = candidate?.score_breakdown ?? null;
@@ -464,14 +639,24 @@ export function CorrelationInspectModal({
       ),
     [pairScores]
   );
-  const graph = candidate?.graph ?? null;
+  const graph = useMemo(() => {
+    const serverGraph = candidate?.graph ?? null;
+    const mode = observationMode ?? serverGraph?.observation_mode ?? 'node';
+    if (mode === 'edge') return candidate?.graph_edge ?? serverGraph;
+    return candidate?.graph_node ?? serverGraph;
+  }, [candidate, observationMode]);
 
-  // Which alerts are soft-dedup witnesses, which observations are nothing but
-  // witnesses, and the two projections the switch picks between. The graph is
+  // Which alerts are canonical winners and which observations belong to the
+  // canonical graph. The graph is
   // drawn from `displayGraph`, so the toggle changes the canvas itself rather
   // than a legend next to it.
   const dedupAlertIds = useMemo(
-    () => new Set(timeline.filter((event) => event.deduplicated).map((event) => event.alert_id)),
+    () =>
+      new Set(
+        timeline
+          .filter((event) => event.is_witness === true || event.deduplicated)
+          .map((event) => event.alert_id)
+      ),
     [timeline]
   );
   const dedupObservationKeys = useMemo(() => {
@@ -480,6 +665,10 @@ export function CorrelationInspectModal({
       const ids = observation.alert_ids ?? [];
       // A mixed observation (one canonical alert plus witnesses) is still a real
       // action: only all-witness observations are hidden.
+      if (observation.observation_key && observation.is_witness === true) {
+        keys.add(observation.observation_key);
+        continue;
+      }
       if (
         observation.observation_key &&
         ids.length > 0 &&
@@ -503,31 +692,18 @@ export function CorrelationInspectModal({
   // toggle is off. The dedup rows never leave the map — they move into the
   // accordion below the table.
   const shownTimeline = hideDedup ? primaryTimeline : timeline;
-  const displayGraph = useMemo(() => {
-    if (!graph || !hideDedup || dedupObservationKeys.size === 0) return graph;
-    const hiddenNodeIds = new Set(
-      graph.nodes
-        .filter((node) => node.observation_key && dedupObservationKeys.has(node.observation_key))
-        .map((node) => node.id)
-    );
-    const edges = graph.edges.filter((edge) => {
-      if (hiddenNodeIds.has(edge.source) || hiddenNodeIds.has(edge.target)) return false;
-      // Edge mode draws an observation as a relation, not a hub: the edge carries
-      // the observation keys it stands for.
-      const keys = edge.observations ?? [];
-      return !(keys.length > 0 && keys.every((key) => dedupObservationKeys.has(key)));
-    });
-    const used = new Set<string>();
-    for (const edge of edges) {
-      used.add(edge.source);
-      used.add(edge.target);
-    }
-    // A shared key left without any live observation is noise on the canvas.
-    const nodes = graph.nodes.filter(
-      (node) => !hiddenNodeIds.has(node.id) && used.has(node.id)
-    );
-    return { ...graph, nodes, edges };
-  }, [graph, hideDedup, dedupObservationKeys]);
+  const shownObservations = useMemo(
+    () =>
+      hideDedup
+        ? observations.filter((observation) => !dedupObservationKeys.has(observation.observation_key))
+        : observations,
+    [observations, hideDedup, dedupObservationKeys]
+  );
+  const hiddenObservationCount = observations.length - shownObservations.length;
+  const displayGraph = useMemo(
+    () => filterDeduplicatedGraph(graph, hideDedup, dedupObservationKeys),
+    [graph, hideDedup, dedupObservationKeys]
+  );
 
   // The canvas draws every key as a node — hosts, users, domains and process
   // GUIDs. The payload's `entities` buckets carry only the first three, so the
@@ -554,8 +730,6 @@ export function CorrelationInspectModal({
     for (const event of candidate?.timeline ?? []) index.set(event.alert_id, event);
     return index;
   }, [candidate]);
-  const selectedEdge: CandidateGraphEdge | null =
-    displayGraph?.edges.find((edge) => edge.id === selectedEdgeId) ?? null;
   const observationIndex = useMemo(
     () =>
       new Map(
@@ -567,12 +741,12 @@ export function CorrelationInspectModal({
     [candidate]
   );
   // A pair link only exists for CORRELATION edges; entity links have no score.
-  const selectedPair = selectedEdge
-    ? pairScores.find(
-        (pair) =>
-          selectedEdge.id === `obs:${pair.source}~obs:${pair.target}` ||
-          selectedEdge.id === `obs:${pair.target}~obs:${pair.source}`
-      ) ?? null
+  // Match by the edge's observation-key set rather than the projected pairKey id.
+  const selectedPair = selectedEdge?.kind === 'CORRELATION'
+    ? pairScores.find((pair) => {
+        const obs = new Set(selectedEdge?.observations ?? []);
+        return obs.has(pair.source) && obs.has(pair.target);
+      }) ?? null
     : null;
 
   // Node inspector support: which observation a selected node stands for, and
@@ -581,6 +755,19 @@ export function CorrelationInspectModal({
   const nodeObservation = selectedNode?.observation_key
     ? observationIndex.get(selectedNode.observation_key) ?? null
     : null;
+  const selectedObservationKeys = selectedNode?.kind === 'observation'
+    ? [...new Set(
+        selectedNode.observation_keys?.length
+          ? selectedNode.observation_keys
+          : selectedNode.observation_key
+            ? [selectedNode.observation_key]
+            : []
+      )]
+    : [];
+  const selectedObservationProvenance = selectedObservationKeys
+    .map((key) => observationIndex.get(key))
+    .filter((observation): observation is CandidateObservation => Boolean(observation))
+    .map((observation) => buildObservationLabelProvenance(observation, timeline));
   const pairPartner =
     selectedPair && nodeObservation
       ? selectedPair.source === nodeObservation.observation_key
@@ -655,6 +842,52 @@ export function CorrelationInspectModal({
     );
   })();
 
+  const focusEntity = (kind: string, value: string) => {
+    setActiveTab('graph');
+    setFocusId(`${kind}:${value}`);
+  };
+
+  const tabs: Array<{ id: Tab; label: string; count?: number }> = [
+    { id: 'graph', label: 'Graph', count: displayGraph?.nodes.length },
+    { id: 'timeline', label: 'Timeline', count: timeline.length },
+    { id: 'observations', label: 'Observations', count: observations.length },
+    { id: 'alerts', label: 'Alerts', count: candidate?.alert_count },
+    { id: 'rules', label: 'Rules', count: Object.keys(candidate?.rules ?? {}).length },
+  ];
+
+  // The per-entity timeline follows the inspected node, not the entity list's
+  // last active row, so clicking a leaf on the canvas updates both surfaces at
+  // once instead of leaving the card on the previous entity.
+  const entityDetail = useMemo(() => {
+    if (!selectedNode || selectedNode.kind === 'observation') return null;
+    if (selectedNode.kind === 'time_window') {
+      // Build alert timeline from observation keys on edges targeting this node.
+      const obsKeys = (graph?.edges ?? [])
+        .filter((e) => e.target === selectedNode.id && e.source.startsWith('obs:') && e.kind !== 'CORRELATION')
+        .map((e) => e.source.slice('obs:'.length));
+      if (obsKeys.length === 0) return null;
+      return {
+        label: selectedNode.label,
+        kind: KIND_LABEL[selectedNode.kind] ?? selectedNode.kind,
+        timeline: buildTimelineFromObservationKeys(obsKeys, observations, candidate?.timeline ?? []),
+      };
+    }
+    return {
+      label: selectedNode.label,
+      kind: KIND_LABEL[selectedNode.kind] ?? selectedNode.kind,
+      timeline: buildEntityTimeline(
+        {
+          id: selectedNode.id,
+          kind: selectedNode.kind,
+          label: selectedNode.label,
+          token: selectedNode.token ?? null,
+        },
+        observations,
+        candidate?.timeline ?? []
+      ),
+    };
+  }, [selectedNode, graph, observations, candidate?.timeline]);
+
   // A load that produced nothing must say so: a silent `null` leaves the button
   // that opened this dialog looking broken.
   if (!candidate && !loading) {
@@ -680,40 +913,6 @@ export function CorrelationInspectModal({
       </div>
     );
   }
-
-  const focusEntity = (kind: string, value: string) => {
-    setActiveTab('graph');
-    setFocusId(`${kind}:${value}`);
-  };
-
-  const tabs: Array<{ id: Tab; label: string; count?: number }> = [
-    { id: 'graph', label: 'Graph', count: displayGraph?.nodes.length },
-    { id: 'timeline', label: 'Timeline', count: timeline.length },
-    { id: 'observations', label: 'Observations', count: observations.length },
-    { id: 'alerts', label: 'Alerts', count: candidate?.alert_count },
-    { id: 'rules', label: 'Rules', count: Object.keys(candidate?.rules ?? {}).length },
-  ];
-
-  // The per-entity timeline follows the inspected node, not the entity list's
-  // last active row, so clicking a leaf on the canvas updates both surfaces at
-  // once instead of leaving the card on the previous entity.
-  const entityDetail = useMemo(() => {
-    if (!selectedNode || selectedNode.kind === 'observation') return null;
-    return {
-      label: selectedNode.label,
-      kind: KIND_LABEL[selectedNode.kind] ?? selectedNode.kind,
-      timeline: buildEntityTimeline(
-        {
-          id: selectedNode.id,
-          kind: selectedNode.kind,
-          label: selectedNode.label,
-          token: selectedNode.token ?? null,
-        },
-        observations,
-        candidate?.timeline ?? []
-      ),
-    };
-  }, [selectedNode, observations, candidate?.timeline]);
 
   // `flex`/`fixed` and `h-full`/`inset-2` are competing utilities and the
   // stylesheet — not the class order — decides; emitting only one variant of
@@ -755,19 +954,31 @@ export function CorrelationInspectModal({
               setDetailsOpen(autoDetailsEnabled);
             }
           }}
-          onSelectEdge={setSelectedEdgeId}
+          onSelectEdge={(edgeId, edge) => {
+            setSelectedEdgeId(edgeId);
+            setSelectedEdge(
+              edge ?? (edgeId
+                ? displayGraph?.edges.find((item) => item.id === edgeId) ?? null
+                : null)
+            );
+            setSelectedNode(null);
+            setDetailsOpen(Boolean(edgeId));
+          }}
           selectedEdgeId={selectedEdgeId}
           onToggleFullscreen={toggleGraphFullscreen}
           fullscreenActive={graphMaximised}
           observationMode={observationMode ?? displayGraph?.observation_mode}
-          onToggleObservationMode={onToggleObservationMode}
+          onToggleObservationMode={toggleObservationProjectionMode}
           onToggleDetails={() => setAutoDetailsEnabled((value) => !value)}
-          onOpenDetails={(id) => {
-            const node = graph?.nodes.find((candidate) => candidate.id === id) ?? null;
+          onOpenDetails={(id, projectedNode) => {
+            const node = projectedNode
+              ?? (selectedNode?.id === id ? selectedNode : null)
+              ?? graph?.nodes.find((candidate) => candidate.id === id)
+              ?? null;
             setSelectedNode(node);
             setDetailsOpen(Boolean(node));
           }}
-          detailsOpen={autoDetailsEnabled}
+          detailsOpen={detailsOpen || autoDetailsEnabled}
           viewStore={caseId ? { caseId } : undefined}
           onClearFocus={() => setFocusId(null)}
           onFocusRestore={(id) => {
@@ -792,10 +1003,17 @@ export function CorrelationInspectModal({
           graphMaximised && 'max-h-[46vh] overflow-y-auto'
         )}
       >
-        <AttackCoverageStrip
-          observations={observations}
-          fallbackTechniques={candidate?.techniques ?? []}
-        />
+        {/* While a node's Details panel is open the coverage strip stands
+            down: the inspector is a tall panel of its own, and keeping the
+            strip beneath it cost the canvas that height for coverage the
+            analyst was not reading in that moment. It comes back as soon as
+            the details are dismissed. */}
+        {!selectedEdge && (!selectedNode || !detailsOpen) && (
+          <AttackCoverageStrip
+            observations={observations}
+            fallbackTechniques={candidate?.techniques ?? []}
+          />
+        )}
         
         {/* Info panels - Edge Inspector */}
         {selectedEdge && (
@@ -804,7 +1022,7 @@ export function CorrelationInspectModal({
             pair={selectedPair}
             nodes={graphNodes}
             siblings={selectedEdgeSiblings}
-            onDismiss={() => setSelectedEdgeId(null)}
+            onDismiss={() => { setSelectedEdgeId(null); setSelectedEdge(null); }}
             onFocus={(nodeId) => {
               setFocusId(nodeId);
               graphRef.current?.focusNode(nodeId);
@@ -814,8 +1032,114 @@ export function CorrelationInspectModal({
         )}
         
         {/* Info panels - Node Inspector */}
+        {/* A fixed height, not a cap: `max-h` sized the box to whichever node
+            was selected last, so a host with seven alerts and a process with
+            one moved the canvas by a different amount on every click. Both of
+            its columns scroll inside this box. */}
         {selectedNode && detailsOpen && (
-          <div className="flex max-h-[38vh] min-h-0 items-stretch gap-3 overflow-hidden border-t border-[#374151]/60 bg-dark-70 px-5 py-3">
+          <div className="flex h-[23vh] min-h-0 shrink-0 items-stretch gap-3 overflow-hidden border-t border-[#374151]/60 bg-dark-70 px-5 py-3">
+            {selectedNode.kind === 'observation' && selectedObservationProvenance.length > 0 && (
+              <div className="w-[50%] min-w-0 max-w-[50%] shrink-0 overflow-y-auto pr-2">
+                <div className="mb-1 flex items-center gap-2">
+                  <span className="text-[10px] uppercase tracking-wide text-gray-500">
+                    label provenance
+                  </span>
+                  <span className="text-[10px] text-gray-600">
+                    {selectedObservationProvenance.length} observation
+                    {selectedObservationProvenance.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                <div className="grid gap-1">
+                  {selectedObservationProvenance.map((provenance) => {
+                    const observation = observationIndex.get(provenance.observationKey);
+                    const alertEvents = [...new Set(observation?.alert_ids ?? [])]
+                      .map((alertId) => alertIndex.get(alertId))
+                      .filter((event): event is CandidateTimelineEvent => Boolean(event));
+
+                    return (
+                      <div
+                        key={provenance.observationKey}
+                        className="rounded border border-[#374151]/70 bg-dark-40/60 px-2 py-1.5"
+                      >
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span className="font-mono text-[11px] text-rose-200">
+                            {provenance.label}
+                          </span>
+                          <span className="text-[10px] text-gray-500">← {provenance.basis}</span>
+                        </div>
+                        {provenance.basisValue && (
+                          <div className="mt-0.5 break-words text-[10px] text-gray-300">
+                            {provenance.basisValue}
+                          </div>
+                        )}
+                        {alertEvents.length > 0 && (
+                          <div className="mt-1.5 border-t border-[#374151]/50 pt-1.5">
+                            <div className="mb-1 flex items-center gap-2 text-[10px] uppercase tracking-wide text-gray-600">
+                              <span>alerts</span>
+                              <span>{alertEvents.length}</span>
+                            </div>
+                            <ol className="space-y-1">
+                              {alertEvents.map((event) => (
+                                <li
+                                  key={event.alert_id}
+                                  className="flex items-start gap-1.5 text-[11px] leading-snug"
+                                >
+                                  <span className="w-[78px] shrink-0 font-mono text-[10px] text-gray-500">
+                                    {safeFormat(event.time, 'MMM d, HH:mm')}
+                                  </span>
+                                  <div className="min-w-0 flex-1">
+                                    <AlertLink
+                                      alertId={event.alert_id}
+                                      title={event.title}
+                                      payloadTitle={event.payload_title}
+                                      compact
+                                    />
+                                    {event.severity && (
+                                      <span className="mt-0.5 block text-[10px] text-gray-500">
+                                        {event.severity}
+                                      </span>
+                                    )}
+                                  </div>
+                                </li>
+                              ))}
+                            </ol>
+                          </div>
+                        )}
+                        {provenance.ruleNames.length > 0 && (
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            <span className="text-[10px] text-gray-600">rules</span>
+                            {provenance.ruleNames.map((ruleName) => (
+                              <span
+                                key={ruleName}
+                                className="rounded bg-dark-30 px-1 py-0.5 text-[10px] text-gray-300"
+                              >
+                                {ruleName}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {provenance.techniques.length > 0 && (
+                          <div className="mt-1 flex flex-wrap gap-1 text-[10px] text-red-300">
+                            {provenance.techniques.map((technique) => (
+                              <span key={technique}>{technique}</span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[9px] text-gray-600">
+                          <span className="max-w-full break-all font-mono" title={provenance.observationKey}>
+                            {prettyObservationKey(provenance.observationKey)}
+                          </span>
+                          {provenance.catalogVersion && <span>catalog {provenance.catalogVersion}</span>}
+                          {provenance.normalizerVersion && (
+                            <span>normalizer {provenance.normalizerVersion}</span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             {/* The entity's alert timeline is part of this selection, so it sits
                 beside the inspector: floating over the canvas it covered the
                 graph it was describing, and — driven by the list's active row —
@@ -842,7 +1166,7 @@ export function CorrelationInspectModal({
                     : 'bg-dark-40 text-gray-300'
                 )}
               >
-                {selectedNode.kind}
+                {KIND_LABEL[selectedNode.kind] ?? selectedNode.kind}
               </span>
               <span className="font-mono text-gray-200">{selectedNode.label}</span>
               {typeof selectedNode.alert_count === 'number' && selectedNode.alert_count > 0 && (
@@ -856,6 +1180,15 @@ export function CorrelationInspectModal({
               {selectedNode.observation_key && (
                 <span className="break-all font-mono text-[10px] text-gray-500">
                   {selectedNode.observation_key}
+                </span>
+              )}
+              {selectedNode.kind === 'time_window' && (
+                <span className="text-[11px] text-gray-400">
+                  {selectedNode.observation_count ?? 0} observation
+                  {(selectedNode.observation_count ?? 0) === 1 ? '' : 's'}
+                  {typeof selectedNode.alert_count === 'number' && selectedNode.alert_count > 0
+                    ? ` · ${selectedNode.alert_count} alert${selectedNode.alert_count === 1 ? '' : 's'}`
+                    : ''}
                 </span>
               )}
               <div className="ml-auto flex items-center gap-1.5">
@@ -1012,17 +1345,28 @@ export function CorrelationInspectModal({
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm sm:p-5">
+    <div
+      className={clsx(
+        'fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm sm:p-5',
+        graphMaximised && 'z-[70] p-0 backdrop-blur-none bg-dark-80'
+      )}
+    >
       <div
         role="dialog"
         aria-modal="true"
         aria-label={
           candidate ? `${eyebrow} — ${title ?? humanizeTheme(candidate.campaign_theme)}` : eyebrow
         }
-        className="flex h-[92vh] w-[97vw] max-w-[1560px] flex-col overflow-hidden rounded-2xl border border-[#374151]/70 bg-dark-60 shadow-2xl"
+        className={clsx(
+          'flex h-[92vh] w-[97vw] max-w-[1560px] flex-col overflow-hidden rounded-2xl border border-[#374151]/70 bg-dark-60 shadow-2xl',
+          graphMaximised && 'h-screen w-screen max-w-none rounded-none border-0 shadow-none'
+        )}
       >
         {/* ── Header ─────────────────────────────────────────────────────── */}
-        <header className="flex items-start justify-between gap-4 border-b border-[#374151]/60 bg-dark-70 px-6 py-3">
+        <header
+          hidden={graphMaximised}
+          className="flex items-start justify-between gap-4 border-b border-[#374151]/60 bg-dark-70 px-6 py-3"
+        >
           <div className="min-w-0">
             {loading ? (
               <div className="h-6 w-72 animate-pulse rounded bg-dark-40" />
@@ -1124,6 +1468,7 @@ export function CorrelationInspectModal({
           {!loading && candidate && (
             <aside
               id="candidate-evidence-rail"
+              hidden={graphMaximised}
               className={clsx(
                 'shrink-0 overflow-y-auto border-r border-[#374151]/60',
                 railOpen ? 'w-[300px] xl:w-[340px]' : 'hidden'
@@ -1138,9 +1483,9 @@ export function CorrelationInspectModal({
                   {evidenceAlertCount > memberAlertCount && (
                     <p
                       className="text-[10px] text-violet-300/80"
-                      title="Soft-deduplicated losers whose canonical alert is a member: they are scored evidence, not separate members."
+                      title="Hidden soft-deduplicated occurrences; they are represented on the canonical winner, not as separate members or evidence."
                     >
-                      +{evidenceAlertCount - memberAlertCount} dedup evidence
+                      +{evidenceAlertCount - memberAlertCount} dedup occurrences
                     </p>
                   )}
                 </div>
@@ -1217,7 +1562,7 @@ export function CorrelationInspectModal({
                     <dt className="text-gray-300">
                       Evidence total
                       <span className="block text-[10px] text-gray-600">
-                        Σ score over {pairScores.length} scored pairs — grows with size
+                        Σ score over {candidate.pair_payload_total || pairScores.length} scored pairs — grows with size
                       </span>
                     </dt>
                     <dd className="tabular-nums text-gray-200">
@@ -1225,9 +1570,14 @@ export function CorrelationInspectModal({
                     </dd>
                   </div>
                 </dl>
+                {candidate.pair_payload_truncated && (
+                  <p className="mt-2 text-[10px] text-amber-300/80">
+                    Showing {pairScores.length} of {candidate.pair_payload_total} pair explanations.
+                  </p>
+                )}
                 {breakdown && pairScores.length > 1 && (
                   <p className="mt-2 border-t border-[#374151]/40 pt-2 text-[10px] tabular-nums text-gray-600">
-                    Totals across {pairScores.length} pairs: L1 {breakdown.l1} · L2{' '}
+                    Totals across {candidate.pair_payload_total || pairScores.length} pairs: L1 {breakdown.l1} · L2{' '}
                     {breakdown.l2} · L3 {breakdown.l3}
                   </p>
                 )}
@@ -1303,7 +1653,10 @@ export function CorrelationInspectModal({
 
           {/* Right pane — tabs */}
           <div className="flex min-w-0 flex-1 flex-col">
-            <div className="flex items-center gap-1 border-b border-[#374151]/60 px-4">
+            <div
+              hidden={graphMaximised}
+              className="flex items-center gap-1 border-b border-[#374151]/60 px-4"
+            >
               {tabs.map((tab) => (
                 <button
                   key={tab.id}
@@ -1338,7 +1691,7 @@ export function CorrelationInspectModal({
                     type="button"
                     onClick={() => setHideDedup((current) => !current)}
                     aria-pressed={hideDedup}
-                    title="Soft-deduplicated alerts are copies of alerts the workbench already shows once. They still count as evidence in the scores; hiding them drops their observations from the graph and folds their rows into an accordion under the Alerts table."
+                    title="Hidden soft-deduplicated occurrences are represented through canonical winners and excluded from independent Case evidence."
                     className={clsx(
                       'rounded border px-2 py-1 text-[11px] transition-colors',
                       hideDedup
@@ -1393,16 +1746,18 @@ export function CorrelationInspectModal({
 
                 {activeTab === 'timeline' && (
                   <div className="h-full overflow-y-auto px-5 py-4">
-                    {timeline.length === 0 ? (
+                    {shownTimeline.length === 0 ? (
                       <p className="text-sm text-gray-500">
-                        {eyebrowNote === 'case'
-                          ? 'No alert-level timeline for this case.'
-                          : 'No alert-level timeline for this candidate.'}
+                        {hideDedup && timeline.length > 0
+                          ? `All ${timeline.length} timeline alert${timeline.length === 1 ? '' : 's'} are deduplicated witnesses hidden from this list.`
+                          : eyebrowNote === 'case'
+                            ? 'No alert-level timeline for this case.'
+                            : 'No alert-level timeline for this candidate.'}
                       </p>
                     ) : (
                       <ol className="relative ml-2 border-l border-[#374151]/60">
-                        {timeline.map((event, index) => {
-                          const previous = index > 0 ? timeline[index - 1].time : null;
+                        {shownTimeline.slice(0, visibleTimelineCount).map((event, index) => {
+                          const previous = index > 0 ? shownTimeline[index - 1].time : null;
                           const gap = gapLabel(previous, event.time);
                           const role =
                             observations.find(
@@ -1459,18 +1814,38 @@ export function CorrelationInspectModal({
                         })}
                       </ol>
                     )}
+                    {shownTimeline.length > visibleTimelineCount && (
+                      <button
+                        type="button"
+                        onClick={() => setVisibleTimelineCount((count) => count + 50)}
+                        className="mt-2 rounded border border-[#374151] px-3 py-1.5 text-xs text-gray-300 hover:border-teal-500/50"
+                      >
+                        Show 50 more · {shownTimeline.length - visibleTimelineCount} remaining
+                      </button>
+                    )}
+                    {hideDedup && dedupTimeline.length > 0 && (
+                      <p className="mt-3 border-t border-[#374151]/60 pt-2 text-[11px] text-gray-400">
+                        <span className="mr-1 rounded border border-violet-500/30 bg-violet-500/10 px-1 py-0.5 text-[9px] uppercase tracking-wide text-violet-300">
+                          deduplicated
+                        </span>
+                        {dedupTimeline.length} hidden dedup occurrence
+                        {dedupTimeline.length === 1 ? '' : 's'} excluded from this list
+                      </p>
+                    )}
                   </div>
                 )}
 
                 {activeTab === 'observations' && (
                   <div className="h-full overflow-y-auto">
-                    {observations.length === 0 ? (
+                    {shownObservations.length === 0 ? (
                       <p className="p-6 text-sm text-gray-500">
-                        The worker has not written observations for these alerts yet.
+                        {hideDedup && observations.length > 0
+                          ? `All ${observations.length} observation${observations.length === 1 ? '' : 's'} are deduplicated witnesses hidden from this list.`
+                          : 'The worker has not written observations for these alerts yet.'}
                       </p>
                     ) : (
                       <ul className="divide-y divide-[#374151]/40">
-                        {observations.map((observation: CandidateObservation) => (
+                        {shownObservations.slice(0, visibleObservationCount).map((observation: CandidateObservation) => (
                           <li key={observation.observation_key} className="px-5 py-4">
                             <div className="flex flex-wrap items-baseline justify-between gap-2">
                               <div className="flex items-center gap-2">
@@ -1571,6 +1946,24 @@ export function CorrelationInspectModal({
                         ))}
                       </ul>
                     )}
+                    {shownObservations.length > visibleObservationCount && (
+                      <button
+                        type="button"
+                        onClick={() => setVisibleObservationCount((count) => count + 50)}
+                        className="m-4 rounded border border-[#374151] px-3 py-1.5 text-xs text-gray-300 hover:border-teal-500/50"
+                      >
+                        Show 50 more · {shownObservations.length - visibleObservationCount} remaining
+                      </button>
+                    )}
+                    {hideDedup && hiddenObservationCount > 0 && (
+                      <p className="border-t border-[#374151]/60 px-5 py-2 text-[11px] text-gray-400">
+                        <span className="mr-1 rounded border border-violet-500/30 bg-violet-500/10 px-1 py-0.5 text-[9px] uppercase tracking-wide text-violet-300">
+                          deduplicated
+                        </span>
+                        {hiddenObservationCount} hidden dedup observation
+                        {hiddenObservationCount === 1 ? '' : 's'} excluded from this list
+                      </p>
+                    )}
                   </div>
                 )}
 
@@ -1591,7 +1984,7 @@ export function CorrelationInspectModal({
                           <tr>
                             <td colSpan={5} className="px-4 py-6 text-sm text-gray-500">
                               {hideDedup && dedupTimeline.length > 0
-                                ? `All ${dedupTimeline.length} member alert${dedupTimeline.length === 1 ? '' : 's'} left here are soft-dedup witnesses — open the accordion below, or show dedup.`
+                                ? `All ${dedupTimeline.length} canonical member alert${dedupTimeline.length === 1 ? '' : 's'} are shown.`
                                 : 'No member alerts left in this view. Restore an excluded alert, or remove a filter.'}
                             </td>
                           </tr>
@@ -1637,7 +2030,7 @@ export function CorrelationInspectModal({
                             </td>
                           </tr>
                         ))}
-                        {shownTimeline.map((event) => (
+                        {shownTimeline.slice(0, visibleAlertCount).map((event) => (
                           <AlertRow
                             key={event.alert_id}
                             event={event}
@@ -1647,6 +2040,15 @@ export function CorrelationInspectModal({
                         ))}
                       </tbody>
                     </table>
+                    {shownTimeline.length > visibleAlertCount && (
+                      <button
+                        type="button"
+                        onClick={() => setVisibleAlertCount((count) => count + 50)}
+                        className="m-4 rounded border border-[#374151] px-3 py-1.5 text-xs text-gray-300 hover:border-teal-500/50"
+                      >
+                        Show 50 more · {shownTimeline.length - visibleAlertCount} remaining
+                      </button>
+                    )}
 
                     {/* The witnesses stay one click away rather than off the
                         screen: an accordion, so the count is visible without
@@ -1657,15 +2059,15 @@ export function CorrelationInspectModal({
                           type="button"
                           onClick={() => setDedupOpen((open) => !open)}
                           aria-expanded={dedupOpen}
-                          title="Soft-deduplicated evidence: still a case witness and still scored, but hidden from the Alerts workbench. The canonical alert is the one it was merged into."
+                          title="Hidden soft-deduplicated occurrence; represented through the canonical winner and excluded from independent evidence."
                           className="flex w-full items-center gap-2 px-4 py-2 text-left text-[11px] text-gray-400 transition-colors hover:bg-dark-40/40"
                         >
                           <span className="rounded border border-violet-500/30 bg-violet-500/10 px-1 py-0.5 text-[9px] uppercase tracking-wide text-violet-300">
                             deduplicated
                           </span>
                           <span>
-                            {dedupTimeline.length} soft-dedup witness
-                            {dedupTimeline.length === 1 ? '' : 'es'} hidden from this list
+                            {dedupTimeline.length} hidden dedup occurrence
+                            {dedupTimeline.length === 1 ? '' : 's'} excluded from this list
                           </span>
                           <span className="ml-auto text-gray-500 underline-offset-2 hover:underline">
                             {dedupOpen ? 'Hide' : 'Show'}
@@ -1685,7 +2087,7 @@ export function CorrelationInspectModal({
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-[#374151]/40">
-                              {dedupTimeline.map((event) => (
+                              {dedupTimeline.slice(0, visibleAlertCount).map((event) => (
                                 <AlertRow
                                   key={`dedup-${event.alert_id}`}
                                   event={event}

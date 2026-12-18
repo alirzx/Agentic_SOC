@@ -191,6 +191,24 @@ async def test_build_state_rejects_non_alert():
     assert build_state("nope") is None
 
 
+async def test_evidence_signature_splits_live_outcomes():
+    ok = build_state(_fused(llm_payload={"alert_fields": {"status_code": 200}}))
+    fail = build_state(_fused(llm_payload={"alert_fields": {"status_code": 404}}))
+
+    assert ok is not None
+    assert fail is not None
+    assert worker_mod.evidence_signature(ok) != worker_mod.evidence_signature(fail)
+
+
+async def test_evidence_signature_keeps_same_outcome_stable():
+    first = build_state(_fused(llm_payload={"alert_fields": {"status_code": 200}}))
+    duplicate = build_state(_fused(llm_payload={"alert_fields": {"status_code": 202}}))
+
+    assert first is not None
+    assert duplicate is not None
+    assert worker_mod.evidence_signature(first) == worker_mod.evidence_signature(duplicate)
+
+
 # ── auto-triage (deterministic default) ──────────────────────────────────────
 
 

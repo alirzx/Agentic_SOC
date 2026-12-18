@@ -254,6 +254,7 @@ services:
       AISOC_PRIVACY_REMOTE_TIMEOUT_SECONDS: ${AISOC_PRIVACY_REMOTE_TIMEOUT_SECONDS:-30}
       AISOC_PRIVACY_CONTEXT_TTL_SECONDS: ${AISOC_PRIVACY_CONTEXT_TTL_SECONDS:-3600}
       AISOC_AGENTS_TENANT_SIGNING_KEY: ${AISOC_AGENTS_TENANT_SIGNING_KEY:-}
+      AISOC_INTERNAL_TOKEN: ${AISOC_INTERNAL_TOKEN:-}
       SSL_CERT_FILE: ${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
@@ -308,7 +309,7 @@ services:
       # Phase A3 — graph-at-ingest is ON by default so a cold `up` builds the
       # entity graph out of the box. Soft-fails (writer disabled) if Neo4j is
       # unreachable, so this never blocks ingest.
-      AISOC_GRAPH_ENABLED: "true"
+      AISOC_INGEST_NEO4J_GRAPH_ENABLED: "true"
       AISOC_NEO4J_URI: bolt://neo4j:7687
       AISOC_NEO4J_USER: neo4j
       AISOC_NEO4J_PASSWORD: neo4j_dev_secret
@@ -384,32 +385,41 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      neo4j:
-        condition: service_started
-      # The API runs the SQL migrations on boot (090/091 create the rule
+      #neo4j:
+      #  condition: service_started
+      # The API runs the SQL migrations on boot (090/091/102 create the rule
       # registry + audit tables). Waiting for /readyz means the engine never
       # starts a cycle against a schema that lacks them.
       api:
         condition: service_healthy
     ports:
       - "127.0.0.1:8010:8010"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "python -c \"import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8010/readyz',timeout=4); sys.exit(0 if r.status==200 else 1)\" || exit 1"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       DATABASE_URL: postgresql+asyncpg://aisoc:${POSTGRES_PASSWORD:-aisoc_dev_secret}@postgres:5432/aisoc
       API_SERVICE_URL: http://api:8000
-      AISOC_GRAPH_ENABLED: "true"
-      NEO4J_URI: bolt://neo4j:7687
-      NEO4J_USER: neo4j
-      NEO4J_PASSWORD: neo4j_dev_secret
+      # NEO4J_URI: bolt://neo4j:7687
+      # NEO4J_USER: neo4j
+      # NEO4J_PASSWORD: neo4j_dev_secret
+      AISOC_CORRELATION_NEO4J_PROJECTION_ENABLED: "false"
+      AISOC_CORRELATION_NEO4J_CANDIDATE_MODE: "off"
+      AISOC_CORRELATION_NEO4J_CROSS_CYCLE_ENABLED: "false"
       AISOC_CORRELATION_OWNER: graph_engine
       AISOC_CORRELATION_THETA: "3"
       AISOC_CORRELATION_POLL_SECONDS: "60"
       AISOC_CORRELATION_LOOKBACK_HOURS: "72"
-      # API key with the cases:write:correlation scope. Empty resolves to the
-      # demo tenant through the API's dev-mode auth, which only exists outside
-      # ENVIRONMENT=production: a production deployment MUST set this value or
-      # every case write is rejected with 401.
-      AISOC_CORRELATION_API_TOKEN: ${AISOC_CORRELATION_API_TOKEN:-}
+      AISOC_CORRELATION_HEARTBEAT_STALE_SECONDS: "300"
+      # Shared service credential. Tenant scope is sent per request via
+      # X-Tenant-Id; no tenant-specific API key is required.
+      AISOC_INTERNAL_TOKEN: ${AISOC_INTERNAL_TOKEN:-}
     networks:
       - aisoc
     restart: unless-stopped

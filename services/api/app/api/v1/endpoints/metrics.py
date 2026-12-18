@@ -213,6 +213,12 @@ class PipelineStage(BaseModel):
     p95_latency_ms: float
     error_rate: float
     status: str
+    worker_status: str | None = None
+    last_seen_at: datetime | None = None
+    last_success_at: datetime | None = None
+    last_error: str | None = None
+    stale_claim_count: int = 0
+    runtime_config: dict[str, str | int | float | bool] = Field(default_factory=dict)
 
 
 class PipelineHealth(BaseModel):

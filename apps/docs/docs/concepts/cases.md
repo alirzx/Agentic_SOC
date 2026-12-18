@@ -99,6 +99,26 @@ The ledger is also surfaced through the [MCP server](../integrations/mcp), so
 analysts can replay agent decisions directly from Claude / Cursor / Continue
 / Cody.
 
+## Manual Case creation
+
+Analysts can open **New Case** from the Cases workspace or from an alert detail
+surface. The dialog searches canonical, uncased alerts and submits the selected
+alert IDs in one API transaction.
+
+Manual creation:
+
+- requires a tenant-authenticated user;
+- accepts only alerts with no existing Case and no canonical dedup winner;
+- creates `creation_method='manual'` and links every selected alert atomically;
+- does not move soft-deduplicated loser rows as independent Case members;
+- refreshes entity projection and correlation rebuild work through existing
+  database triggers;
+- returns distinct rule and live alert counts from the created Case record.
+
+The `case_state=uncased` alert filter exposes the same canonical eligibility
+rules used by the dialog, so foreign, missing, already-owned, and deduplicated
+alerts cannot enter a manual Case.
+
 ## Reading the correlation graph
 
 An **observation** is the engine's record that a set of alerts, on a set of
@@ -152,22 +172,22 @@ The case header and the correlation graph measure different things on purpose:
 | Header line (`9 alerts`, `9 rules`) | counted live on every read: `alerts.case_id` = this case, and the distinct rules those rows carry. The same query backs the list card, so the two always agree |
 | Engine snapshot numbers (`73 observations`, `114 alerts`, score, phases) | not shown at all. They were frozen when the case opened and no longer describe the evidence, so the header carries live counts only |
 | `Rules (N)` under **Engine details** | measured live from the case record. The engine's own `Rules (17 distinct)` roll-up is not shown: it counted rule occurrences per observation over the pre-dedup alert set, so it disagreed with the rules the alerts actually carry |
-| `MITRE ATT&CK` chips | rebuilt from the alerts themselves on every read — canonical members plus the soft-dedup witnesses whose winner is a member. The engine writes its own list at case creation and alerts are re-assigned and re-normalised afterwards, so that snapshot named techniques (`T1027`, `T1490`, `T1218.011`, `T1204.002`, `T1021.001` on case `15b4790b…`) that no alert of the case carries |
+| `MITRE ATT&CK` chips | rebuilt from canonical member alerts on every read. Loser occurrence rows do not add techniques or independent evidence |
 | `Member alerts` in the graph rail | `aisoc_cases.alert_ids` — the **canonical** winners the engine linked |
-| `+N dedup evidence` under it | soft-dedup **losers** whose winner is a member: scored evidence, not separate members |
-| `Alerts (N)` tab | the whole evidence set; the table shows canonical rows and folds the losers into an accordion |
+| `+N dedup occurrences` under it | hidden soft-dedup **loser** rows represented through canonical winner occurrence counts; not separate members or evidence |
+| `Alerts (N)` tab | the canonical evidence set; loser occurrence rows are hidden from the Case member view |
 | `Rules (N)` tab | distinct rules, each row counted by the **alerts in view** that fired it |
 | `Entities` | every node the canvas draws, **including process GUIDs** |
 | `Shared identities` | only the kinds that score L1 links (host/user/IP/domain), which is why it is smaller |
 | `Peak link` | the strongest single pair score — the number `θ` gates |
 
-### Dedup witnesses in the graph and the Alerts tab
+### Deduplicated occurrences in the graph and Alerts tab
 
-Soft-dedup losers are scored evidence, but a 98-alert case is nine real actions
-and eighty-nine copies of them. The evidence set is the union of
-`aisoc_cases.alert_ids`, `alerts.case_id`, and dedup losers whose
-`deduplicated_into:<winner>` tag points at a member — which is why a campaign
-shows 9 members but 98 alerts on a case the engine collapsed from 114.
+Soft-dedup losers remain as PostgreSQL alert rows and occurrence metadata, but
+they are hidden from the Case evidence set. A campaign shows only canonical
+member winners in `aisoc_cases.alert_ids`, `alerts.case_id`, correlation
+observations, and Neo4j. Repeated volume remains visible through
+`occurrence_count` and `alert_occurrences` on the canonical winner.
 
 The `dedup hidden N` switch beside `Field filter` (on by default, the same chip
 the TKG attribution table uses) applies one decision to both surfaces:
@@ -177,7 +197,7 @@ the TKG attribution table uses) applies one decision to both surfaces:
   `Entities` and `Graph (N)` count what is drawn, so they cannot disagree with
   the canvas.
 - **Alerts** — the table shows the canonical rows, and an
-  `N soft-dedup witnesses hidden from this list` accordion sits under it.
+  `N hidden dedup occurrences` can be viewed through the canonical winner.
 
 Nothing is excluded and no score changes: the switch is a view, not a scope, so
 `Clear scope` does not touch it. An observation carrying at least one canonical
@@ -188,6 +208,41 @@ Any of it can be narrowed from the modal: `Exclude` on an alert drops that one,
 bar's `Field filter` drops everything matching a `llm_payload` field. The scope
 is applied server-side (graph, timeline and scores are recomputed from what is
 left), nothing is deleted, and `Include` restores a rule or an alert.
+
+## Merge and split case membership
+
+The **Merge / Split** tab is an analyst review queue. It never changes membership
+automatically: every merge or split requires a reason and an explicit confirmation.
+
+- **Merge** moves only canonical winner alerts from a source case into a target
+  case. The source remains as an audit-visible tombstone and can be restored with
+  **Unmerge** while the moved alerts still belong to the target.
+- **Split** creates child cases from disjoint alert groups and leaves at least one
+  canonical alert in the parent. Each group can carry its own title and severity;
+  one-alert groups require an explicit opt-in.
+- **Undo split** is available from the child case. It restores membership only when
+  the child alert set is unchanged after the split.
+- Comments and tasks move with a merge. External references and TKG evaluation
+  history remain on the source tombstone and are reported as warnings.
+- `alerts.case_id` and `aisoc_cases.alert_ids` are rebuilt in one transaction.
+  Soft-deduplicated loser rows are never moved as independent case members.
+
+The queue is usable without a TKG. Local candidates use shared identities, event
+windows, rules, ATT&CK techniques, and projected purity/cohesion. **Assess with
+TKG** adds a bounded read-only graph check; TKG output is evidence for the analyst,
+not permission to execute the operation.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/v1/cases/merge-candidates` | Ranked active case pairs |
+| `GET` | `/api/v1/cases/{id}/split-proposal` | Local disjoint groups |
+| `POST` | `/api/v1/cases/{id}/merge-assessments` | Start pair assessment job |
+| `GET` | `/api/v1/cases/merge-assessments/{job_id}` | Read assessment progress |
+| `POST` | `/api/v1/cases/{id}/merge` | Merge with optimistic membership checks |
+| `POST` | `/api/v1/cases/{id}/unmerge` | Reverse an unchanged merge |
+| `POST` | `/api/v1/cases/{id}/split` | Create child cases |
+| `POST` | `/api/v1/cases/{id}/unsplit` | Reverse an unchanged child split |
+| `GET` | `/api/v1/cases/{id}/merges` | Merge and split audit history |
 
 ## Ambient Copilot
 

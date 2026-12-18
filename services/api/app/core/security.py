@@ -63,6 +63,8 @@ ROLE_PERMISSIONS: dict[str, list[str]] = {
         "threat_intel:write",
         "settings:read",
         "settings:write",
+        # Destructive tenant-wide Case reset/rebuild; never inherit from cases:write.
+        "correlation:reset",
         # Workstream 7: tenant lake API. Tenant admins get full access
         # to the warm-tier query surface (POST /api/v1/lake/sql) and
         # the schema discovery endpoint (GET /api/v1/lake/schema). The

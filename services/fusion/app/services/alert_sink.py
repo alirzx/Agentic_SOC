@@ -174,6 +174,59 @@ class AlertSink:
             await self.start()
         return self._pool
 
+    async def resolve_rule_id(
+        self,
+        tenant_id: UUID,
+        *,
+        rule_id: str | None,
+        rule_name: str | None,
+    ) -> str | None:
+        """Resolve a stable catalog rule_id from a rule name for a new alert."""
+        existing = str(rule_id).strip() if rule_id is not None else ""
+        if existing:
+            return existing
+
+        name = str(rule_name).strip() if rule_name is not None else ""
+        if not name:
+            return None
+
+        pool = await self._ensure_pool()
+        if pool is None:
+            return existing or None
+
+        try:
+            row = await pool.fetchrow(
+                """
+                SELECT rule_id
+                  FROM correlation_rule_catalog
+                 WHERE rule_id IS NOT NULL
+                   AND (tenant_id IS NULL OR tenant_id = $2)
+                   AND (
+                        lower(rule_name) = lower($1)
+                        OR lower(content_name) = lower($1)
+                        OR lower(regexp_replace(rule_name, '^escu - | - rule$', '', 'i'))
+                           = lower(regexp_replace($1, '^escu - | - rule$', '', 'i'))
+                   )
+                 ORDER BY
+                       CASE WHEN tenant_id = $2 THEN 0 ELSE 1 END,
+                       rule_name
+                 LIMIT 1
+                """,
+                name,
+                tenant_id,
+            )
+        except Exception as exc:  # noqa: BLE001 — catalog lookup must never block persistence
+            logger.warning("alert_sink.rule_catalog_lookup_failed", error_type=type(exc).__name__)
+            return existing or None
+
+        resolved = ""
+        if row:
+            try:
+                resolved = str(row["rule_id"]).strip() if row["rule_id"] else ""
+            except (KeyError, TypeError, AttributeError):
+                resolved = ""
+        return resolved or existing or None
+
     async def persist(self, fused: FusedAlert) -> PersistResult:
         """Insert one fused alert, returning a structured :class:`PersistResult`.
 
@@ -194,6 +247,11 @@ class AlertSink:
         self._connect_failed_logged = False
 
         alert = fused.alert
+        alert.rule_id = await self.resolve_rule_id(
+            alert.tenant_id,
+            rule_id=alert.rule_id,
+            rule_name=alert.rule_name,
+        )
         hosts = [alert.hostname] if alert.hostname else []
         # Optional title+rule+host collapse. Default OFF — Funnel already
         # groups by title in the UI, and this gate hid brand-new Splunk

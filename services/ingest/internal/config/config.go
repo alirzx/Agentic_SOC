@@ -62,15 +62,15 @@ type Config struct {
 
 	// Graph writer (T1.1 — v8.0).
 	//
-	// GraphEnabled toggles the ingest-side graph writer. The writer runs in
+	// IngestNeo4jGraphEnabled toggles the ingest-side Neo4j graph writer. The writer runs in
 	// a fan-out goroutine — failures NEVER block fusion ingest. When this
 	// is off the writer is never constructed and the pipeline behaves as
 	// it did pre-T1.1.
-	GraphEnabled bool
+	IngestNeo4jGraphEnabled bool
 	// Neo4jURI / Neo4jUser / Neo4jPassword are the bolt creds. Only Password
 	// is actually sensitive; URI + user are non-secret and end up in the
 	// ingest service's startup log for debuggability. Empty password is
-	// rejected at construction time when GraphEnabled is true.
+	// rejected at construction time when IngestNeo4jGraphEnabled is true.
 	Neo4jURI      string
 	Neo4jUser     string
 	Neo4jPassword string
@@ -168,7 +168,7 @@ func Load() (*Config, error) {
 		K8sAuditMaxBodyBytes: int64(mustGetEnvInt("K8S_AUDIT_MAX_BODY_BYTES", 16*1024*1024)),
 
 		// Graph writer (T1.1, v8.0).
-		GraphEnabled:         getEnv("AISOC_GRAPH_ENABLED", "false") == "true",
+		IngestNeo4jGraphEnabled: getEnv("AISOC_INGEST_NEO4J_GRAPH_ENABLED", "false") == "true",
 		Neo4jURI:             getEnv("AISOC_NEO4J_URI", "bolt://localhost:7687"),
 		Neo4jUser:            getEnv("AISOC_NEO4J_USER", "neo4j"),
 		Neo4jPassword:        getEnv("AISOC_NEO4J_PASSWORD", "neo4j"),

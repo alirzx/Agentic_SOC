@@ -53,8 +53,7 @@ export function CandidateInspectModal({
 
   const { candidate, loading, error } = useCaseCandidateDetail(
     candidateKey,
-    scope,
-    observationMode
+    scope
   );
 
   if (!candidateKey) return null;

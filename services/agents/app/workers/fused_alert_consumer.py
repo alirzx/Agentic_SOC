@@ -48,6 +48,7 @@ from app.agents.dispositions import AUTO_CLOSEABLE_DISPOSITIONS, NEEDS_REVIEW, n
 from app.agents.triage_agent import run_triage
 from app.core.cost_governor import Decision, get_governor
 from app.core.cost_telemetry import CostTracker
+from app.core.outcome_identity import extract_outcome_discriminator
 from app.funnel.stages import INVESTIGATING, passes_investigation_gate
 from app.graph.runner import default_budget, run_escalation
 from app.investigator import ledger as ledger_module
@@ -190,12 +191,20 @@ def evidence_signature(state: InvestigationState) -> str:
     if not isinstance(techniques, list):
         techniques = [techniques]
     title = raw.get("title") or str(state.alert_summary or "").split(" — ")[0]
+    llm_payload = raw.get("llm_payload")
+    if isinstance(llm_payload, str):
+        try:
+            llm_payload = json.loads(llm_payload)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            llm_payload = None
+
     key = {
         "tenant_id": str(state.tenant_id),
         "title": _norm_text(title),
         "severity": _norm_text(raw.get("severity")),
         "connector_type": _norm_text(raw.get("connector_type")),
         "mitre_techniques": sorted({_norm_text(t).upper() for t in techniques if str(t).strip()}),
+        "outcome": extract_outcome_discriminator(llm_payload),
         **{field: _norm_text(raw.get(field)) for field in _SIGNATURE_ENTITY_FIELDS},
     }
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()

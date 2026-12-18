@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 from app.normalizer.extract_keys import (
+    KINDS,
     NORMALIZER_VERSION,
     SYSTEM_PROCESSES,
     extract_keys,
+)
+from app.normalizer.spl_schema import (
+    ENTITY_KINDS,
+    THREAT_OBJECT_TYPE_KINDS,
+    RuleSchema,
+    field_kind,
+    kind_from_threat_object_type,
 )
 
 LSASS_RULE = "ESCU - Windows Possible Credential Dumping - Rule"
@@ -13,6 +21,176 @@ THREE_CX_DNS = "ESCU - 3CX Supply Chain Attack Network Indicators - Rule"
 THREE_CX_APP = "ESCU - Hunting 3CXDesktopApp Software - Rule"
 SPRAY_SOURCE = "ESCU - Detect Password Spray Attack Behavior From Source - Rule"
 SPRAY_ATTEMPTS = "ESCU - Detect Password Spray Attempts - Rule"
+
+
+def test_nested_and_multi_value_payload_resolution_is_deterministic():
+    payload = {
+        "alert_fields": {
+            "user": {"username": ["Alice", "alice", "Bob"]},
+            "source.address": "10.0.1.15",
+        }
+    }
+
+    from app.normalizer.extract_keys import resolve_payload_value
+
+    assert resolve_payload_value(payload, "user.username") == ("alice", "bob")
+    assert resolve_payload_value(payload, "source.address") == ("10.0.1.15",)
+
+
+def test_canonical_kind_vocabulary_is_closed():
+    assert KINDS == ENTITY_KINDS
+
+
+def test_security_content_threat_object_types_are_complete():
+    assert THREAT_OBJECT_TYPE_KINDS == {
+        "bucket_name": "cloud_resource",
+        "certificate_serial": "certificate",
+        "command": "command",
+        "dns_query": "domain",
+        "domain": "domain",
+        "email_address": "email_address",
+        "email_subject": "email_subject",
+        "file_hash": "hash",
+        "file_name": "file",
+        "file_path": "file",
+        "http_user_agent": "user_agent",
+        "ip_address": "ip",
+        "parent_process": "process_name",
+        "parent_process_name": "process_name",
+        "process": "process_name",
+        "process_hash": "hash",
+        "process_name": "process_name",
+        "registry_path": "registry",
+        "registry_value_data": "registry_value",
+        "registry_value_name": "registry_value",
+        "registry_value_text": "registry_value",
+        "service": "service",
+        "signature": "signature",
+        "system": "host",
+        "tls_hash": "hash",
+        "url": "url",
+        "user": "user",
+    }
+    assert set(THREAT_OBJECT_TYPE_KINDS.values()) <= set(ENTITY_KINDS)
+    assert all(
+        kind_from_threat_object_type(threat_type) == kind
+        for threat_type, kind in THREAT_OBJECT_TYPE_KINDS.items()
+    )
+    assert kind_from_threat_object_type("future_unmodeled_type") is None
+
+
+def test_catalog_kinds_are_typed_by_name():
+    assert field_kind("process_name", []) == "process_name"
+    assert field_kind("registry_path", []) == "registry"
+    assert field_kind("command_line", []) == "command"
+    assert field_kind("file_name", []) == "file"
+    assert field_kind("url", []) == "url"
+
+
+def test_catalog_schema_identity_map_covers_every_existing_kind():
+    field_kinds = {f"declared_{kind}": kind for kind in KINDS}
+    schema = RuleSchema(
+        rule_name="ESCU - Complete Entity Schema - Rule",
+        output_fields=tuple(field_kinds),
+        field_kinds=field_kinds,
+        observation_shape="generic",
+        observation_key_columns=(),
+        key_columns_by_kind={kind: (f"declared_{kind}",) for kind in KINDS},
+    )
+
+    identity_map = schema.identity_fields()
+
+    assert identity_map == {
+        f"{kind}_fields": [f"declared_{kind}"] for kind in KINDS
+    }
+
+
+def test_host_local_entities_are_scoped_to_the_event_host():
+    fields = {
+        "dest": "host-a.example",
+        "process_name": "powershell.exe",
+        "file_name": r"C:\Temp\payload.dll",
+        "registry_path": r"HKLM\Software\Example",
+        "command": "powershell.exe -encodedcommand AAA=",
+        "service": "WinRM",
+        "registry_value_name": "RunMe",
+    }
+    identity_map = {
+        "host_fields": ["dest"],
+        "process_name_fields": ["process_name"],
+        "file_fields": ["file_name"],
+        "registry_fields": ["registry_path"],
+        "command_fields": ["command"],
+        "service_fields": ["service"],
+        "registry_value_fields": ["registry_value_name"],
+    }
+
+    host_a = extract_keys({"alert_fields": fields}, identity_map=identity_map)
+    host_b = extract_keys(
+        {"alert_fields": {**fields, "dest": "host-b.example"}},
+        identity_map=identity_map,
+    )
+
+    for kind in {
+        "process_name",
+        "file",
+        "registry",
+        "command",
+        "service",
+        "registry_value",
+    }:
+        token_a = next(key.token for key in host_a.keys if key.kind == kind)
+        token_b = next(key.token for key in host_b.keys if key.kind == kind)
+        assert token_a != token_b
+        assert token_a.startswith(f"{kind}:host-a.example|")
+        assert token_b.startswith(f"{kind}:host-b.example|")
+
+
+def test_closed_catalog_map_extracts_every_supported_entity_kind():
+    values = {
+        "host": "win-dc-01.corp.example",
+        "user": "analyst",
+        "ip": "10.0.0.25",
+        "domain": "beacon.example",
+        "hash": "a" * 64,
+        "process_guid": "00000000-0000-0000-0000-00000000dead",
+        "process_name": r"C:\Windows\System32\powershell.exe",
+        "url": "https://beacon.example/payload?cache=1",
+        "file": r"C:\ProgramData\payload.dll",
+        "registry": r"HKLM\Software\Contoso\Run",
+        "command": r"powershell.exe -encodedcommand AAA=",
+        "user_agent": "Mozilla/5.0 TestAgent",
+        "signature": "ET TROJAN Test Signature 123",
+        "email_address": "attacker@example.test",
+        "email_subject": "Urgent transfer request",
+        "service": "ScreenConnect Service",
+        "registry_value": "RunMe",
+        "cloud_resource": "arn:aws:s3:::sensitive-bucket",
+        "certificate": "01AB02CD03EF",
+    }
+    fields = {f"declared_{kind}": value for kind, value in values.items()}
+    identity_map = {
+        f"{kind}_fields": [f"declared_{kind}"] for kind in KINDS
+    }
+
+    keys = extract_keys({"alert_fields": fields}, identity_map=identity_map)
+
+    assert {key.kind for key in keys.keys} == set(KINDS)
+    assert keys.process_names == ["powershell.exe"]
+    assert keys.urls == ["https://beacon.example/payload"]
+    assert keys.files == [r"c:\programdata\payload.dll"]
+    assert keys.registry_keys == [r"hklm\software\contoso\run"]
+    assert keys.commands == [r"powershell.exe -encodedcommand aaa="]
+    assert set(keys.entity_artifacts) == {
+        "user_agent",
+        "signature",
+        "email_address",
+        "email_subject",
+        "service",
+        "registry_value",
+        "cloud_resource",
+        "certificate",
+    }
 
 
 def test_lsass_alert_yields_host_and_scoped_process_guids(by_rule):
@@ -28,6 +206,22 @@ def test_lsass_alert_yields_host_and_scoped_process_guids(by_rule):
     guid_tokens = [k.token for k in keys.keys if k.kind == "process_guid"]
     assert guid_tokens
     assert all(token.startswith("process_guid:win-dc-8537412") for token in guid_tokens)
+
+
+def test_row_first_time_and_detected_at_are_preserved():
+    keys = extract_keys({
+        "rule_name": "Test Rule",
+        "event_time": "2026-12-12T08:00:00Z",
+        "event_time_source": "row_first_time",
+        "detected_at": "2026-12-12T08:05:00Z",
+        "detected_at_source": "scheduled_search",
+        "alert_fields": {"dest": "srv1.example.com"},
+    })
+
+    assert keys.time_quality == "first_event"
+    assert keys.event_time == "2026-12-12T08:00:00Z"
+    assert keys.detected_at == "2026-12-12T08:05:00Z"
+    assert keys.detected_at_source == "scheduled_search"
 
 
 def _domain_alert(domain: str, host: str = "ar-win-dc") -> dict:
@@ -92,6 +286,20 @@ def test_upn_and_bare_account_are_one_principal():
     assert twin.alias is True
 
 
+def test_common_upn_alias_does_not_bypass_ambient_weight():
+    payload = {
+        "rule_name": "Custom UPN Rule",
+        "alert_fields": {"dest": "srv1.attackrange.local", "user": "Administrator@ATTACKRANGE.LOCAL"},
+        "event_time_source": "first_event",
+        "event_time": "2026-11-11T13:41:02+0330",
+    }
+
+    keys = extract_keys(payload, common_values={"administrator"})
+    bare = next(k for k in keys.keys if k.kind == "user" and k.value == "administrator")
+
+    assert bare.weight == 1
+
+
 def test_system_sid_never_becomes_a_user(by_rule):
     payload = by_rule[LSASS_RULE][0]
     keys = extract_keys(payload)
@@ -117,10 +325,10 @@ def test_cdn_answer_ip_is_zero_weight(by_rule):
     # ``::ffff:104.18.15.54`` is Cloudflare — shared infrastructure, no signal.
     assert keys.ips == []
     assert any(f["reason"] == "zero_weight" for f in keys.filtered)
-    # The commercial C2 domain survives, but only as weak evidence.
+    # The commercial C2 domain is an ordinary unknown domain and remains medium evidence.
     assert ("domain", "www.3cx.com") in {(k.kind, k.value) for k in keys.keys}
     domain_key = next(k for k in keys.keys if k.value == "www.3cx.com")
-    assert domain_key.weight == 1
+    assert domain_key.weight == 2
 
 
 def test_placeholder_source_is_filtered():
@@ -209,6 +417,20 @@ def test_empty_payload_is_safe():
 def test_normalizer_version_is_stamped(corpus):
     keys = extract_keys(corpus[0], "9.9.9")
     assert keys.normalizer_version == "9.9.9"
+
+
+def test_first_event_source_requires_parseable_event_time():
+    payload = {
+        "event_time_source": "first_event",
+        "event_time": "not-a-time",
+        "alert_time": "2026-11-30T10:00:00+00:00",
+        "alert_fields": {},
+    }
+
+    keys = extract_keys(payload)
+
+    assert keys.event_time is None
+    assert keys.time_quality == "alert_time_fallback"
 
 
 # ── Indexer host vs event host (doc §1, §3.2 rule 2) ────────────────────────
