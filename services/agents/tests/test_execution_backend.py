@@ -45,3 +45,19 @@ async def test_native():
     factory.assert_called_once_with("summary", temperature=0.0, max_tokens=768)
     admit.assert_called_once()
     assert result.text == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["broken", '{"classification":"test"}', '{"classification":"test","confidence":2}'])
+async def test_invalid_structured(monkeypatch, privacy_enabled, text):
+    from app.runtime.evaluation.engine import evaluate_fixture
+
+    monkeypatch.setenv("AISOC_EVAL_BACKEND", "native")
+    model = Mock(
+        model="native-test",
+        model_name="native-test",
+        ainvoke=AsyncMock(side_effect=[AIMessage(content="summary"), AIMessage(content=text)]),
+    )
+    with pytest.raises(ValueError):
+        await evaluate_fixture(native_fixture_factory=Mock(return_value=model))
+    assert model.ainvoke.await_count == 2

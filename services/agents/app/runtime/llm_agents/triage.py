@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import os
-import time
 from typing import Any
+from uuid import UUID
 
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -16,6 +16,8 @@ from app.llm.provider_errors import classify_llm_exception, is_auth_failure, is_
 from app.prompt_serialization import format_extra_fields_for_llm
 from app.prompting.envelope import make_nonce, scan_evidence_fields, system_rule
 from app.runtime.contracts import AgentContext, AgentResult, Finding, NextTask
+from app.runtime.engine.backend import RuntimeBackend
+from app.runtime.engine.contract import ExecutionBudget, ExecutionMode, ExecutionRequest, Message
 from app.runtime.playbooks import playbook_guidance_for_context, resolve_soc_doc_playbook_from_context
 
 from .models import TriageResult
@@ -54,6 +56,7 @@ async def run_llm_triage(
     *,
     agent_name: str = "triage",
     agent_version: str = "2.0",
+    evaluation_backend: RuntimeBackend | None = None,
 ) -> AgentResult:
     """Execute LLM triage; raises on hard failure (caller may fallback)."""
     raw = context.state.raw_alert or {}
@@ -72,36 +75,32 @@ async def run_llm_triage(
     playbook_section = ""
     if soc_playbook_guidance:
         playbook_section = f"\nSOC analyst playbook guidance:\n{soc_playbook_guidance}\n"
-    user_prompt = (
-        f"{alert_blob}{playbook_section}\n\nAvailable read-only tools: {', '.join(tool_names)}\n"
-        "Respond with JSON only."
-    )
-    llm = make_chat_model("triage", temperature=0.0, max_tokens=768)
-    triage_result: TriageResult | None = None
-    last_error: str | None = None
-    for attempt in range(MAX_TRIAGE_RETRIES + 1):
-        try:
-            response = await safe_ainvoke(
-                llm,
-                [
-                    SystemMessage(content=TRIAGE_SYSTEM_PROMPT + "\n\n" + system_rule(nonce)),
-                    HumanMessage(content=user_prompt),
-                ],
+    user_prompt = f"{alert_blob}{playbook_section}\n\nAvailable read-only tools: {', '.join(tool_names)}\nRespond with JSON only."
+    system_prompt = TRIAGE_SYSTEM_PROMPT + "\n\n" + system_rule(nonce)
+    if evaluation_backend is not None:
+        # Only the offline evaluator injects a backend. Never retry a remote turn.
+        from app.runtime.engine.hermes import FIXTURE_TENANT
+
+        if context.tenant_id != FIXTURE_TENANT or not context.metadata.get("shadow_mode"):
+            raise ValueError("evaluation requires shadow mode")
+        execution = await evaluation_backend.execute(
+            ExecutionRequest(
+                agent=agent_name,
+                agent_version=agent_version,
+                correlation_id=UUID(context.correlation_id),
+                profile="soc-shadow",
+                role="triage",
+                mode=ExecutionMode.STRUCTURED,
+                budget=ExecutionBudget(timeout_ms=min(context.constraints.timeout_ms, 60000)),
+                messages=(Message(role="system", content=system_prompt), Message(role="user", content=user_prompt)),
             )
-            data = parse_json_response(str(response.content))
-            triage_result = TriageResult.model_validate(data)
-            break
-        except Exception as exc:  # noqa: BLE001
-            classified = classify_llm_exception(exc)
-            last_error = sanitize_error_message(str(exc))
-            if is_auth_failure(classified):
-                raise classified
-            if not is_retryable(classified) or attempt >= MAX_TRIAGE_RETRIES:
-                logger.warning("llm_triage_failed", attempt=attempt, error=last_error, category=classified.category)
-                break
-            logger.warning("llm_triage_retry", attempt=attempt, error=last_error, category=classified.category)
-    if triage_result is None:
-        raise RuntimeError(last_error or "llm_triage_failed")
+        )
+        context.metadata["evaluation_usage"] = execution.usage.model_dump()
+        if execution.error:
+            raise ValueError(execution.error)
+        triage_result = TriageResult.model_validate(parse_json_response(execution.text))
+    else:
+        triage_result = await _native_triage(system_prompt, user_prompt)
     uncertainties = list(triage_result.uncertainties)
     if injection.should_demote_to_l0:
         uncertainties.append("prompt_injection_detected_in_telemetry")
@@ -128,3 +127,33 @@ async def run_llm_triage(
         reasoning=reasoning_summary,
         uncertainty=uncertainties,
     )
+
+
+async def _native_triage(system_prompt: str, user_prompt: str) -> TriageResult:
+    llm = make_chat_model("triage", temperature=0.0, max_tokens=768)
+    triage_result: TriageResult | None = None
+    last_error: str | None = None
+    for attempt in range(MAX_TRIAGE_RETRIES + 1):
+        try:
+            response = await safe_ainvoke(
+                llm,
+                [
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(content=user_prompt),
+                ],
+            )
+            data = parse_json_response(str(response.content))
+            triage_result = TriageResult.model_validate(data)
+            break
+        except Exception as exc:  # noqa: BLE001
+            classified = classify_llm_exception(exc)
+            last_error = sanitize_error_message(str(exc))
+            if is_auth_failure(classified):
+                raise classified from exc
+            if not is_retryable(classified) or attempt >= MAX_TRIAGE_RETRIES:
+                logger.warning("llm_triage_failed", attempt=attempt, error=last_error, category=classified.category)
+                break
+            logger.warning("llm_triage_retry", attempt=attempt, error=last_error, category=classified.category)
+    if triage_result is None:
+        raise RuntimeError(last_error or "llm_triage_failed")
+    return triage_result

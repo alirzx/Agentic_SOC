@@ -121,9 +121,74 @@ async def test_loopback(monkeypatch, privacy_enabled):
             assert (await client.get(path, headers={"Authorization": "Bearer " + key.read_text().strip()})).status_code == 200
         assert (await client.post("/v1/soc/execute")).status_code == 401
         assert (await client.post("/v1/chat/completions")).status_code == 404
+        headers = {"Authorization": "Bearer " + key.read_text().strip()}
+        assert (await client.post("/v1/soc/execute", headers=headers, json={})).status_code == 400
+        payload = fixture(timeout=50).model_dump(mode="json")
+        payload["messages"].insert(0, {"role": "system", "content": "Synthetic guidance"})
+        assert (await client.post("/v1/soc/execute", headers=headers, json=payload)).status_code == 504
     with privacy_context(FIXTURE_TENANT):
         for profile in PROFILES:
             result = await engine.execute(fixture(profile))
             assert result.usage.input_tokens == 10 * PROFILES[profile].attempts
             if profile == "soc-tool-test":
                 assert result.text == "Echo verified"
+    from app.runtime.evaluation.engine import evaluate_fixture
+
+    summary, triage = await evaluate_fixture()
+    assert summary.text == "Synthetic summary"
+    assert triage.status == "success" and triage.confidence == 0.75
+    assert triage.findings[0].statement == "classification=synthetic"
+
+
+@pytest.mark.asyncio
+async def test_admission_denied(backend):
+    def deny(*args):
+        raise RuntimeError("no_budget")
+
+    engine = backend(lambda _: pytest.fail())
+    engine.admit = deny
+    with privacy_context(FIXTURE_TENANT), pytest.raises(RuntimeError, match="no_budget"):
+        await engine.execute(fixture())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["wrong_run", "missing_usage", "failed", "over_budget"])
+async def test_response_integrity(backend, case):
+    def handler(req):
+        if req.method == "GET":
+            return caps()
+        data = json.loads(req.content)
+        return httpx.Response(
+            200,
+            json={
+                "version": data["version"],
+                "run_id": data["correlation_id"] if case == "wrong_run" else data["run_id"],
+                "correlation_id": data["correlation_id"],
+                "model": "fixture-summary",
+                "text": "" if case == "failed" else "summary",
+                "state": "failed" if case == "failed" else "completed",
+                "error": "provider" if case == "failed" else None,
+                "usage": {
+                    "attempts": 2 if case == "over_budget" else 1,
+                    "input_tokens": None if case == "missing_usage" else 2,
+                    "output_tokens": 2,
+                },
+            },
+        )
+
+    expected = {"failed": "provider", "missing_usage": "invalid_usage"}.get(case, "invalid_response")
+    with privacy_context(FIXTURE_TENANT), pytest.raises(RuntimeError, match=expected) as exc:
+        await backend(handler).execute(fixture())
+    if case == "failed":
+        assert exc.value.usage.attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_bad_projection(backend, monkeypatch):
+    async def broken(messages):
+        return messages
+
+    with privacy_context(FIXTURE_TENANT) as session:
+        monkeypatch.setattr(session.gateway, "encode_messages", broken)
+        with pytest.raises(RuntimeError, match="invalid_projection"):
+            await backend(lambda _: pytest.fail()).execute(fixture())
