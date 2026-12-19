@@ -125,7 +125,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  Resource[Alert or Case] --> Recon --> Forensic --> Responder --> ReportWriter --> Ledger
+  Resource[Alert or Case] --> Recon --> SIEM[SIEM planning and evidence] --> Forensic --> Responder --> ReportWriter --> Ledger
   Recon --> Tools[Bounded, read-only TKG tools]
 ```
 
@@ -136,6 +136,30 @@ flowchart LR
   Context[Workspace-scoped prompt] --> Encode[DLP encode] --> Budget[Protected-request admission]
   Budget --> Provider --> Decode[DLP decode] --> Result[Local validated output]
 ```
+
+### Unified execution runtime (A02 candidate)
+
+The Hermes integration on this feature branch is a **synthetic qualification candidate**, not the deployed production runtime. Native execution remains the operational default.
+
+```mermaid
+flowchart LR
+  Agent[SOC agents and workflows] --> Prompt[SOC prompts and context]
+  Prompt --> Privacy[Privacy projection and admission]
+  Privacy --> Native[Native model execution]
+  Privacy --> Scope[Explicit synthetic evaluation scope]
+  Scope --> Dispatch[Versioned runtime dispatcher]
+  Dispatch --> Engine[Isolated Hermes execution]
+  Engine --> Fixture[Synthetic model fixture]
+  Native --> Restore[SOC privacy restoration]
+  Fixture --> Restore
+  Restore --> Validate[Domain validation and ledger]
+```
+
+SOC retains workflow orchestration, prompt ownership, authorization, budgets, evidence and durable state. The existing Recon harness and TKG interfaces remain SOC-owned; Hermes is not a knowledge authority. The V2 evaluation path dispatches one protected model attempt at a time. Native streaming is retained.
+
+A02 reports 583 passing tests across separate synthetic and regression suites. The tests cover representative agent workflows, bilingual reports, Recon planner and assessment, and runtime lifecycle checks. They do not establish live TKG retrieval, live provider quality, production streaming or real remote DLP acceptance. The independent Python 3.14 image has not yet been built or scanned.
+
+Runtime settings are documented in [the A02 checkpoint](docs/engineering/hermes-integration-v1/A02.md) and [the acceptance guide](docs/engineering/hermes-integration-v1/A02-acceptance.md). See the [invocation coverage matrix](docs/engineering/hermes-integration-v1/A02-invocations.md) for individual paths and remaining limitations. The optional runtime Compose overlay does not activate operational Hermes routing.
 
 ### Delivery lifecycle
 
