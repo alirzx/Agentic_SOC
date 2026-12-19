@@ -1,11 +1,11 @@
 """Authoritative protected-attempt protocol. Sync copies with scripts/check_engine_contract.py."""
 
-from typing import Literal, Self
+from typing import Final, Literal, Self
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-VERSION = "soc.execution.v2"
+VERSION: Final = "soc.execution.v2"
 Role = Literal["summary", "triage", "investigation", "recon", "report", "copilot", "nl"]
 
 

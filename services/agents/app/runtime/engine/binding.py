@@ -41,9 +41,15 @@ class Binding:
         if repair and self.last_turn is None:
             raise ExecutionError("missing_turn")
 
-    async def protected(self, gateway, messages, *, repair=False):
+    async def protected(self, gateway, messages, *, repair=False, retry_of=None):
         result = await self.run.execute(
-            gateway.tenant_id, self.profile, messages, self.options, timeout=self.timeout, repair_of=self.last_turn if repair else None
+            gateway.tenant_id,
+            self.profile,
+            messages,
+            self.options,
+            timeout=self.timeout,
+            retry_of=retry_of,
+            repair_of=self.last_turn if repair else None,
         )
         self.last_turn = result.turn_id
         usage = result.usage

@@ -484,7 +484,7 @@ async def protect_model_options(options: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-async def safe_ainvoke(llm: Any, messages: Iterable[Any], *, admit_provider_call=None, runtime_repair=False, **kwargs: Any) -> Any:
+async def safe_ainvoke(llm: Any, messages: Iterable[Any], *, admit_provider_call=None, runtime_repair=False, runtime_retry_of=None, **kwargs: Any) -> Any:
     """Validate ``messages`` against the contract, then call ``llm.ainvoke``.
 
     All callsites in ``services/agents`` MUST route through this function
@@ -513,7 +513,7 @@ async def safe_ainvoke(llm: Any, messages: Iterable[Any], *, admit_provider_call
                                            for m in provider_messages)):
             raise ExecutionError("unsupported_invocation")
         llm.validate(gateway, normalized, repair=runtime_repair)
-    elif isinstance(llm, Binding):
+    elif isinstance(llm, Binding) or runtime_retry_of is not None:
         raise ExecutionError("expired_scope")
 
     prompt, user_input = _cache_parts(provider_messages)
@@ -556,7 +556,7 @@ async def safe_ainvoke(llm: Any, messages: Iterable[Any], *, admit_provider_call
     reconcile_usage = admit_provider_call(model, provider_messages) if admit_provider_call else None
     t0 = time.monotonic()
     if scoped is not None:
-        result = await llm.protected(gateway, normalized, repair=runtime_repair)
+        result = await llm.protected(gateway, normalized, repair=runtime_repair, retry_of=runtime_retry_of)
     else:
         result = await llm.ainvoke(provider_messages, **provider_kwargs)
     if callable(reconcile_usage):

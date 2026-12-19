@@ -50,14 +50,16 @@ class Run:
         self.id = uuid4()
         self.events: list[Event] = []
         self.turns: dict[UUID, str] = {}
+        self.retryable: set[UUID] = set()
         self.attempts = self.retries = self.repairs = self.tools = 0
         self.client: httpx.AsyncClient | None = None
         self.closed = False
+        self.uncertain = False
         self.deadline = asyncio.get_running_loop().time() + settings.timeout_seconds
 
     def lookup(self, run_id: UUID, name: str, arguments: dict) -> Observation:
         """One synthetic evidence lookup, never forwarded to an external tool."""
-        if self.closed or current.get() is not self or self.id != run_id or name != "test.lookup_fixture":
+        if self.closed or self.uncertain or current.get() is not self or self.id != run_id or name != "test.lookup_fixture":
             raise ExecutionError("denied")
         if self.tools >= self.settings.tool_calls:
             raise ExecutionError("tool_limit")
@@ -77,17 +79,25 @@ class Run:
         *,
         timeout: float | None = None,
         repair_of: UUID | None = None,
+        retry_of: UUID | None = None,
     ) -> Result:
         _authorize(tenant, self.workspace)
         if current.get() is not self or self.closed or profile not in PROFILES:
             raise ExecutionError("denied")
+        if self.uncertain:
+            raise ExecutionError("unknown_completion")
         s = self.settings
         policy = PROFILES[profile]
-        if self.attempts >= s.attempts or (not repair_of and len(self.turns) >= s.iterations):
+        followup = retry_of or repair_of
+        if self.attempts >= s.attempts or (not followup and len(self.turns) >= s.iterations):
             raise ExecutionError("budget")
+        if retry_of and (
+            repair_of or self.turns.get(retry_of) != profile or retry_of not in self.retryable or self.retries + self.repairs >= s.retries
+        ):
+            raise ExecutionError("retry_denied")
         if repair_of and (
             self.turns.get(repair_of) != profile
-            or self.repairs >= s.retries
+            or self.retries + self.repairs >= s.retries
             or not any(e.identity.turn_id == repair_of and e.state == "completed" for e in self.events)
         ):
             raise ExecutionError("repair_denied")
@@ -95,17 +105,18 @@ class Run:
             options = options.model_copy(update={"max_tokens": min(s.output_tokens, policy.output)})
         if options.max_tokens is not None and options.max_tokens > s.output_tokens:
             raise ExecutionError("output_limit")
-        remaining = self.deadline - asyncio.get_running_loop().time()
+        now = asyncio.get_running_loop().time()
+        remaining = self.deadline - now
         limit = int(1000 * min(remaining, timeout if timeout is not None else s.timeout_seconds))
         if limit < 1:
             raise ExecutionError("timeout")
         identity = Identity(
-            version=VERSION, run_id=self.id, turn_id=repair_of or uuid4(), attempt_id=uuid4(), profile=profile, role=policy.role
+            version=VERSION, run_id=self.id, turn_id=followup or uuid4(), attempt_id=uuid4(), profile=profile, role=policy.role
         )
         try:
             request = Attempt(
                 **dict(identity),
-                reason="repair" if repair_of else "initial",
+                reason="repair" if repair_of else "retry" if retry_of else "initial",
                 timeout_ms=limit,
                 messages=tuple(Message.model_validate(m) for m in messages),
                 options=options,
@@ -118,14 +129,17 @@ class Run:
         self.turns[identity.turn_id] = profile
         self.attempts += 1
         self.repairs += int(bool(repair_of))
+        self.retries += int(bool(retry_of))
+        self.retryable.discard(identity.turn_id)
         if s.telemetry:
             self.events.append(Event(identity, "started"))
         usage = None
         state: Literal["completed", "failed", "cancelled", "unknown"] = "unknown"
         try:
-            async with asyncio.timeout(limit / 1000):
+            deadline = now + limit / 1000
+            async with asyncio.timeout_at(deadline):
                 if backend == "hermes":
-                    result = await self._remote(request)
+                    result = await self._remote(request, deadline)
                 elif self.native:
                     result = await self.native(request)
                 else:
@@ -134,9 +148,12 @@ class Run:
                 raise ExecutionError("correlation")
             usage = result.usage
             if result.error:
+                # A caller may explicitly re-enter privacy only for a known pre-provider failure.
+                if result.error == "provider" and usage.attempts == 0 and usage.tool_calls == usage.auxiliary_calls == 0:
+                    self.retryable.add(identity.turn_id)
                 state = "failed"
                 raise ExecutionError(result.error, usage)
-            if asyncio.get_running_loop().time() >= self.deadline:
+            if asyncio.get_running_loop().time() >= deadline or self.closed or self.uncertain:
                 raise ExecutionError("late", usage)
             state = "completed"
             return result
@@ -150,9 +167,11 @@ class Run:
         except ValueError:
             raise ExecutionError("invalid_response", usage) from None
         finally:
+            if state in {"unknown", "cancelled"}:
+                self.uncertain = True
             self.events.append(Event(identity, state, usage))
 
-    async def _remote(self, request: Attempt) -> Result:
+    async def _remote(self, request: Attempt, deadline: float) -> Result:
         if not self.client or not self.settings.hermes_enabled:
             raise ExecutionError("disabled")
         caps = await self._send("GET", "/v1/capabilities")
@@ -163,7 +182,7 @@ class Run:
             or data.get("soc_v2") != {"version": VERSION, "profiles": sorted(PROFILES), "synthetic": True}
         ):
             raise ExecutionError("capability")
-        left = int(1000 * (self.deadline - asyncio.get_running_loop().time()))
+        left = int(1000 * (deadline - asyncio.get_running_loop().time()))
         if left <= 0:
             raise ExecutionError("timeout")
         wire = request.model_copy(update={"timeout_ms": min(left, request.timeout_ms)})
@@ -171,6 +190,8 @@ class Run:
         return Result.model_validate_json(raw)
 
     async def _send(self, method, path, content=None):
+        if not self.client:
+            raise ExecutionError("disabled")
         async with self.client.stream(method, path, content=content, headers={"Content-Type": "application/json"}) as response:
             if response.status_code != 200:
                 raise ExecutionError(

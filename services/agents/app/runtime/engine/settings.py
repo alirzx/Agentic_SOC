@@ -19,20 +19,20 @@ class RuntimeSettings(BaseSettings):
     roles: dict[str, Role] = Field(default_factory=dict)
     url: Literal["http://127.0.0.1:8097", "http://agent-engine:8097"] = "http://127.0.0.1:8097"
     key_file: Path | None = None
-    pool: int = Field(2, ge=1, le=32)
-    connect_seconds: float = Field(2, gt=0, le=30)
-    timeout_seconds: float = Field(240, gt=0, le=600)
-    context_bytes: int = Field(524288, ge=1, le=524288)
-    output_tokens: int = Field(16384, ge=1, le=16384)
-    iterations: int = Field(20, ge=1, le=20)
-    attempts: int = Field(21, ge=1, le=21)
-    retries: int = Field(0, ge=0, le=2)
-    tool_calls: int = Field(1, ge=0, le=1)
+    pool: int = Field(default=2, ge=1, le=32)
+    connect_seconds: float = Field(default=2, gt=0, le=30)
+    timeout_seconds: float = Field(default=240, gt=0, le=600)
+    context_bytes: int = Field(default=524288, ge=1, le=524288)
+    output_tokens: int = Field(default=16384, ge=1, le=16384)
+    iterations: int = Field(default=20, ge=1, le=20)
+    attempts: int = Field(default=21, ge=1, le=21)
+    retries: int = Field(default=0, ge=0, le=2)
+    tool_calls: int = Field(default=1, ge=0, le=1)
     reasoning: Literal["off"] = "off"
     memory: bool = False
     compression: bool = False
     streaming: bool = False
-    retention_seconds: int = Field(0, ge=0, le=0)
+    retention_seconds: int = Field(default=0, ge=0, le=0)
     telemetry: bool = True
 
     @model_validator(mode="after")

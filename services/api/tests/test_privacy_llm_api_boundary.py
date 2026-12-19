@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import uuid
 
 import httpx
@@ -10,6 +11,7 @@ import pytest
 from app.services import privacy_llm as privacy
 
 
+_ENGINE_CLIENT = httpx.AsyncClient
 TENANT = "11111111-1111-1111-1111-111111111111"
 OTHER = "22222222-2222-2222-2222-222222222222"
 ALIAS = "USER_" + "A" * 18
@@ -278,4 +280,25 @@ async def test_runtime_protected_api(enabled, monkeypatch):
         with pytest.raises(privacy.PrivacyEgressError):
             await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT, workload="api")
     assert len(attempts) == 1 and not provider.posts
+    assert enabled.calls[-1] == "DELETE /v1/contexts/ctx_synthetic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif("SOC_ENGINE_KEY_FILE" not in os.environ, reason="loopback not provisioned")
+async def test_runtime_api_loopback(enabled, monkeypatch):
+    from app._vendor.engine.dispatch import evaluation
+
+    monkeypatch.setenv("AISOC_ENV", "test")
+    monkeypatch.setenv("AISOC_RUNTIME_HERMES_ENABLED", "true")
+    monkeypatch.setenv("AISOC_RUNTIME_BACKEND", "hermes")
+    monkeypatch.setenv("AISOC_RUNTIME_KEY_FILE", os.environ["SOC_ENGINE_KEY_FILE"])
+    provider = ProviderStub()
+    with monkeypatch.context() as network:
+        network.setattr(httpx, "AsyncClient", _ENGINE_CLIENT)
+        async with evaluation(TENANT, TENANT) as run:
+            network.undo()  # Keep the privacy service stubbed for the whole call.
+            result = await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT, workload="api")
+            assert "alice" in result.json()["choices"][0]["message"]["content"]
+            assert run.events[-1].usage.output_tokens == 2
+            assert run.events[-1].state == "completed" and not provider.posts
     assert enabled.calls[-1] == "DELETE /v1/contexts/ctx_synthetic"
