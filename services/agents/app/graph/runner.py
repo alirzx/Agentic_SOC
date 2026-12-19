@@ -13,15 +13,17 @@ Every node transition is recorded to the Investigation Ledger (append-only,
 ``ON CONFLICT (run_id, seq) DO NOTHING``), so a restart mid-investigation
 re-runs idempotently — it never loses or duplicates the run.
 
-Phase 2: wall-clock, node-step, and token budgets are enforced in this runner
-(not only documented in prompts). Exhaustion yields a controlled partial result
-with ``needs_review`` — never an invented benign close.
+The runner enforces a wall-clock deadline and handles a recorded budget stop
+as a partial result. Node, tool and token counters need explicit accounting
+from their callers. A budget-stopped run cannot close as benign solely due
+to exhaustion.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 import structlog
@@ -87,17 +89,17 @@ def default_budget() -> InvestigationBudget:
     )
 
 
-# Contextvar-friendly budget for tools that check before calling out.
-_active_budget: InvestigationBudget | None = None
+# Each asynchronous graph run owns its budget, including child tasks.
+_active_budget: ContextVar[InvestigationBudget | None] = ContextVar("investigation_budget", default=None)
 
 
 def current_investigation_budget() -> InvestigationBudget | None:
-    return _active_budget
+    return _active_budget.get()
 
 
 def assert_tool_budget_allows(*, tool_name: str = "tool") -> None:
     """Raise ``BudgetExhausted`` if the active investigation cannot spend a tool call."""
-    budget = _active_budget
+    budget = current_investigation_budget()
     if budget is None:
         return
     budget.sync_tokens_from_tracker()
@@ -117,9 +119,7 @@ async def _run(
     persist: bool,
     seq_start: int,
 ) -> InvestigationState:
-    global _active_budget
     budget = budget or default_budget()
-    _active_budget = budget
     tenant_ref = str(state.tenant_id)
     state_dict = state.to_dict()
     merged: dict = dict(state_dict)
@@ -138,6 +138,7 @@ async def _run(
     seq = seq_start
     timed_out = False
     budget_stopped = False
+    token = _active_budget.set(budget)
     try:
         async with asyncio.timeout(budget.max_seconds):
             async with async_privacy_context(tenant_ref):
@@ -163,7 +164,7 @@ async def _run(
         budget.stop_reason = budget.stop_reason or "wall_clock_timeout"
         logger.warning("investigation.budget_timeout", run_id=str(state.run_id), max_seconds=budget.max_seconds)
     finally:
-        _active_budget = None
+        _active_budget.reset(token)
 
     try:
         result = InvestigationState.model_validate(merged)
