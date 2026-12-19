@@ -93,6 +93,7 @@ def make_chat_model(
     *,
     temperature: float = 0.0,
     max_tokens: int | None = None,
+    workload: str | None = None,
     **kwargs: Any,
 ) -> ChatOpenAI:
     """Build a :class:`ChatOpenAI` for a task ``role`` (alias + gateway base URL).
@@ -103,6 +104,13 @@ def make_chat_model(
     """
     override = _llm_override.get()
     transport = chat_transport_settings()
+    from app.runtime.engine.dispatch import current
+
+    if (run := current.get()) is not None:
+        from app.runtime.engine.binding import bind
+
+        return bind(run, workload, role, (override or {}).get("model") or resolve_model_alias(role),
+                    temperature, max_tokens, transport.read_timeout_seconds, kwargs)
     params: dict[str, Any] = {
         "model": (override or {}).get("model") or resolve_model_alias(role),
         "temperature": temperature,

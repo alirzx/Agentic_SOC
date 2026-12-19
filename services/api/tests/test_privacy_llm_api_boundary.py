@@ -252,3 +252,30 @@ async def test_gateway_rejects_unexpected_success_status(enabled):
     with pytest.raises(privacy.PrivacyEgressError, match="gateway_request_failed"):
         await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT)
     assert provider.posts == []
+
+
+@pytest.mark.asyncio
+async def test_runtime_protected_api(enabled, monkeypatch):
+    from app._vendor.engine.dispatch import evaluation
+    from app._vendor.engine.v2 import Identity, Result, Usage
+
+    monkeypatch.setenv("AISOC_ENV", "test")
+    attempts = []
+
+    async def infer(req):
+        attempts.append(req)
+        assert req.messages[-1].content == "Protected " + ALIAS
+        assert "alice" not in req.model_dump_json()
+        return Result(**{k: getattr(req, k) for k in Identity.model_fields},
+                      state="completed", text=ALIAS, usage=Usage(attempts=1, tool_calls=0, auxiliary_calls=0))
+
+    provider = ProviderStub()
+    async with evaluation(TENANT, TENANT, native=infer) as run:
+        result = await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT, workload="api")
+        assert "alice" in result.json()["choices"][0]["message"]["content"]
+        assert run.events[-1].usage.input_tokens is None
+        enabled.failure = "/v1/encode"
+        with pytest.raises(privacy.PrivacyEgressError):
+            await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT, workload="api")
+    assert len(attempts) == 1 and not provider.posts
+    assert enabled.calls[-1] == "DELETE /v1/contexts/ctx_synthetic"

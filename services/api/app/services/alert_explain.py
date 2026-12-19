@@ -760,6 +760,7 @@ async def _call_llm_for_summary(
                 url,
                 headers={"Authorization": f"Bearer {llm_config.api_key}"},
                 body={"model": llm_config.model, "messages": messages, "max_tokens": 360},
+                workload="api",
                 tenant_id=alert.tenant_id,
             )
             resp.raise_for_status()

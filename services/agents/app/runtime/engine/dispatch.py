@@ -1,0 +1,232 @@
+"""Shared SOC attempt dispatcher. Only explicit, scoped synthetic evaluations can activate it."""
+
+import asyncio
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Literal
+from uuid import UUID, uuid4
+
+import httpx
+
+from .settings import RuntimeSettings
+from .v2 import PROFILES, VERSION, Attempt, Identity, Message, Observation, Options, Result, Usage
+
+FIXTURE = "11111111-1111-1111-1111-111111111111"
+NativeFixture = Callable[[Attempt], Awaitable[Result]]
+
+
+class ExecutionError(Exception):
+    def __init__(self, code: str, usage: Usage | None = None):
+        self.code = code
+        self.usage = usage
+        super().__init__(code)
+
+
+@dataclass(frozen=True)
+class Event:
+    identity: Identity
+    state: Literal["started", "completed", "failed", "cancelled", "unknown"]
+    usage: Usage | None = None
+
+
+def _authorize(tenant: str, workspace: str) -> None:
+    if (
+        tenant != FIXTURE
+        or workspace != FIXTURE
+        or os.getenv("AISOC_ENV") != "test"
+        or any(os.getenv(k, "").strip().lower() in {"prod", "production"} for k in ("ENV", "ENVIRONMENT", "APP_ENV"))
+    ):
+        raise ExecutionError("denied")
+
+
+class Run:
+    def __init__(self, settings: RuntimeSettings, workspace: str, native: NativeFixture | None):
+        self.settings = settings
+        self.workspace = workspace
+        self.native = native
+        self.id = uuid4()
+        self.events: list[Event] = []
+        self.turns: dict[UUID, str] = {}
+        self.attempts = self.retries = self.repairs = self.tools = 0
+        self.client: httpx.AsyncClient | None = None
+        self.closed = False
+        self.deadline = asyncio.get_running_loop().time() + settings.timeout_seconds
+
+    def lookup(self, run_id: UUID, name: str, arguments: dict) -> Observation:
+        """One synthetic evidence lookup, never forwarded to an external tool."""
+        if self.closed or current.get() is not self or self.id != run_id or name != "test.lookup_fixture":
+            raise ExecutionError("denied")
+        if self.tools >= self.settings.tool_calls:
+            raise ExecutionError("tool_limit")
+        if arguments != {"evidence_id": "fixture-1"}:
+            raise ExecutionError("invalid_arguments")
+        self.tools += 1
+        return Observation(
+            run_id=self.id, tool="test.lookup_fixture", evidence_id="fixture-1", observed_at="2025-01-02T03:04:05Z", status="observed"
+        )
+
+    async def execute(
+        self,
+        tenant: str,
+        profile: str,
+        messages: list[dict],
+        options: Options,
+        *,
+        timeout: float | None = None,
+        repair_of: UUID | None = None,
+    ) -> Result:
+        _authorize(tenant, self.workspace)
+        if current.get() is not self or self.closed or profile not in PROFILES:
+            raise ExecutionError("denied")
+        s = self.settings
+        policy = PROFILES[profile]
+        if self.attempts >= s.attempts or (not repair_of and len(self.turns) >= s.iterations):
+            raise ExecutionError("budget")
+        if repair_of and (
+            self.turns.get(repair_of) != profile
+            or self.repairs >= s.retries
+            or not any(e.identity.turn_id == repair_of and e.state == "completed" for e in self.events)
+        ):
+            raise ExecutionError("repair_denied")
+        if options.max_tokens is None:
+            options = options.model_copy(update={"max_tokens": min(s.output_tokens, policy.output)})
+        if options.max_tokens is not None and options.max_tokens > s.output_tokens:
+            raise ExecutionError("output_limit")
+        remaining = self.deadline - asyncio.get_running_loop().time()
+        limit = int(1000 * min(remaining, timeout if timeout is not None else s.timeout_seconds))
+        if limit < 1:
+            raise ExecutionError("timeout")
+        identity = Identity(
+            version=VERSION, run_id=self.id, turn_id=repair_of or uuid4(), attempt_id=uuid4(), profile=profile, role=policy.role
+        )
+        try:
+            request = Attempt(
+                **dict(identity),
+                reason="repair" if repair_of else "initial",
+                timeout_ms=limit,
+                messages=tuple(Message.model_validate(m) for m in messages),
+                options=options,
+            )
+        except ValueError:
+            raise ExecutionError("invalid_request") from None
+        if sum(len(m.content.encode()) for m in request.messages) > s.context_bytes:
+            raise ExecutionError("context_limit")
+        backend = s.select(profile)
+        self.turns[identity.turn_id] = profile
+        self.attempts += 1
+        self.repairs += int(bool(repair_of))
+        if s.telemetry:
+            self.events.append(Event(identity, "started"))
+        usage = None
+        state: Literal["completed", "failed", "cancelled", "unknown"] = "unknown"
+        try:
+            async with asyncio.timeout(limit / 1000):
+                if backend == "hermes":
+                    result = await self._remote(request)
+                elif self.native:
+                    result = await self.native(request)
+                else:
+                    raise ExecutionError("native_fixture_required")
+            if any(getattr(result, k) != v for k, v in identity):
+                raise ExecutionError("correlation")
+            usage = result.usage
+            if result.error:
+                state = "failed"
+                raise ExecutionError(result.error, usage)
+            if asyncio.get_running_loop().time() >= self.deadline:
+                raise ExecutionError("late", usage)
+            state = "completed"
+            return result
+        except asyncio.CancelledError:
+            state = "cancelled"
+            raise
+        except (TimeoutError, httpx.TimeoutException):
+            raise ExecutionError("timeout", usage) from None
+        except httpx.HTTPError:
+            raise ExecutionError("unavailable", usage) from None
+        except ValueError:
+            raise ExecutionError("invalid_response", usage) from None
+        finally:
+            self.events.append(Event(identity, state, usage))
+
+    async def _remote(self, request: Attempt) -> Result:
+        if not self.client or not self.settings.hermes_enabled:
+            raise ExecutionError("disabled")
+        caps = await self._send("GET", "/v1/capabilities")
+        data = httpx.Response(200, content=caps).json()
+        if (
+            not isinstance(data, dict)
+            or data.get("auth") != {"type": "bearer", "required": True}
+            or data.get("soc_v2") != {"version": VERSION, "profiles": sorted(PROFILES), "synthetic": True}
+        ):
+            raise ExecutionError("capability")
+        left = int(1000 * (self.deadline - asyncio.get_running_loop().time()))
+        if left <= 0:
+            raise ExecutionError("timeout")
+        wire = request.model_copy(update={"timeout_ms": min(left, request.timeout_ms)})
+        raw = await self._send("POST", "/v1/soc/execute", wire.model_dump_json())
+        return Result.model_validate_json(raw)
+
+    async def _send(self, method, path, content=None):
+        async with self.client.stream(method, path, content=content, headers={"Content-Type": "application/json"}) as response:
+            if response.status_code != 200:
+                raise ExecutionError(
+                    {400: "invalid", 401: "unauthorized", 409: "duplicate", 429: "busy", 504: "timeout"}.get(
+                        response.status_code, "unknown"
+                    )
+                )
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(body) + len(chunk) > 524288:
+                    raise ExecutionError("invalid_response")
+                body.extend(chunk)
+            return bytes(body)
+
+    async def http(self, tenant: str, profile: str, body: dict, timeout: float | None = None) -> httpx.Response:
+        if set(body) - {"model", "messages", "temperature", "max_tokens", "reasoning_effort"}:
+            raise ExecutionError("unsupported_options")
+        options = Options.model_validate({k: v for k, v in body.items() if k not in {"model", "messages"}})
+        result = await self.execute(tenant, profile, body["messages"], options, timeout=timeout)
+        data = {
+            "model": body["model"],
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": result.text}}],
+            "usage": {"prompt_tokens": result.usage.input_tokens, "completion_tokens": result.usage.output_tokens},
+        }
+        return httpx.Response(200, json=data, request=httpx.Request("POST", "http://fixture.invalid/v1/soc/execute"))
+
+
+current: ContextVar[Run | None] = ContextVar("protected_fixture_run", default=None)
+
+
+@asynccontextmanager
+async def evaluation(tenant: str, workspace: str, *, native: NativeFixture | None = None, transport=None) -> AsyncIterator[Run]:
+    _authorize(tenant, workspace)
+    if current.get() is not None:
+        raise ExecutionError("nested_runtime")
+    settings = RuntimeSettings()
+    run = Run(settings, workspace, native)
+    if settings.hermes_enabled:
+        if not settings.key_file:
+            raise ExecutionError("missing_key")
+        key = settings.key_file.read_text().strip()
+        if not key.isascii() or not key.isalnum() or len(key) < 32:
+            raise ExecutionError("invalid_key")
+        run.client = httpx.AsyncClient(
+            base_url=settings.url,
+            headers={"Authorization": "Bearer " + key},
+            trust_env=False,
+            transport=transport,
+            limits=httpx.Limits(max_connections=settings.pool),
+            timeout=httpx.Timeout(settings.timeout_seconds, connect=settings.connect_seconds),
+        )
+    token = current.set(run)
+    try:
+        yield run
+    finally:
+        run.closed = True
+        current.reset(token)
+        if run.client:
+            await run.client.aclose()

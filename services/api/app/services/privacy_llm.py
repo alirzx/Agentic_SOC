@@ -109,15 +109,19 @@ async def safe_chat_post(
     headers: dict[str, str],
     body: dict[str, Any],
     tenant_id: str | uuid.UUID | None,
+    workload: str | None = None,
 ) -> httpx.Response:
     """Encode full provider JSON body, send once, decode complete response.
 
     A trusted request/DB tenant must be supplied by the caller. Gateway errors
     never trigger a raw provider retry. Caller may use deterministic fallback.
     """
+    from app._vendor.engine.dispatch import current
+
+    run = current.get()
     enforce_airgap_for_url(url)
     if not _enabled():
-        if _required():
+        if run is not None or _required():
             raise PrivacyEgressError("production_provider_privacy_disabled")
         return await provider.post(url, headers=headers, json=body)
 
@@ -215,7 +219,12 @@ async def safe_chat_post(
                 for structural_key in ("role", "name", "tool_call_id"):
                     if original.get(structural_key) != projected.get(structural_key):
                         raise PrivacyEgressError("gateway_changed_provider_semantics")
-            response = await provider.post(url, headers=headers, json=protected)
+            if run is not None:
+                if workload != "api" or protected_messages[0].get("content") != _PRIVACY_PROVIDER_GUIDANCE:
+                    raise PrivacyEgressError("invalid_guidance")
+                response = await run.http(tenant, workload, protected, timeout=20)
+            else:
+                response = await provider.post(url, headers=headers, json=protected)
             response.raise_for_status()
             provider_json = response.json()
             decoded = await gateway_post(
