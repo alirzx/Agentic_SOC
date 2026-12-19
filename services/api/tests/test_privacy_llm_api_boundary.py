@@ -7,9 +7,7 @@ import uuid
 
 import httpx
 import pytest
-
 from app.services import privacy_llm as privacy
-
 
 _ENGINE_CLIENT = httpx.AsyncClient
 TENANT = "11111111-1111-1111-1111-111111111111"

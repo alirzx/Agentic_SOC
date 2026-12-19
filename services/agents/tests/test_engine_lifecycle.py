@@ -224,3 +224,15 @@ async def test_protected_explicit_retry(monkeypatch, privacy_enabled):
             with pytest.raises(ExecutionError, match="retry_denied"):
                 await safe_ainvoke(model, data, runtime_retry_of=turn)
             assert len(calls) == 2
+
+
+async def test_named_message_rejected(privacy_enabled):
+    from app.privacy.context import privacy_context
+
+    with privacy_context(FIXTURE):
+        async with evaluation(FIXTURE, FIXTURE) as run:
+            model = make_chat_model("summary", workload="summary")
+            data = [SystemMessage(content="Test"), HumanMessage(content="test", name="unsupported")]
+            with pytest.raises(ExecutionError, match="unsupported"):
+                await safe_ainvoke(model, data)
+            assert not run.events

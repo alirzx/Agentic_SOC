@@ -66,7 +66,9 @@ async def _llm_recon(state: InvestigatorState) -> dict[str, Any]:
 
     session = active.get()
     options = {"max_retries": 0, "timeout": session.limits.assessment_timeout_seconds} if session else {}
-    llm = make_chat_model("recon", workload="assessment", temperature=0, max_tokens=session.limits.assessment_tokens if session else None, **options)
+    llm = make_chat_model(
+        "recon", workload="assessment", temperature=0, max_tokens=session.limits.assessment_tokens if session else None, **options
+    )
 
     # Defence-in-depth: every field surfaced here can be attacker-influenced
     # (alert_summary often echoes log lines; raw_alert is verbatim event data).

@@ -484,7 +484,9 @@ async def protect_model_options(options: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-async def safe_ainvoke(llm: Any, messages: Iterable[Any], *, admit_provider_call=None, runtime_repair=False, runtime_retry_of=None, **kwargs: Any) -> Any:
+async def safe_ainvoke(
+    llm: Any, messages: Iterable[Any], *, admit_provider_call=None, runtime_repair=False, runtime_retry_of=None, **kwargs: Any
+) -> Any:
     """Validate ``messages`` against the contract, then call ``llm.ainvoke``.
 
     All callsites in ``services/agents`` MUST route through this function
@@ -508,9 +510,17 @@ async def safe_ainvoke(llm: Any, messages: Iterable[Any], *, admit_provider_call
 
     scoped = current.get()
     if scoped is not None:
-        if (not isinstance(llm, Binding) or gateway is None or not is_contract_enforced()
-                or provider_kwargs or any(getattr(m, "tool_calls", None) or getattr(m, "additional_kwargs", None)
-                                           for m in provider_messages)):
+        if (
+            not isinstance(llm, Binding)
+            or gateway is None
+            or not is_contract_enforced()
+            or provider_kwargs
+            or any(
+                (set(m) - {"role", "content"} if isinstance(m, dict) else
+                 getattr(m, "tool_calls", None) or getattr(m, "additional_kwargs", None) or getattr(m, "name", None))
+                for m in provider_messages
+            )
+        ):
             raise ExecutionError("unsupported_invocation")
         llm.validate(gateway, normalized, repair=runtime_repair)
     elif isinstance(llm, Binding) or runtime_retry_of is not None:
