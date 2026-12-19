@@ -1,3 +1,5 @@
+[A02 checkpoint](A02.md) · [Invocation matrix](A02-invocations.md) · [Acceptance and build](A02-acceptance.md)
+
 # A01 decision · 2026-12-20
 
 SOC owns prompt assembly, identity, authorization, privacy, admission, validation and persistence. The engine executes a single bounded turn. Native remains the default. The integration point is the Agents safe_ainvoke model parameter, after encoding and before decoding. The engine receives protected text only. Core API safe_chat_post, model pins, Coordinator leases, Recon, and operational routing remain independent.
