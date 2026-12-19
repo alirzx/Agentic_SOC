@@ -99,7 +99,7 @@ async def run_llm_investigation(
     if soc_playbook_guidance:
         context.metadata["soc_doc_playbook_guidance"] = soc_playbook_guidance
     nonce = make_nonce()
-    llm = make_chat_model("investigation", temperature=0.0, max_tokens=1024)
+    llm = make_chat_model("investigation", workload="investigation", temperature=0.0, max_tokens=1024)
     collected_evidence: list[Any] = list(context.evidence)
     tool_call_count = 0
     output: InvestigationOutput | None = None

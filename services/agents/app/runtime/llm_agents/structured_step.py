@@ -103,7 +103,7 @@ async def invoke_investigation_step(
         HumanMessage(content=repair_user),
     ]
     try:
-        repair_response = await safe_ainvoke(llm, repair_messages)
+        repair_response = await safe_ainvoke(llm, repair_messages, runtime_repair=True)
     except Exception as exc:  # noqa: BLE001
         classified = classify_llm_exception(exc)
         if is_auth_failure(classified):

@@ -327,6 +327,10 @@ def _embedding_skip_reason() -> str | None:
     ``OPENAI_BASE_URL`` from the environment, so without an explicit embedding
     endpoint every batch would be mis-routed to the chat model.
     """
+    from app.runtime.engine.dispatch import current
+
+    if current.get() is not None:
+        return "embeddings unavailable during runtime evaluation"
     if os.getenv("AISOC_SKIP_EMBEDDINGS", "").strip().lower() in ("1", "true", "yes", "on"):
         return "AISOC_SKIP_EMBEDDINGS is set"
     embed_base = (os.getenv("AISOC_EMBEDDING_BASE_URL") or "").strip()
@@ -460,6 +464,14 @@ async def semantic_technique_search(
     """
     if _embedding_skip_reason():
         return []
+
+    from app.privacy.context import current_privacy_gateway
+
+    gateway = current_privacy_gateway()
+    if gateway is None:
+        return []
+    protected = await gateway.encode_messages([{"role": "user", "content": query}])
+    query = protected[-1]["content"]
 
     try:
         from qdrant_client import AsyncQdrantClient

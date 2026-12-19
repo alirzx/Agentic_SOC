@@ -65,7 +65,7 @@ Respond ONLY with a JSON object:
 
 async def _llm_responder(state: InvestigatorState) -> dict[str, Any]:
     model = resolve_model_alias("investigation")
-    llm = make_chat_model("investigation", temperature=0, max_tokens=investigation_settings().responder_output_tokens)
+    llm = make_chat_model("investigation", workload="advisory", temperature=0, max_tokens=investigation_settings().responder_output_tokens)
 
     # Defence-in-depth: every field surfaced here originated in attacker-
     # influenced data (alert payloads, banners, dark-web excerpts, LLM

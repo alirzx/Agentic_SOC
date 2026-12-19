@@ -609,7 +609,7 @@ def _llm_factory() -> Any | None:
     except Exception:
         return None
     try:
-        return make_chat_model("nl")
+        return make_chat_model("nl", workload="nl")
     except Exception as exc:
         logger.info("nl_drafter: no chat model available (%s)", exc)
         return None

@@ -210,7 +210,7 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
 
     t_llm = time.monotonic()
     try:
-        llm = make_chat_model("report", temperature=0, max_tokens=investigation_settings().report_output_tokens)
+        llm = make_chat_model("report", workload="report", temperature=0, max_tokens=investigation_settings().report_output_tokens)
         response = await safe_ainvoke(llm, messages)
         if (getattr(response, "response_metadata", None) or {}).get("finish_reason") in {"length", "max_tokens"}:
             state.log(StepKind.ERROR, "ReportWriterAgent", "report_completion_limit")

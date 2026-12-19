@@ -130,10 +130,12 @@ async def run_llm_triage(
 
 
 async def _native_triage(system_prompt: str, user_prompt: str) -> TriageResult:
-    llm = make_chat_model("triage", temperature=0.0, max_tokens=768)
+    llm = make_chat_model("triage", workload="registry", temperature=0.0, max_tokens=768)
     triage_result: TriageResult | None = None
     last_error: str | None = None
-    for attempt in range(MAX_TRIAGE_RETRIES + 1):
+    from app.runtime.engine.dispatch import current
+
+    for attempt in range(1 if current.get() else MAX_TRIAGE_RETRIES + 1):
         try:
             response = await safe_ainvoke(
                 llm,

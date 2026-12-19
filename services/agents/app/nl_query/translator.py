@@ -922,6 +922,7 @@ async def enhance_with_llm(
         ]
 
         payload = await safe_chat_completions_request(
+            workload="nl",
             api_key=api_key,
             model=model or resolve_model_alias("nl"),
             messages=messages,

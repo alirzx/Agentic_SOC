@@ -24,11 +24,24 @@ class Binding:
     def model_name(self):
         return self.model
 
-    async def protected(self, gateway, messages, *, repair=False):
-        if self.run is not current.get() or not gateway or messages[0]["content"] != PRIVACY_SYSTEM_GUIDANCE:
+    def validate(self, gateway, messages, *, repair=False):
+        if self.profile in {"planner", "assessment"}:
+            from app.integrations.tkg.tools import active
+
+            session = active.get()
+            if session and str(session.workspace) != self.run.workspace:
+                raise ExecutionError("workspace_mismatch")
+        if (
+            self.run is not current.get()
+            or not gateway
+            or gateway.tenant_id != self.run.workspace
+            or messages[0]["content"] != PRIVACY_SYSTEM_GUIDANCE
+        ):
             raise ExecutionError("invalid_binding")
         if repair and self.last_turn is None:
             raise ExecutionError("missing_turn")
+
+    async def protected(self, gateway, messages, *, repair=False):
         result = await self.run.execute(
             gateway.tenant_id, self.profile, messages, self.options, timeout=self.timeout, repair_of=self.last_turn if repair else None
         )

@@ -218,6 +218,7 @@ async def _get_openai_reply(
 
         async with async_privacy_context(canonical_tenant):
             body = await safe_chat_completions_request(
+                workload="copilot",
                 api_key=api_key,
                 model=resolve_model_alias("copilot"),
                 messages=messages,

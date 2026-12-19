@@ -62,7 +62,7 @@ Respond ONLY with a JSON object:
 
 async def _llm_forensic(state: InvestigatorState) -> dict[str, Any]:
     model = resolve_model_alias("investigation")
-    llm = make_chat_model("investigation", temperature=0, max_tokens=investigation_settings().forensic_output_tokens)
+    llm = make_chat_model("investigation", workload="forensic", temperature=0, max_tokens=investigation_settings().forensic_output_tokens)
 
     # Defence-in-depth: alert_summary, recon.summary, and the enrichment cache
     # can all carry attacker-controlled strings (banners, dark-web excerpts,

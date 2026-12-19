@@ -182,7 +182,7 @@ def _extract_entities(state: InvestigatorState) -> dict[str, list[str]]:
 
 async def _propose_searches(state: InvestigatorState, catalogue: str) -> dict[str, Any]:
     model = resolve_model_alias("investigation")
-    llm = make_chat_model("investigation", temperature=0, max_tokens=900)
+    llm = make_chat_model("investigation", workload="siem", temperature=0, max_tokens=900)
     entities = _extract_entities(state)
     safe_summary = sanitize_text(state.alert_summary, max_len=1500)
     raw_blob = summarize_structure_for_llm(state.raw_alert, label="alert", max_lines=30, max_depth=3)

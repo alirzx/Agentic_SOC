@@ -399,7 +399,7 @@ async def _call_llm(system: str, user: str, _model: str) -> tuple[str, int]:
         logger.warning("contextual.llm.import_failed", error_category=type(exc).__name__)
         return _fallback_response(system, user), 0
 
-    llm = make_chat_model("copilot", temperature=0.2)
+    llm = make_chat_model("copilot", workload="contextual", temperature=0.2)
     response = await safe_ainvoke(llm, [SystemMessage(content=system), HumanMessage(content=user)])
     text = response.content if isinstance(response.content, str) else str(response.content)
     tokens = 0

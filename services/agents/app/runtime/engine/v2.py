@@ -31,6 +31,7 @@ PROFILES = {
     "forensic": Policy(role="investigation", output=8192),
     "advisory": Policy(role="investigation", output=8192),
     "report": Policy(role="report", output=16384, mode="text"),
+    "persian": Policy(role="report", output=16384, mode="text"),
     "copilot": Policy(role="copilot", output=2200, mode="conversation"),
     "contextual": Policy(role="copilot", output=2200, mode="text"),
     "nl": Policy(role="nl", output=2048, mode="text"),

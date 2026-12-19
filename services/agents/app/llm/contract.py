@@ -512,6 +512,7 @@ async def safe_ainvoke(llm: Any, messages: Iterable[Any], *, admit_provider_call
                 or provider_kwargs or any(getattr(m, "tool_calls", None) or getattr(m, "additional_kwargs", None)
                                            for m in provider_messages)):
             raise ExecutionError("unsupported_invocation")
+        llm.validate(gateway, normalized, repair=runtime_repair)
     elif isinstance(llm, Binding):
         raise ExecutionError("expired_scope")
 

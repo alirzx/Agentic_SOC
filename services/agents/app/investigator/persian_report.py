@@ -129,6 +129,7 @@ async def write_persian_soc_report(
     try:
         llm = make_chat_model(
             "report",
+            workload="persian",
             temperature=0,
             max_tokens=max(2048, token_cap_i),
         )
