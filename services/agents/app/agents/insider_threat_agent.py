@@ -230,7 +230,7 @@ async def run_insider_threat(
         )
         result = _parse_response(response.content)
     except Exception as exc:
-        logger.error("Insider threat agent LLM call failed", error=str(exc))
+        logger.error("Insider threat agent LLM call failed", error_type=type(exc).__name__)
         state.add_finding(f"Insider threat analysis LLM error: {exc}")
         return state
 

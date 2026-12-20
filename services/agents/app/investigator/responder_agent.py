@@ -149,7 +149,7 @@ async def _llm_responder(state: InvestigatorState) -> dict[str, Any]:
         if json_match:
             return json.loads(json_match.group())
     except Exception as exc:  # noqa: BLE001
-        logger.warning("responder llm failed", error=str(exc))
+        logger.warning("responder llm failed", error_type=type(exc).__name__)
         state.log(
             StepKind.ERROR,
             "ResponderAgent",

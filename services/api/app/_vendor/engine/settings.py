@@ -72,3 +72,15 @@ def startup_check() -> None:
             config.service_key()
     except (SettingsError, ValueError, OSError):
         raise RuntimeError("invalid or unreadable AISOC_RUNTIME configuration") from None
+
+    # Uvicorn need not configure a root INFO handler. Keep this dedicated channel
+    # independent of HTTP debug logs and respect an explicit operator log level.
+    if config.telemetry:
+        import logging
+
+        from .audit import logger
+
+        if logger.level == logging.NOTSET:
+            logger.setLevel(logging.INFO)
+        if not logger.hasHandlers():
+            logger.addHandler(logging.StreamHandler())

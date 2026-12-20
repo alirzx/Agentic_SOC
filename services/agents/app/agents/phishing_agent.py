@@ -199,7 +199,7 @@ async def run_phishing(
         )
         result = _parse_response(response.content)
     except Exception as exc:
-        logger.error("Phishing agent LLM call failed", error=str(exc))
+        logger.error("Phishing agent LLM call failed", error_type=type(exc).__name__)
         state.add_finding(f"Phishing analysis LLM error: {exc}")
         return state
 

@@ -68,7 +68,7 @@ def _tool_unavailable_reason(result: Any) -> str | None:
     lowered = detail.lower()
     if "getaddrinfo" in lowered or "network" in lowered or "dns" in lowered:
         return "DNS/NETWORK"
-    if result.get("error") in {"tool_execution_failed", "tool_not_found"}:
+    if str(result.get("error")) in {"tool_execution_failed", "tool_not_found", "permission_denied", "tool_budget_exceeded"}:
         return str(result.get("error"))
     return None
 
@@ -206,7 +206,7 @@ async def run_llm_investigation(
             else:
                 reason_label = unavailable or "error"
                 state.observations.append(
-                    f"Tool {step.tool} failed ({reason_label}): {sanitize_text(str(result), max_len=200)}"
+                    f"Tool {step.tool} failed ({sanitize_text(reason_label, max_len=64)})"
                 )
             continue
         state.observations.append(f"Unrecognized LLM step: {step.action}")

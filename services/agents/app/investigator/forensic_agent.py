@@ -135,7 +135,7 @@ async def _llm_forensic(state: InvestigatorState) -> dict[str, Any]:
         if json_match:
             return json.loads(json_match.group())
     except Exception as exc:  # noqa: BLE001
-        logger.warning("forensic llm failed", error=str(exc))
+        logger.warning("forensic llm failed", error_type=type(exc).__name__)
         state.log(
             StepKind.ERROR,
             "ForensicAgent",

@@ -531,7 +531,7 @@ def _validate_against_schema(payload: dict[str, Any]) -> tuple[bool, str | None]
     try:
         schema = _load_schema()
     except FileNotFoundError as exc:
-        logger.warning("playbook.schema.json missing: %s", exc)
+        logger.warning("playbook.schema.json missing: %s", type(exc).__name__)
         return True, None
 
     # Pass 1 — null-stripped payload (Pydantic emits ``null`` keys that
@@ -611,7 +611,7 @@ def _llm_factory() -> Any | None:
     try:
         return make_chat_model("nl", workload="nl")
     except Exception as exc:
-        logger.info("nl_drafter: no chat model available (%s)", exc)
+        logger.info("nl_drafter: no chat model available (%s)", type(exc).__name__)
         return None
 
 
@@ -636,7 +636,7 @@ async def _llm_draft(prompt: str) -> Playbook | None:
     try:
         result = await safe_ainvoke(llm, messages)
     except Exception as exc:
-        logger.warning("nl_drafter: LLM call failed: %s", exc)
+        logger.warning("nl_drafter: LLM call failed: %s", type(exc).__name__)
         return None
 
     text = ""
@@ -659,7 +659,7 @@ async def _llm_draft(prompt: str) -> Playbook | None:
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
-        logger.warning("nl_drafter: LLM returned non-JSON: %s", exc)
+        logger.warning("nl_drafter: LLM returned non-JSON: %s", type(exc).__name__)
         return None
 
     if not isinstance(payload, dict):
@@ -679,7 +679,7 @@ async def _llm_draft(prompt: str) -> Playbook | None:
     try:
         return Playbook.model_validate(payload)
     except Exception as exc:
-        logger.warning("nl_drafter: LLM payload failed Pydantic validation: %s", exc)
+        logger.warning("nl_drafter: LLM payload failed Pydantic validation: %s", type(exc).__name__)
         return None
 
 
@@ -719,7 +719,7 @@ async def draft_from_nl(
             async with async_privacy_context(canonical_tenant):
                 pb = await _llm_draft(prompt)
         except PrivacyConfigurationError as exc:
-            logger.info("nl_drafter: privacy context unavailable; using substrate (%s)", exc)
+            logger.info("nl_drafter: privacy context unavailable; using substrate (%s)", type(exc).__name__)
             pb = None
         used_llm = pb is not None
 

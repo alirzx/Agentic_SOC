@@ -207,7 +207,7 @@ async def run_identity(
         )
         result = _parse_response(response.content)
     except Exception as exc:
-        logger.error("Identity agent LLM call failed", error=str(exc))
+        logger.error("Identity agent LLM call failed", error_type=type(exc).__name__)
         state.add_finding(f"Identity analysis LLM error: {exc}")
         return state
 

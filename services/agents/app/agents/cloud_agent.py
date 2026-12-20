@@ -212,7 +212,7 @@ async def run_cloud(
         )
         result = _parse_response(response.content)
     except Exception as exc:
-        logger.error("Cloud agent LLM call failed", error=str(exc))
+        logger.error("Cloud agent LLM call failed", error_type=type(exc).__name__)
         state.add_finding(f"Cloud analysis LLM error: {exc}")
         return state
 

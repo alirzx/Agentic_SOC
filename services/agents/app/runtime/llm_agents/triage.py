@@ -153,9 +153,9 @@ async def _native_triage(system_prompt: str, user_prompt: str) -> TriageResult:
             if is_auth_failure(classified):
                 raise classified from exc
             if not is_retryable(classified) or attempt >= MAX_TRIAGE_RETRIES:
-                logger.warning("llm_triage_failed", attempt=attempt, error=last_error, category=classified.category)
+                logger.warning("llm_triage_failed", attempt=attempt, error_type=type(exc).__name__, category=classified.category)
                 break
-            logger.warning("llm_triage_retry", attempt=attempt, error=last_error, category=classified.category)
+            logger.warning("llm_triage_retry", attempt=attempt, error_type=type(exc).__name__, category=classified.category)
     if triage_result is None:
         raise RuntimeError(last_error or "llm_triage_failed")
     return triage_result

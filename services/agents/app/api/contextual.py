@@ -562,8 +562,8 @@ async def run_action_stream(req: ContextualActionRequest, request: Request) -> S
             async with async_privacy_context(canonical_tenant or ""):
                 async for chunk in _stream_llm(system, user, model):
                     yield (json.dumps({"delta": chunk}) + "\n").encode()
-        except Exception:  # noqa: BLE001
-            logger.exception("contextual.stream.error")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("contextual.stream.error", error_category=type(exc).__name__)
             text = _fallback_response(system, user)
             for i in range(0, len(text), 8):
                 yield (json.dumps({"delta": text[i : i + 8]}) + "\n").encode()

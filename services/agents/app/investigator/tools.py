@@ -47,7 +47,7 @@ async def enrich_ioc(ioc_value: str, ioc_type: str) -> dict[str, Any]:
             if isinstance(body, dict):
                 result.update(body)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("enrich_ioc failed", ioc=ioc_value, error=str(exc))
+        logger.warning("enrich_ioc failed", error_type=type(exc).__name__)
         result["enrichment_error"] = str(exc)
 
     ti = await match_threatintel_iocs([ioc_value])
@@ -105,7 +105,7 @@ async def match_threatintel_iocs(
                 if isinstance(body, dict):
                     return body
     except Exception as exc:  # noqa: BLE001
-        logger.debug("api_ti_match_unavailable", error=str(exc))
+        logger.debug("api_ti_match_unavailable", error_type=type(exc).__name__)
 
     # 2) Dedicated threatintel service (full stack)
     try:
@@ -118,7 +118,7 @@ async def match_threatintel_iocs(
             body = resp.json()
             return body if isinstance(body, dict) else {"matched": [], "total": 0, "iocs": []}
     except Exception as exc:  # noqa: BLE001
-        logger.warning("threatintel_match failed", error=str(exc), count=len(cleaned))
+        logger.warning("threatintel_match failed", error_type=type(exc).__name__, count=len(cleaned))
         return {"matched": [], "total": 0, "iocs": [], "error": str(exc)}
 
 
@@ -136,7 +136,7 @@ async def fetch_case(case_id: str, api_token: str = "") -> dict[str, Any]:
             resp.raise_for_status()
             return resp.json()
     except Exception as exc:  # noqa: BLE001
-        logger.warning("fetch_case failed", case_id=case_id, error=str(exc))
+        logger.warning("fetch_case failed", case_id=case_id, error_type=type(exc).__name__)
         return {"error": str(exc)}
 
 
@@ -157,7 +157,7 @@ async def fetch_related_alerts(
             resp.raise_for_status()
             return resp.json().get("alerts", [])
     except Exception as exc:  # noqa: BLE001
-        logger.warning("fetch_related_alerts failed", case_id=case_id, error=str(exc))
+        logger.warning("fetch_related_alerts failed", case_id=case_id, error_type=type(exc).__name__)
         return []
 
 

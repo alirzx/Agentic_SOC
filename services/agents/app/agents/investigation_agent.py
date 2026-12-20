@@ -207,7 +207,7 @@ async def _perform_threat_actor_attribution(state: InvestigationState, malicious
             logger.info("No strong threat actor attribution possible")
 
     except Exception as exc:
-        logger.warning("Threat actor attribution failed", error=str(exc))
+        logger.warning("Threat actor attribution failed", error_type=type(exc).__name__)
         state.add_finding(f"Threat actor attribution failed: {exc}")
 
 
@@ -249,5 +249,5 @@ async def _call_attribution_service(
             response.raise_for_status()
             return response.json()
     except httpx.HTTPError as exc:
-        logger.error("HTTP error calling attribution service", error=str(exc))
+        logger.error("HTTP error calling attribution service", error_type=type(exc).__name__)
         raise

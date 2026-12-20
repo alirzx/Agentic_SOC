@@ -648,7 +648,7 @@ def _extract_aggregations(question: str, intents: QueryIntents) -> None:
             # Regex group is `\d+`, so int() should never fail here. If it
             # somehow does (e.g. an upstream regex change), keep the dataclass
             # default rather than failing the whole NL → ES|QL parse.
-            logger.debug("nl_query.limit_parse_failed value=%r err=%s", lim_m.group(1), exc)
+            logger.debug("nl_query.limit_parse_failed value=%r err=%s", lim_m.group(1), type(exc).__name__)
 
     # Sort hints (highest, lowest)
     for kw, direction in _ORDER_KEYWORDS.items():
@@ -949,10 +949,10 @@ async def enhance_with_llm(
             intents=deterministic.intents,
         )
     except (GrammarError, ValueError, KeyError, TypeError) as exc:
-        logger.info("nl_query LLM result rejected by grammar: %s", exc)
+        logger.info("nl_query LLM result rejected by grammar: %s", type(exc).__name__)
         return deterministic
     except Exception as exc:  # pragma: no cover - network / import issues
-        logger.info("nl_query LLM enhancement failed: %s", exc)
+        logger.info("nl_query LLM enhancement failed: %s", type(exc).__name__)
         return deterministic
 
 
