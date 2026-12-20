@@ -12,6 +12,8 @@ UPDATE alerts
        updated_at = now()
  WHERE correlation_state = 'no_case';
 
+SELECT set_config('aisoc.allow_case_unlink', 'on', true);
+
 UPDATE alerts
    SET case_id = NULL,
        funnel_stage = 'suppressed',
@@ -52,6 +54,10 @@ UPDATE aisoc_cases c
        updated_at = now()
  WHERE c.alert_ids IS NOT NULL
    AND cardinality(c.alert_ids) > 0;
+
+COMMIT;
+
+BEGIN;
 
 CREATE INDEX IF NOT EXISTS ix_alerts_correlation_no_case_evidence
   ON alerts (tenant_id, correlation_evidence_version, correlation_no_case_at)
