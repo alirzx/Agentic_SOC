@@ -14,6 +14,8 @@ import structlog
 from fastapi import HTTPException
 from sqlalchemy import text
 
+from app.core.config import settings
+
 
 _SCOPE_ALL = "all_cases"
 _SCOPE_UNTOUCH = "engine_untouched_only"
@@ -49,15 +51,61 @@ async def preview_correlation_rebuild(db: Any, user: Any, *, scope: str):
     """), {"tenant_id": tenant_id})
     analyst_touched = int(analyst_result.scalar() or 0)
 
-    eligible_result = await db.execute(text("""
+    # Must match the correlation worker's claim/rebuild filters exactly:
+    # llm_payload, not deduplicated/canonical, not suppressed, disposition
+    # filter and the triage grace window. In engine_untouched_only scope,
+    # alerts in retained analyst cases stay cased and are not rebuild items.
+    eligible_scope_filter = ""
+    if scope == _SCOPE_UNTOUCH:
+        eligible_scope_filter = """
+          AND (
+              a.case_id IS NULL
+              OR NOT EXISTS (
+                  SELECT 1 FROM aisoc_cases c
+                   WHERE c.tenant_id=:tenant_id
+                     AND c.id=a.case_id
+                     AND (
+                         c.created_by IS DISTINCT FROM 'correlation-engine'
+                         OR c.status IS DISTINCT FROM 'new'
+                         OR c.merge_state IS DISTINCT FROM 'active'
+                         OR EXISTS (
+                             SELECT 1 FROM case_merges m
+                              WHERE m.tenant_id=c.tenant_id
+                                AND (m.target_case_id=c.id OR m.source_case_id=c.id)
+                         )
+                         OR EXISTS (
+                             SELECT 1 FROM case_splits s
+                              WHERE s.tenant_id=c.tenant_id
+                                AND (s.parent_case_id=c.id OR s.child_case_id=c.id)
+                         )
+                         OR EXISTS (
+                             SELECT 1 FROM aisoc_cases src
+                              WHERE src.tenant_id=c.tenant_id AND src.merged_into_case_id=c.id
+                         )
+                         OR EXISTS (
+                             SELECT 1 FROM aisoc_cases child
+                              WHERE child.tenant_id=c.tenant_id AND child.split_from_case_id=c.id
+                         )
+                     )
+              )
+          )
+        """
+    # Dedup may run before or after correlation; include marked losers in rebuild analysis.
+    eligible_result = await db.execute(text(f"""
         SELECT count(*) FROM alerts a
         WHERE a.tenant_id=:tenant_id
           AND a.llm_payload IS NOT NULL
-          AND a.canonical_alert_id IS NULL
-          AND a.funnel_stage IS DISTINCT FROM 'deduplicated'
           AND COALESCE(a.correlation_state,'') IS DISTINCT FROM 'suppressed'
           AND COALESCE(a.disposition,'') NOT IN ('false_positive','benign','benign_true_positive')
-    """), {"tenant_id": tenant_id})
+          AND (
+                NULLIF(BTRIM(COALESCE(a.disposition,'')), '') IS NOT NULL
+                OR a.created_at <= now() - make_interval(secs => :triage_grace_seconds)
+          )
+          {eligible_scope_filter}
+    """), {
+        "tenant_id": tenant_id,
+        "triage_grace_seconds": int(settings.AISOC_CORRELATION_TRIAGE_GRACE_SECONDS),
+    })
     eligible = int(eligible_result.scalar() or 0)
 
     total_alert_result = await db.execute(
@@ -366,8 +414,6 @@ async def _legacy_execute_correlation_rebuild(
     alert_result = await db.execute(text("""
         SELECT * FROM alerts
         WHERE tenant_id=:tenant_id
-          AND canonical_alert_id IS NULL
-          AND funnel_stage IS DISTINCT FROM 'deduplicated'
           AND llm_payload IS NOT NULL
     """), {"tenant_id": tenant_id})
     alert_rows = alert_result.mappings().all()
@@ -409,6 +455,8 @@ async def _legacy_execute_correlation_rebuild(
         UPDATE aisoc_cases
         SET merged_into_case_id=NULL,
             split_from_case_id=NULL,
+            merged_at=NULL,
+            merged_by=NULL,
             merge_state='active',
             updated_at=now()
         WHERE tenant_id=:tenant_id
@@ -416,8 +464,6 @@ async def _legacy_execute_correlation_rebuild(
 
     reset_where = """
         a.tenant_id=:tenant_id
-        AND a.canonical_alert_id IS NULL
-        AND a.funnel_stage IS DISTINCT FROM 'deduplicated'
         AND a.correlation_state IS DISTINCT FROM 'suppressed'
         AND COALESCE(a.disposition, '') NOT IN ('false_positive','benign','benign_true_positive')
         AND a.llm_payload IS NOT NULL
@@ -513,8 +559,6 @@ async def _legacy_execute_correlation_rebuild(
         FROM alerts a
         WHERE a.tenant_id=:tenant_id
           AND a.llm_payload IS NOT NULL
-          AND a.canonical_alert_id IS NULL
-          AND a.funnel_stage IS DISTINCT FROM 'deduplicated'
           AND COALESCE(a.correlation_state,'') IS DISTINCT FROM 'suppressed'
           AND COALESCE(a.disposition,'') NOT IN ('false_positive','benign','benign_true_positive')
         ON CONFLICT (job_id, alert_id) DO NOTHING
@@ -651,7 +695,7 @@ async def get_correlation_rebuild_progress(db: Any, user: Any, *, job_id: uuid.U
               AND (
                     state IN ('queued','running','paused')
                     OR (
-                        state IN ('completed','completed_with_warnings','failed','cancelled','cancelled_after_reset')
+                        state IN ('completed','completed_with_warnings','failed')
                         AND updated_at >= now() - interval '5 minutes'
                     )
                   )
@@ -685,8 +729,8 @@ async def get_correlation_rebuild_progress(db: Any, user: Any, *, job_id: uuid.U
         "deleting": 5,
         "seeding": 6,
         "building": 7,
-        "consolidating": 10,
-        "recovery_required": 10,
+        "consolidating": 8,
+        "recovery_required": 9,
         "finalizing": 9,
         "done": 9,
     }.get(row["phase"], 1)
@@ -721,6 +765,65 @@ async def get_correlation_rebuild_progress(db: Any, user: Any, *, job_id: uuid.U
     }
 
 
+async def list_correlation_rebuild_history(
+    db: Any, user: Any, *, limit: int = 25
+) -> list[dict]:
+    """Past reset/rebuild jobs for the tenant, newest first."""
+    capped = max(1, min(int(limit or 25), 100))
+    result = await db.execute(
+        text("""
+            SELECT id, kind, scope, state, phase, recovery_action,
+                   expected_case_count, expected_alert_count, eligible_alert_count,
+                   archived_case_count, deleted_case_count, detached_alert_count,
+                   total_items, processed_items, cased_items, no_case_items,
+                   deferred_items, failed_items, cases_created, cases_reused,
+                   progress_percent, error, cancel_requested,
+                   created_at, reset_started_at, rebuild_started_at,
+                   completed_at, updated_at
+              FROM correlation_rebuild_jobs
+             WHERE tenant_id=:tenant_id
+               AND state != 'confirm_required'
+             ORDER BY created_at DESC
+             LIMIT :limit
+        """),
+        {"tenant_id": user.tenant_id, "limit": capped},
+    )
+    rows = result.mappings().all()
+    return [
+        {
+            "job_id": row["id"],
+            "kind": row["kind"],
+            "scope": row["scope"],
+            "state": row["state"],
+            "phase": row["phase"],
+            "recovery_action": row["recovery_action"],
+            "expected_case_count": int(row["expected_case_count"] or 0),
+            "expected_alert_count": int(row["expected_alert_count"] or 0),
+            "eligible_alert_count": int(row["eligible_alert_count"] or 0),
+            "archived_case_count": int(row["archived_case_count"] or 0),
+            "deleted_case_count": int(row["deleted_case_count"] or 0),
+            "detached_alert_count": int(row["detached_alert_count"] or 0),
+            "total_items": int(row["total_items"] or 0),
+            "processed_items": int(row["processed_items"] or 0),
+            "cased_items": int(row["cased_items"] or 0),
+            "no_case_items": int(row["no_case_items"] or 0),
+            "deferred_items": int(row["deferred_items"] or 0),
+            "failed_items": int(row["failed_items"] or 0),
+            "cases_created": int(row["cases_created"] or 0),
+            "cases_reused": int(row["cases_reused"] or 0),
+            "progress_percent": int(row["progress_percent"] or 0),
+            "error": row["error"],
+            "cancel_requested": bool(row["cancel_requested"]),
+            "created_at": row["created_at"],
+            "started_at": row["reset_started_at"] or row["created_at"],
+            "rebuild_started_at": row["rebuild_started_at"],
+            "completed_at": row["completed_at"],
+            "updated_at": row["updated_at"],
+        }
+        for row in rows
+    ]
+
+
 async def cancel_correlation_rebuild(db: Any, user: Any, *, job_id: uuid.UUID) -> dict:
     cancel_result = await db.execute(text("""
         SELECT * FROM correlation_rebuild_jobs
@@ -730,6 +833,12 @@ async def cancel_correlation_rebuild(db: Any, user: Any, *, job_id: uuid.UUID) -
     row = cancel_result.mappings().first()
     if not row:
         raise HTTPException(status_code=404, detail="rebuild job not found")
+    terminal_states = {
+        "completed", "completed_with_warnings", "failed", "cancelled", "cancelled_after_reset"
+    }
+    if row["state"] in terminal_states:
+        await db.rollback()
+        return {"job_id": str(job_id), "state": row["state"], "cancel_requested": False}
     if row["state"] in {"queued", "running", "paused"}:
         await db.execute(text("""
             UPDATE correlation_rebuild_jobs

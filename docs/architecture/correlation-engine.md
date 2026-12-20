@@ -322,18 +322,22 @@ Stale claims are retried after `AISOC_CORRELATION_CLAIM_TTL_MINUTES` (default `1
 `correlation_state='error'` is retried on the next cycle.
 
 `_claim` never resurrects consumed work: `funnel_stage='deduplicated'`,
-`canonical_alert_id IS NOT NULL`, and the terminal `cased` state are skipped, so
-a shelled-out claim cannot re-offer an already-cased campaign or hidden
-occurrence as a new candidate.
+`canonical_alert_id IS NOT NULL`, and the terminal `cased` state remain excluded
+from independent ownership claims. This prevents a loser from being re-offered
+as a new alert after its canonical winner was processed.
 
-For soft-dedup losers, the effective guards are `funnel_stage='deduplicated'`
-and `canonical_alert_id IS NOT NULL`; both are always set together and each is
-checked on its own in `_claim`, `_load_context`, the worker poll, pending counts,
-candidate discovery, and the TKG settlement trigger. `correlation_state` only
-records engine outcomes (`claimed | cased | no_case | error | deferred |
-suppressed`); dedup is not a correlation outcome and never writes that column.
-Migration 120 normalized legacy `deduplicated` / `deduplicated_into_case` rows:
-cased witnesses became `cased`, uncased losers became NULL.
+That claim guard is deliberately different from evidence selection. In normal
+correlation, `_load_context` includes eligible, unowned soft-dedup losers as
+witness context even when their correlation state is already `no_case` or
+`deferred`; tenant scope, `case_id IS NULL`, disposition, and triage-age guards
+still apply. Rebuild snapshots and seeds eligible loser rows regardless of when
+exact dedup ran. `_canonicalise` maps them to their winner, so they can inform
+scoring and observation provenance without becoming independent Case members.
+`correlation_state` only records engine outcomes (`claimed | cased | no_case |
+error | deferred | suppressed`); dedup is not a correlation outcome and never
+writes that column. Migration 120 normalized legacy `deduplicated` /
+`deduplicated_into_case` rows: cased witnesses became `cased`, uncased losers
+became NULL.
 
 `POST /api/v1/cases/from-correlation` is the write path. It is tenant-scoped and
 guarded by a dedicated API-key scope, `cases:write:correlation`.
@@ -347,10 +351,12 @@ guarded by a dedicated API-key scope, `cases:write:correlation`.
 | Same open campaign key | `201` with `created: false`, same case id, alert linked |
 | New campaign | `201` with `created: true`, `aisoc_cases` row + UUID `alerts.case_id` |
 
-**Deduplicated alerts are hidden occurrences, not evidence or members.** They
-remain as alert rows and occurrence metadata, but canonical winners alone are
-submitted to cases and observations. This stops a case from listing or scoring
-identical notables as independent evidence.
+**Deduplicated alerts are witness context, not independent Case members.** They
+remain alert rows with occurrence metadata and their IDs are retained in the
+correlation observation ledger as provenance. Only canonical winners are
+submitted as Case members and enter `aisoc_cases.alert_ids` or the case-scoped
+observation-member projection. This lets correlation use a loser to explain a
+relationship without counting the duplicate as an independent member.
 
 A soft-dedup winner can represent losers in several components. Components are
 processed strongest-first and a winner is assigned to the first component that

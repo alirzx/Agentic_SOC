@@ -26,8 +26,10 @@ import httpx
 import pytest
 from app.api.v1.endpoints.connectors import (
     _delete_connector_dependencies,
+    _fallback_splunk_query_default,
     _fetch_catalog,
     _kick_initial_poll,
+    _load_fallback_catalog,
     _merge_connector_config_update,
     _proxy_test_connection,
     _splunk_rule_context_response,
@@ -142,6 +144,61 @@ async def test_fetch_catalog_raises_503_when_unreachable_and_no_fallback() -> No
         with pytest.raises(HTTPException) as exc_info:
             await _fetch_catalog()
     assert exc_info.value.status_code == 503
+
+
+def test_fallback_catalog_splunk_matches_connector_schema() -> None:
+    """Bundled fallback must expose the same Splunk fields/defaults as the
+    connectors service so the Add/Edit form does not change when that service
+    is stopped."""
+    catalog = _load_fallback_catalog()
+    splunk = next(e for e in catalog if e.get("connector_id") == "splunk")
+    fields = {f.get("name"): f for f in splunk.get("fields", [])}
+    for name in (
+        "query_mode",
+        "pipeline_max_notables",
+        "fallback_to_simple_on_failure",
+        "enable_rule_enrichment",
+    ):
+        assert name in fields, name
+    assert fields["query_mode"]["default"] == "pipeline"
+    legacy_stub = (
+        "search index=notable | table _time source search_name severity urgency host "
+        "dvc dest dest_port transport src src_ip source_guid source_event_id event_id _cd _raw"
+    )
+    full_default = fields["custom_search"]["default"]
+    assert full_default != legacy_stub
+    assert "| eval llm_payload=json_object" in full_default
+    assert _fallback_splunk_query_default("simple") == "search index=notable | table _time _raw"
+    assert _fallback_splunk_query_default("pipeline") == full_default
+    assert _fallback_splunk_query_default("auto") == full_default
+    assert _fallback_splunk_query_default("full") == full_default
+    assert _fallback_splunk_query_default("full") != legacy_stub
+
+
+def test_fallback_splunk_query_default_rejects_legacy_table_stub() -> None:
+    """A stale fallback catalog must not silently serve the legacy table query."""
+    stale = [
+        {
+            "connector_id": "splunk",
+            "fields": [
+                {
+                    "name": "custom_search",
+                    "default": (
+                        "search index=notable | table _time source search_name severity urgency host "
+                        "dvc dest dest_port transport src src_ip source_guid source_event_id event_id _cd _raw"
+                    ),
+                }
+            ],
+        }
+    ]
+    with patch(
+        "app.api.v1.endpoints.connectors._load_fallback_catalog",
+        return_value=stale,
+    ):
+        assert _fallback_splunk_query_default("pipeline") is None
+        assert _fallback_splunk_query_default("auto") is None
+        assert _fallback_splunk_query_default("full") is None
+        assert _fallback_splunk_query_default("simple") == "search index=notable | table _time _raw"
 
 
 @pytest.mark.asyncio

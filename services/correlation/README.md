@@ -36,8 +36,10 @@ POST /api/v1/cases/from-correlation
 `dedup_hash` answers "is this the same alert content?". Campaign correlation
 asks a different question: "are these different alerts the same *action*?".
 The engine therefore groups on the topology of the action (which process
-accessed which target, which user wrote which file) and treats the funnel's
-`funnel_stage='deduplicated'` rows as hidden occurrences, never as case evidence or case members.
+accessed which target, which user wrote which file). Eligible soft-dedup losers
+may contribute witness context and provenance to correlation observations;
+`_canonicalise` maps them to their winner, and they never become independent
+Case members or entries in `aisoc_cases.alert_ids`.
 
 ## Case kinds: produced vs. deliberately retired
 

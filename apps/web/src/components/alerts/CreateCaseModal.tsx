@@ -6,6 +6,7 @@ import useSWR from 'swr';
 import toast from 'react-hot-toast';
 import { clsx } from 'clsx';
 import {
+  alertsApi,
   casesApi,
   type Alert,
   type Case,
@@ -49,6 +50,21 @@ export function CreateCaseModal({ open, onClose, alert }: CreateCaseModalProps) 
     () => casesApi.list({ status: 'open' }),
   );
 
+  // A duplicate-group winner promotes every member of the group.
+  const isBurstGroup = Boolean(
+    open && (alert.occurrenceCount ?? 1) > 1 && !alert.canonicalAlertId,
+  );
+  const { data: groupMembers } = useSWR(
+    isBurstGroup ? ['case-group-members', alert.id] : null,
+    () => alertsApi.list({ group: alert.id, page: 1, pageSize: 500 }),
+  );
+  const memberIds = isBurstGroup
+    ? (groupMembers?.alerts ?? [])
+        .map((item) => item.id)
+        .filter((id) => id && id !== alert.id)
+    : [];
+  const allAlertIds = Array.from(new Set([alert.id, ...memberIds]));
+
   if (!open) return null;
 
   const goToCase = (createdCase: Case) => {
@@ -75,7 +91,7 @@ export function CreateCaseModal({ open, onClose, alert }: CreateCaseModalProps) 
           title: title.trim(),
           description: description.trim() || undefined,
           severity,
-            alertIds: [alert.id],
+            alertIds: allAlertIds,
             // Seed the case with the alert's MITRE techniques so coverage
             // carries over. `mitreAttack` is the per-alert shape; the case API
             // wants flat technique IDs.
@@ -97,7 +113,7 @@ export function CreateCaseModal({ open, onClose, alert }: CreateCaseModalProps) 
     }
     setSubmitting(true);
     try {
-      const updated = await casesApi.linkAlerts(selectedCaseId, [alert.id]);
+      const updated = await casesApi.linkAlerts(selectedCaseId, allAlertIds);
       goToCase(updated);
     } catch {
       toast.error('Could not link the alert. Please try again.');
@@ -120,7 +136,9 @@ export function CreateCaseModal({ open, onClose, alert }: CreateCaseModalProps) 
       >
         <div className="flex items-center justify-between border-b border-[#374151] px-5 py-4">
           <h2 className="text-base font-semibold text-white">
-            Promote alert to case
+            {isBurstGroup
+              ? `Promote ${alert.occurrenceCount} alerts to case`
+              : 'Promote alert to case'}
           </h2>
           <button
             type="button"

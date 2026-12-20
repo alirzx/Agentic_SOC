@@ -52,6 +52,37 @@ class CorrelationRebuildExecuteRequest(BaseModel):
     acknowledge_analyst_work: bool = False
 
 
+class CorrelationRebuildHistoryItem(BaseModel):
+    job_id: uuid.UUID
+    kind: str
+    scope: str
+    state: str
+    phase: str
+    recovery_action: str | None = None
+    expected_case_count: int = 0
+    expected_alert_count: int = 0
+    eligible_alert_count: int = 0
+    archived_case_count: int = 0
+    deleted_case_count: int = 0
+    detached_alert_count: int = 0
+    total_items: int = 0
+    processed_items: int = 0
+    cased_items: int = 0
+    no_case_items: int = 0
+    deferred_items: int = 0
+    failed_items: int = 0
+    cases_created: int = 0
+    cases_reused: int = 0
+    progress_percent: int = 0
+    error: str | None = None
+    cancel_requested: bool = False
+    created_at: datetime
+    started_at: datetime | None = None
+    rebuild_started_at: datetime | None = None
+    completed_at: datetime | None = None
+    updated_at: datetime
+
+
 class CorrelationRebuildProgressResponse(BaseModel):
     job_id: uuid.UUID
     tenant_id: uuid.UUID
@@ -152,6 +183,19 @@ async def get_active_correlation_rebuild(
     from app.services.correlation_rebuild import get_correlation_rebuild_progress
 
     return await get_correlation_rebuild_progress(db, user, job_id=None)
+
+
+@router.get("/history", response_model=list[CorrelationRebuildHistoryItem])
+async def get_correlation_rebuild_history(
+    db: DBSession,
+    user: AuthUser,
+    limit: int = 25,
+) -> list[CorrelationRebuildHistoryItem]:
+    await _require_reset_permission(db, user)
+    from app.services.correlation_rebuild import list_correlation_rebuild_history
+
+    rows = await list_correlation_rebuild_history(db, user, limit=limit)
+    return [CorrelationRebuildHistoryItem.model_validate(row) for row in rows]
 
 
 @router.get("/{job_id}", response_model=CorrelationRebuildProgressResponse)

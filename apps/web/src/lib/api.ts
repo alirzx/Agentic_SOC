@@ -764,6 +764,40 @@ export type FunnelStage =
   | 'ready_for_jira'
   | 'jira_pushed';
 
+export interface AlertRowContext {
+  host?: string | null;
+  user?: string | null;
+  artifact?: string | null;
+  /** Source IP, app and country for identity/cloud alerts. */
+  src_ip?: string | null;
+  app?: string | null;
+  country?: string | null;
+  technique_id?: string | null;
+  technique_name?: string | null;
+  technique_names?: Record<string, string | null>;
+  techniques?: string[];
+  tactic?: string | null;
+  risk_object?: string | null;
+  risk_object_type?: string | null;
+  risk_score?: number | null;
+  rule_count?: number | null;
+}
+
+export interface AlertDupSummary {
+  count?: number;
+  distinct_processes?: number;
+  distinct_hashes?: number;
+  distinct_users?: number;
+  rare_count?: number;
+}
+
+export interface AlertAiVerdict {
+  disposition?: string | null;
+  confidence?: number | null;
+  confidence_label?: string | null;
+  one_line_reason?: string | null;
+}
+
 export interface Alert {
   id: string;
   title: string;
@@ -784,6 +818,8 @@ export interface Alert {
   llmPayload?: Record<string, unknown> | null;
   assignee?: string;
   caseId?: string;
+  caseTitle?: string | null;
+  caseNumber?: string | null;
   tags?: string[];
   createdAt: string;
   updatedAt: string;
@@ -819,6 +855,15 @@ export interface Alert {
     analyst?: string;
     approved_by?: string;
   } | null;
+  // ─── Alerts work-queue row additions (derived by the API) ────────────────
+  canonicalAlertId?: string | null;
+  occurrenceCount?: number;
+  context?: AlertRowContext | null;
+  dupSummary?: AlertDupSummary | null;
+  resolvedByType?: 'human' | 'ai' | 'system' | 'rule' | null;
+  aiVerdict?: AlertAiVerdict | null;
+  firstSeen?: string;
+  lastSeen?: string;
 }
 
 /**
@@ -990,6 +1035,8 @@ function normalizeAlert(raw: unknown): Alert {
     ruleName: pickStr('rule_name', 'ruleName') ?? null,
     ruleTitle: pickStr('rule_title', 'ruleTitle') ?? null,
     caseId: pickStr('case_id', 'caseId'),
+    caseTitle: pickStr('case_title', 'caseTitle') ?? null,
+    caseNumber: pickStr('case_number', 'caseNumber') ?? null,
     funnelStage: (pickStr('funnel_stage', 'funnelStage') as FunnelStage | undefined) ?? 'ingested',
     tags,
     createdAt:
@@ -1033,6 +1080,26 @@ function normalizeAlert(raw: unknown): Alert {
         approved_by: typeof h.approved_by === 'string' ? h.approved_by : '',
       };
     })(),
+    canonicalAlertId: pickStr('canonical_alert_id', 'canonicalAlertId') ?? null,
+    occurrenceCount: pickNum('occurrence_count', 'occurrenceCount') ?? 1,
+    context: (() => {
+      const v = r['context'];
+      return v && typeof v === 'object' ? (v as AlertRowContext) : null;
+    })(),
+    dupSummary: (() => {
+      const v = r['dup_summary'] ?? r['dupSummary'];
+      return v && typeof v === 'object' ? (v as AlertDupSummary) : null;
+    })(),
+    resolvedByType: (() => {
+      const v = r['resolved_by_type'] ?? r['resolvedByType'];
+      return typeof v === 'string' ? (v as Alert['resolvedByType']) : null;
+    })(),
+    aiVerdict: (() => {
+      const v = r['ai_verdict'] ?? r['aiVerdict'];
+      return v && typeof v === 'object' ? (v as AlertAiVerdict) : null;
+    })(),
+    firstSeen: pickStr('first_seen', 'firstSeen'),
+    lastSeen: pickStr('last_seen', 'lastSeen'),
   };
 }
 
@@ -1077,6 +1144,56 @@ export interface AlertFilters {
   rule_names?: string[];
   connector_ids?: string[];
   include_facets?: boolean;
+  // ─── Work-queue filters (Alerts page redesign) ───────────────────────────
+  stage?: string[];
+  statuses?: string[];
+  severities?: string[];
+  case?: string;
+  duplicates?: 'hide' | 'only' | 'has';
+  group?: string;
+  dispositions?: string[];
+  confidence?: string[];
+  resolved_by?: string[];
+  rule?: string[];
+  mitre_technique?: string[];
+  mitre_tactic?: string[];
+  host?: string;
+  user?: string;
+  tag?: string[];
+  assigned_to?: string;
+  signal?: 'only' | 'exclude';
+  sort?: 'priority' | 'time' | 'severity';
+}
+
+export interface AlertFacetItem {
+  value: string;
+  label: string;
+  count: number;
+}
+
+export interface AlertFilterFacets {
+  total: number;
+  stage: AlertFacetItem[];
+  status: AlertFacetItem[];
+  severity: AlertFacetItem[];
+  disposition: AlertFacetItem[];
+  confidence: AlertFacetItem[];
+  resolved_by: AlertFacetItem[];
+  rules: AlertFacetItem[];
+  tactics: AlertFacetItem[];
+  techniques: AlertFacetItem[];
+  hosts: AlertFacetItem[];
+  users: AlertFacetItem[];
+  cases: AlertFacetItem[];
+  case: { none?: number; in?: number };
+  duplicates: { hide?: number; only?: number; has?: number };
+  signal?: { only?: number; exclude?: number };
+}
+
+export interface AlertViewCounts {
+  views: Record<string, number>;
+  cards: Record<string, number>;
+  summary: Record<string, number>;
 }
 
 export interface FunnelBoardStage {
@@ -1263,6 +1380,21 @@ export const alertsApi = {
         : undefined,
     } satisfies AlertsResponse;
   },
+
+  facets: (filters: AlertFilters = {}) => {
+    const { page: _page, pageSize: _pageSize, include_facets: _facets, ...rest } = filters;
+    return request<AlertFilterFacets>('/api/v1/alerts/facets', {
+      params: { ...rest },
+    });
+  },
+
+  viewCounts: () => request<AlertViewCounts>('/api/v1/alerts/views/counts'),
+
+  reopen: (id: string, reason?: string) =>
+    request<unknown>(`/api/v1/alerts/${id}/reopen`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason ?? null }),
+    }).then(normalizeAlert),
 
   get: async (id: string, resolve?: { title?: string; host?: string }) => {
     try {
@@ -2887,6 +3019,37 @@ export interface CorrelationRebuildProgress {
   updated_at: string;
 }
 
+export interface CorrelationRebuildHistoryItem {
+  job_id: string;
+  kind: string;
+  scope: 'all_cases' | 'engine_untouched_only' | string;
+  state: string;
+  phase: string;
+  recovery_action: string | null;
+  expected_case_count: number;
+  expected_alert_count: number;
+  eligible_alert_count: number;
+  archived_case_count: number;
+  deleted_case_count: number;
+  detached_alert_count: number;
+  total_items: number;
+  processed_items: number;
+  cased_items: number;
+  no_case_items: number;
+  deferred_items: number;
+  failed_items: number;
+  cases_created: number;
+  cases_reused: number;
+  progress_percent: number;
+  error: string | null;
+  cancel_requested: boolean;
+  created_at: string;
+  started_at: string | null;
+  rebuild_started_at: string | null;
+  completed_at: string | null;
+  updated_at: string;
+}
+
 export const correlationRebuildApi = {
   preview: (scope: 'all_cases' | 'engine_untouched_only' = 'all_cases') =>
     request<CorrelationRebuildPreview>('/api/v1/cases/correlation-rebuild/preview', {
@@ -2907,6 +3070,11 @@ export const correlationRebuildApi = {
   active: () =>
     request<CorrelationRebuildProgress | null>(
       '/api/v1/cases/correlation-rebuild/active',
+    ),
+  history: (limit = 25) =>
+    request<CorrelationRebuildHistoryItem[]>(
+      '/api/v1/cases/correlation-rebuild/history',
+      { params: { limit: String(limit) } },
     ),
   cancel: (jobId: string) =>
     request<{ state: string }>(

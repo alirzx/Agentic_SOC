@@ -68,11 +68,29 @@ def test_migration_creates_projection_tables_and_indexes():
     assert "trg_case_observation_members_observation" in migration
 
 
-def test_engine_filters_dedupe_losers_in_observation_union():
+def test_engine_keeps_dedup_losers_in_observation_union_but_not_case_membership():
     root = Path(__file__).resolve().parents[3]
     engine = (root / "services/correlation/app/services/engine.py").read_text(encoding="utf-8")
-    assert "a.canonical_alert_id IS NULL" in engine
-    assert "a.funnel_stage IS DISTINCT FROM 'deduplicated'" in engine
+    union_start = engine.index("alert_union =")
+    union_end = engine.index("success = await safe_execute", union_start)
+    alert_union = engine[union_start:union_end]
+    assert "a.canonical_alert_id IS NULL" not in alert_union
+    assert "a.funnel_stage IS DISTINCT FROM 'deduplicated'" not in alert_union
+    assert "a.tenant_id = $1" in alert_union
+
+    member_start = engine.index("INSERT INTO case_observation_members")
+    member_end = engine.index("ON CONFLICT DO NOTHING", member_start)
+    member_projection = engine[member_start:member_end]
+    assert "a.canonical_alert_id IS NULL" in member_projection
+    assert "a.funnel_stage IS DISTINCT FROM 'deduplicated'" in member_projection
+
+    context_start = engine.index("    async def _load_context(")
+    context_end = engine.find("\n    async def ", context_start + 1)
+    context_query = engine[context_start:context_end]
+    assert "AND funnel_stage IS DISTINCT FROM 'deduplicated'" not in context_query
+    assert "AND canonical_alert_id IS NULL" not in context_query
+    assert "funnel_stage = 'deduplicated'" in context_query
+    assert "canonical_alert_id IS NOT NULL" in context_query
     assert "reconcile_observation_membership" in engine
     assert "rebuild_case_entity_projection" in engine
 

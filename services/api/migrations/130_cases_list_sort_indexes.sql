@@ -1,3 +1,5 @@
+BEGIN;
+
 -- Case list pagination hot-path indexes.
 
 CREATE INDEX IF NOT EXISTS ix_aisoc_cases_tenant_updated
@@ -12,3 +14,5 @@ CREATE INDEX IF NOT EXISTS ix_alerts_tenant_case_canonical
 
 CREATE INDEX IF NOT EXISTS ix_case_observation_members_tenant_case_alert
     ON case_observation_members (tenant_id, case_id, alert_id);
+
+COMMIT;

@@ -589,14 +589,15 @@ export function MergeTab({ onApplied, initialCaseId }: MergeTabProps) {
               </div>
 
               <div className="border-b border-slate-800/70 bg-slate-950/45 p-3">
-                <button
+                {/* temporary disabled */}
+                {/* <button
                   type="button"
                   disabled
                   title="TKG assessment is temporarily disabled until the TKG relation reliability plan is complete."
                   className="inline-flex h-8 w-full items-center justify-center gap-2 rounded-md border border-indigo-500/35 bg-indigo-500/10 text-xs font-semibold text-indigo-200 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <BrainCircuit className="h-3.5 w-3.5" /> Assess with TKG
-                </button>
+                </button> */}
                 <AssessmentNotice job={assessmentJob} />
                 <div className="mt-2 grid grid-cols-[1fr_1fr_36px] gap-2">
                   <button

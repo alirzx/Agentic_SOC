@@ -1,4 +1,26 @@
-"""Canonical outcome-field identity for exact and graph deduplication."""
+"""Canonical outcome-field identity for exact and graph deduplication.
+
+CONTRACT — read before adding markers or calling this on an alert row:
+
+* ``status`` / ``status_code`` / ``http_status`` here mean *event* outcome
+  fields (HTTP 200 vs 404, allowed vs blocked, granted_access, ...). They are
+  material evidence and MUST keep splitting observations.
+* The alert row's triage lifecycle column ``alerts.status`` (new, in_progress,
+  resolved, ...) is NOT event outcome. Callers that pass an alert-row dict
+  (``services/api/app/services/dedup/alert_identity.py``
+  ``_MUTABLE_ROW_FIELDS`` / ``_outcome_discriminator``) MUST strip row-level
+  mutable fields first. Feeding an unstripped row here, or adding row lifecycle
+  keys, splits duplicates whenever an analyst changes status.
+* Rule-catalog metadata ``status`` is already ignored by the path check in
+  ``_is_rule_metadata_path`` / ``extract_outcome_discriminator``; keep that
+  guard.
+* Live examples, root cause and guard tests:
+  ``docs/plans/REPORT-20261220-alerts-grouping-dedupe-fa.md``.
+* Keep this file byte-identical in the three copies:
+  ``services/api/app/_vendor/outcome_identity.py``,
+  ``services/agents/app/core/outcome_identity.py``,
+  ``services/correlation/app/services/outcome_identity.py``.
+"""
 
 from __future__ import annotations
 
@@ -250,6 +272,13 @@ def _normalize_outcome_value(value: Any, field_name: str) -> str:
         return "success" if value else "failure"
 
     compact_field = _compact_field_name(field_name)
+
+    if compact_field.endswith(("status", "statuscode", "httpstatus", "responsestatus", "responsecode", "replycode", "replycodeid", "errorcode", "code")):
+        if isinstance(value, int):
+            return f"status:{value}"
+        text = str(value).strip().lower()
+        if text and text not in _NONE:
+            return f"status:{text.replace(' ', '_')[:64]}"
 
     if isinstance(value, int):
         if 200 <= value < 400:

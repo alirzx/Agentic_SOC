@@ -21,6 +21,17 @@ when V2 is disabled.
 Cases from the agentic funnel that share title+severity are still hard-merged.
 Alerts already linked to a Case keep their membership during deduplication.
 Unlinked alerts may have legacy Case cleanup applied in display-fingerprint mode.
+
+LIFECYCLE STATUS IS NOT PART OF THE DEDUPE KEY (see
+``docs/plans/REPORT-20261220-alerts-grouping-dedupe-fa.md``):
+
+* Do NOT add ``status`` or ``correlation_decision_reason`` to the SELECT/key
+  input of ``alert_logical_key`` / ``_outcome_discriminator``. Both are
+  row-level triage state; including them split identical observations (Ngrok
+  bug: ``status=new`` vs ``in_progress`` produced different keys).
+* ``status`` is selected only so ``merged_alert_status`` can keep the most
+  active lifecycle state on the dedupe winner after grouping. Keep that merge
+  step and its guard test ``test_dedupe_winner_keeps_most_active_status``.
 """
 
 from __future__ import annotations
@@ -263,6 +274,49 @@ async def _resolve_canonical_root(
         current = pointer if isinstance(pointer, uuid.UUID) else uuid.UUID(str(pointer))
 
     raise RuntimeError("canonical alert pointer chain exceeded maximum depth")
+
+
+_ALERT_ACTIVE_RANK = {
+    "in_progress": 0,
+    "investigating": 0,
+    "triaging": 1,
+    "triaged": 1,
+    "new": 2,
+    "open": 2,
+    "resolved": 3,
+    "closed": 4,
+    "false_positive": 4,
+    "fp": 4,
+}
+
+
+def merged_alert_status(statuses: list[str | None]) -> str | None:
+    """Keep the most active lifecycle status when dedupe merges alerts.
+
+    Lifecycle state is merged ON THE WINNER after grouping, never used to
+    split groups: ``new`` + ``in_progress`` -> ``in_progress``. Do not remove
+    this merge or move ``status`` into the logical key — that regression made
+    identical alerts stay separate and is documented in
+    ``docs/plans/REPORT-20261220-alerts-grouping-dedupe-fa.md``.
+    Guard test: ``test_dedupe_winner_keeps_most_active_status``.
+    """
+    normalized: list[str] = []
+    for value in statuses:
+        text = str(value or "").strip().lower()
+        if text and text not in normalized:
+            normalized.append(text)
+    if not normalized:
+        return None
+    active = [
+        status
+        for status in normalized
+        if status not in {"closed", "resolved", "false_positive", "fp"}
+    ]
+    pool = active or normalized
+    return min(
+        pool,
+        key=lambda status: _ALERT_ACTIVE_RANK.get(status, _ALERT_ACTIVE_RANK["new"]),
+    )
 
 
 def pick_canonical_alert(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -590,12 +644,19 @@ async def dedupe_exact_alerts(
         await db.execute(
             text(
                 """
+                -- status is read ONLY so merged_alert_status() can keep the
+                -- most active lifecycle state on the winner. It is stripped
+                -- from the dedupe key by alert_identity._MUTABLE_ROW_FIELDS.
+                -- correlation_decision_reason is intentionally NOT selected:
+                -- both are triage state and including them split duplicates
+                -- (Ngrok new vs in_progress). See
+                -- docs/plans/REPORT-20261220-alerts-grouping-dedupe-fa.md.
                 SELECT id, title, severity, disposition, case_id, dedup_hash,
                        rule_id, rule_name, source_event_ids, affected_hosts,
                        affected_ips, affected_users, ai_summary, funnel_stage,
                        created_at, event_time, connector_type, llm_payload,
                        raw_event, enrichment_data, iocs, mitre_tactics,
-                       status, correlation_decision_reason,
+                       status,
                        EXISTS (
                            SELECT 1 FROM case_dedup_witnesses w
                             WHERE w.tenant_id = alerts.tenant_id
@@ -658,6 +719,9 @@ async def dedupe_exact_alerts(
         if dry_run:
             continue
         merged = merge_alert_entities(unique)
+        # Lifecycle status is merged here, after grouping. Never feed it into
+        # the dedupe key: that split identical new/in_progress duplicates.
+        winner_status = merged_alert_status([m.get("status") for m in unique])
         await db.execute(
             text(
                 """
@@ -665,6 +729,7 @@ async def dedupe_exact_alerts(
                    SET affected_hosts = CAST(:hosts AS jsonb),
                        affected_ips = CAST(:ips AS jsonb),
                        affected_users = CAST(:users AS jsonb),
+                       status = COALESCE(:status, status),
                        updated_at = now()
                  WHERE tenant_id = :tid AND id = :cid
                 """
@@ -674,6 +739,7 @@ async def dedupe_exact_alerts(
                 hosts=json.dumps(merged["affected_hosts"]),
                 ips=json.dumps(merged["affected_ips"]),
                 users=json.dumps(merged["affected_users"]),
+                status=winner_status,
             )
         )
         logical_key = canonical.get("_logical_key")

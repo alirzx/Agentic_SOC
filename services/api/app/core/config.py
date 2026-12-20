@@ -681,6 +681,9 @@ class Settings(BaseSettings):
     AISOC_PIPELINE_STALE_DOWN_SECONDS: int = 1800  # 30 minutes
     AISOC_CORRELATION_HEARTBEAT_STALE_SECONDS: int = 300
     AISOC_CORRELATION_CLAIM_TTL_MINUTES: int = 15
+    # Mirrors services/correlation triage_grace_seconds so rebuild preview counts
+    # use the same eligibility rule as the correlation worker.
+    AISOC_CORRELATION_TRIAGE_GRACE_SECONDS: int = 1800
 
     # ------------------------------------------------------------------
     # Air-gapped operating mode (Tier 3.1 — air-gapped certification).

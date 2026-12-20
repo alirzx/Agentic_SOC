@@ -45,7 +45,13 @@ from app._vendor.correlation_core import is_ambient_account
 from app.core.config import settings
 from app.normalizer.extract_keys import ExtractedKeys, extract_keys
 from app.normalizer.roles import assign_role
-from app.safe_db import safe_execute, safe_executemany, safe_fetch, safe_transaction
+from app.safe_db import (
+    safe_execute,
+    safe_executemany,
+    safe_fetch,
+    safe_transaction,
+    tenant_db_scope,
+)
 from app.services.active_case_candidates import (
     AttachTier,
     classify_attach,
@@ -823,15 +829,19 @@ class CorrelationEngine:
              WHERE tenant_id = $1
                AND llm_payload IS NOT NULL
                AND case_id IS NULL
-               AND funnel_stage IS DISTINCT FROM 'deduplicated'
-               AND canonical_alert_id IS NULL
-               AND correlation_state IS DISTINCT FROM 'no_case'
                AND (
-                     correlation_state IS DISTINCT FROM 'deferred'
-                  OR (
-                     correlation_state = 'deferred'
-                     AND (correlation_retry_at IS NULL
-                          OR correlation_retry_at <= now())
+                            funnel_stage = 'deduplicated'
+                        OR canonical_alert_id IS NOT NULL
+                        OR (
+                              correlation_state IS DISTINCT FROM 'no_case'
+                              AND (
+                                     correlation_state IS DISTINCT FROM 'deferred'
+                                 OR (
+                                        correlation_state = 'deferred'
+                                        AND (correlation_retry_at IS NULL
+                                              OR correlation_retry_at <= now())
+                                 )
+                              )
                   )
                )
                AND COALESCE(disposition, '') NOT IN
@@ -846,25 +856,35 @@ class CorrelationEngine:
             """
         if not retry_ready:
             query = query.replace(
-                """               AND correlation_state IS DISTINCT FROM 'no_case'
-               AND (
-                     correlation_state IS DISTINCT FROM 'deferred'
-                  OR (
-                     correlation_state = 'deferred'
-                     AND (correlation_retry_at IS NULL
-                          OR correlation_retry_at <= now())
-                  )
-               )
+                     """               AND (
+                            funnel_stage = 'deduplicated'
+                        OR canonical_alert_id IS NOT NULL
+                        OR (
+                              correlation_state IS DISTINCT FROM 'no_case'
+                              AND (
+                                     correlation_state IS DISTINCT FROM 'deferred'
+                                 OR (
+                                        correlation_state = 'deferred'
+                                        AND (correlation_retry_at IS NULL
+                                              OR correlation_retry_at <= now())
+                                 )
+                              )
+                        )
+                    )
 """,
                 """               AND (
-                     correlation_state IS DISTINCT FROM 'no_case'
-                  OR (
-                     correlation_state = 'no_case'
-                     AND correlation_owner IS NULL
-                     AND correlation_evidence_version IS NOT NULL
-                     AND correlation_evidence_version IS DISTINCT FROM $4
-                  )
-               )
+                            funnel_stage = 'deduplicated'
+                        OR canonical_alert_id IS NOT NULL
+                        OR (
+                              correlation_state IS DISTINCT FROM 'no_case'
+                              OR (
+                                     correlation_state = 'no_case'
+                                     AND correlation_owner IS NULL
+                                     AND correlation_evidence_version IS NOT NULL
+                                     AND correlation_evidence_version IS DISTINCT FROM $4
+                              )
+                        )
+                    )
 """,
             )
             fallback_query = query.replace(
@@ -1345,20 +1365,15 @@ class CorrelationEngine:
             records.append(dict(zip(column_names, values, strict=True)))
         records_json = json.dumps(records, default=str)
         persist_started = time.perf_counter()
+        # Keep loser IDs in observation provenance; canonical membership is filtered separately.
         alert_union = """
-                              SELECT DISTINCT member
-                                FROM unnest(correlation_observations.alert_ids || EXCLUDED.alert_ids)
-                                     AS t(member)
-        """ if rebuild_fast_path else """
-                              SELECT DISTINCT member
-                                FROM unnest(correlation_observations.alert_ids || EXCLUDED.alert_ids)
-                                     AS t(member)
-                                JOIN alerts a
-                                  ON a.tenant_id = $1
-                                 AND a.id = member
-                                 AND a.canonical_alert_id IS NULL
-                                 AND a.funnel_stage IS DISTINCT FROM 'deduplicated'
-        """
+        SELECT DISTINCT member
+            FROM unnest(correlation_observations.alert_ids || EXCLUDED.alert_ids)
+                     AS t(member)
+            JOIN alerts a
+                ON a.tenant_id = $1
+             AND a.id = member
+    """
         success = await safe_execute(
             self._pool,
             f"""
@@ -1975,8 +1990,6 @@ class CorrelationEngine:
                     canonical,
                     witness_ids=deduplicated,
                 )
-                if consumed != f"UPDATE {len(set(deduplicated))}":
-                    raise CaseClientError("duplicate ownership changed")
 
             # ``aisoc_cases.alert_ids`` is the console's fast list; ownership
             # lives on ``alerts.case_id``. The API can only stamp the ids it
@@ -2632,6 +2645,21 @@ class CorrelationEngine:
             operation_name="claim_rebuild_items",
         )
         if not claimed_items:
+            await safe_execute(
+                self._pool,
+                """
+                UPDATE correlation_rebuild_items
+                   SET state='failed', processed_at=now(), outcome='failed',
+                       last_error=COALESCE(last_error, 'max attempts reached')
+                 WHERE job_id=$1 AND tenant_id=$2
+                   AND state IN ('pending','claimed')
+                   AND attempts >= $3
+                """,
+                job_id,
+                tenant_id,
+                int(getattr(settings, "rebuild_max_attempts", 3)),
+                operation_name="fail_exhausted_rebuild_items",
+            )
             remaining = await safe_fetch(
                 self._pool,
                 """
@@ -2980,6 +3008,10 @@ class CorrelationEngine:
     # ── main entry point ──────────────────────────────────────────────────
     async def run_once(self, tenant_id: uuid.UUID | str) -> CycleResult:
         tid = tenant_id if isinstance(tenant_id, uuid.UUID) else uuid.UUID(str(tenant_id))
+        async with tenant_db_scope(tid):
+            return await self._run_once(tid)
+
+    async def _run_once(self, tid: uuid.UUID) -> CycleResult:
         result = CycleResult(tenant_id=str(tid))
 
         rebuild_handled, _rebuild_attached = await self._run_rebuild_lane(

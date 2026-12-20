@@ -14,6 +14,8 @@ from uuid import UUID
 
 import asyncpg
 
+from app.core.config import settings
+
 logger = structlog.get_logger()
 
 
@@ -126,13 +128,12 @@ async def _archive_phase(conn: asyncpg.Connection, job: asyncpg.Record) -> None:
             hashlib.sha256(payload).hexdigest(),
         )
 
+    # Snapshot all correlation evidence, including losers, independent of dedup timing.
     alert_rows = await conn.fetch(
         """
         SELECT a.id, row_to_json(a)::text AS payload
           FROM alerts a
          WHERE a.tenant_id=$1
-           AND a.canonical_alert_id IS NULL
-           AND a.funnel_stage IS DISTINCT FROM 'deduplicated'
            AND a.llm_payload IS NOT NULL
            AND NOT EXISTS (
                SELECT 1 FROM correlation_rebuild_alert_snapshots s
@@ -170,8 +171,7 @@ async def _archive_phase(conn: asyncpg.Connection, job: asyncpg.Record) -> None:
           (SELECT count(*) FROM correlation_rebuild_alert_snapshots
             WHERE job_id=$1 AND tenant_id=$2) AS snapshotted_alerts,
           (SELECT count(*) FROM alerts
-            WHERE tenant_id=$2 AND canonical_alert_id IS NULL
-              AND funnel_stage IS DISTINCT FROM 'deduplicated'
+                        WHERE tenant_id=$2
               AND llm_payload IS NOT NULL) AS alert_total
         """,
         job_id,
@@ -220,8 +220,29 @@ async def _detaching_phase(conn: asyncpg.Connection, job: asyncpg.Record) -> Non
           AND NOT EXISTS (
               SELECT 1 FROM aisoc_cases c
                WHERE c.tenant_id=$1 AND c.id=a.case_id
-                 AND (c.created_by IS DISTINCT FROM 'correlation-engine'
-                      OR c.status IS DISTINCT FROM 'new')
+                 AND (
+                     c.created_by IS DISTINCT FROM 'correlation-engine'
+                     OR c.status IS DISTINCT FROM 'new'
+                     OR c.merge_state IS DISTINCT FROM 'active'
+                     OR EXISTS (
+                         SELECT 1 FROM case_merges m
+                          WHERE m.tenant_id=c.tenant_id
+                            AND (m.target_case_id=c.id OR m.source_case_id=c.id)
+                     )
+                     OR EXISTS (
+                         SELECT 1 FROM case_splits s
+                          WHERE s.tenant_id=c.tenant_id
+                            AND (s.parent_case_id=c.id OR s.child_case_id=c.id)
+                     )
+                     OR EXISTS (
+                         SELECT 1 FROM aisoc_cases src
+                          WHERE src.tenant_id=c.tenant_id AND src.merged_into_case_id=c.id
+                     )
+                     OR EXISTS (
+                         SELECT 1 FROM aisoc_cases child
+                          WHERE child.tenant_id=c.tenant_id AND child.split_from_case_id=c.id
+                     )
+                 )
           )
         """
     rows = await conn.fetch(
@@ -230,8 +251,6 @@ async def _detaching_phase(conn: asyncpg.Connection, job: asyncpg.Record) -> Non
             SELECT a.id
               FROM alerts a
              WHERE a.tenant_id=$1
-               AND a.canonical_alert_id IS NULL
-               AND a.funnel_stage IS DISTINCT FROM 'deduplicated'
                AND a.correlation_state IS DISTINCT FROM 'suppressed'
                AND COALESCE(a.disposition,'') NOT IN ('false_positive','benign','benign_true_positive')
                AND a.llm_payload IS NOT NULL
@@ -309,31 +328,108 @@ async def _detaching_phase(conn: asyncpg.Connection, job: asyncpg.Record) -> Non
 async def _deleting_phase(conn: asyncpg.Connection, job: asyncpg.Record) -> None:
     job_id = job["id"]
     tenant_id = job["tenant_id"]
-    await conn.execute("DELETE FROM case_merges WHERE tenant_id=$1", tenant_id)
-    await conn.execute("DELETE FROM case_splits WHERE tenant_id=$1", tenant_id)
-    await conn.execute(
-        """
-        UPDATE aisoc_cases
-           SET merged_into_case_id=NULL, split_from_case_id=NULL,
-               merge_state='active', updated_at=now()
-         WHERE tenant_id=$1
-        """,
-        tenant_id,
-    )
+    # Detaching can clear case_id on case-member dedupe witnesses
+    # (funnel_stage='deduplicated' with case_id kept). Their stage is unchanged,
+    # so the membership guard (migration 134) allows it behind
+    # aisoc.allow_case_unlink=on; only a NEW transition into deduplicated needs
+    # aisoc.allow_case_dedupe=on.
     if job["scope"] == "engine_untouched_only":
-        deleted = await conn.fetchval(
+        rows = await conn.fetch(
             """
-            WITH deleted_cases AS (
-                DELETE FROM aisoc_cases
-                 WHERE tenant_id=$1 AND created_by='correlation-engine'
-                   AND status='new' AND merge_state='active'
-                RETURNING 1
-            )
-            SELECT count(*) FROM deleted_cases
+            SELECT c.id
+              FROM aisoc_cases c
+             WHERE c.tenant_id=$1
+               AND c.created_by='correlation-engine'
+               AND c.status='new'
+               AND c.merge_state='active'
+               AND NOT EXISTS (
+                   SELECT 1 FROM case_merges m
+                    WHERE m.tenant_id=c.tenant_id
+                      AND (m.target_case_id=c.id OR m.source_case_id=c.id)
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM case_splits s
+                    WHERE s.tenant_id=c.tenant_id
+                      AND (s.parent_case_id=c.id OR s.child_case_id=c.id)
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM aisoc_cases src
+                    WHERE src.tenant_id=c.tenant_id AND src.merged_into_case_id=c.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM aisoc_cases child
+                    WHERE child.tenant_id=c.tenant_id AND child.split_from_case_id=c.id
+               )
             """,
             tenant_id,
         )
+        deletable_case_ids = [row["id"] for row in rows]
+        deleted = 0
+        if deletable_case_ids:
+            await conn.execute(
+                """
+                UPDATE alerts a
+                   SET case_id=NULL,
+                       attached_via=NULL,
+                       funnel_stage=CASE
+                           WHEN a.funnel_stage IN ('cased','ready_for_jira','jira_pushed') THEN 'triaged'
+                           ELSE a.funnel_stage
+                       END,
+                       correlation_state=CASE
+                           WHEN a.correlation_state='cased' THEN NULL
+                           ELSE a.correlation_state
+                       END,
+                       updated_at=now()
+                 WHERE a.tenant_id=$1 AND a.case_id=ANY($2::uuid[])
+                """,
+                tenant_id,
+                deletable_case_ids,
+            )
+            deleted = await conn.fetchval(
+                """
+                WITH deleted_cases AS (
+                    DELETE FROM aisoc_cases
+                     WHERE tenant_id=$1 AND id=ANY($2::uuid[])
+                    RETURNING 1
+                )
+                SELECT count(*) FROM deleted_cases
+                """,
+                tenant_id,
+                deletable_case_ids,
+            )
     else:
+        # Detach every alert still linked to a tenant case, including alerts
+        # excluded from the correlation cohort (suppressed, false positive).
+        await conn.execute(
+            """
+            UPDATE alerts a
+               SET case_id=NULL,
+                   attached_via=NULL,
+                   funnel_stage=CASE
+                       WHEN a.funnel_stage IN ('cased','ready_for_jira','jira_pushed') THEN 'triaged'
+                       ELSE a.funnel_stage
+                   END,
+                   correlation_state=CASE
+                       WHEN a.correlation_state='cased' THEN NULL
+                       ELSE a.correlation_state
+                   END,
+                   updated_at=now()
+             WHERE a.tenant_id=$1 AND a.case_id IS NOT NULL
+            """,
+            tenant_id,
+        )
+        await conn.execute("DELETE FROM case_merges WHERE tenant_id=$1", tenant_id)
+        await conn.execute("DELETE FROM case_splits WHERE tenant_id=$1", tenant_id)
+        await conn.execute(
+            """
+            UPDATE aisoc_cases
+               SET merged_into_case_id=NULL, split_from_case_id=NULL,
+                   merged_at=NULL, merged_by=NULL,
+                   merge_state='active', updated_at=now()
+             WHERE tenant_id=$1
+            """,
+            tenant_id,
+        )
         deleted = await conn.fetchval(
             """
             WITH deleted_cases AS (
@@ -378,10 +474,13 @@ async def _seeding_phase(conn: asyncpg.Connection, job: asyncpg.Record) -> None:
               FROM alerts a
              WHERE a.tenant_id=$2
                AND a.llm_payload IS NOT NULL
-               AND a.canonical_alert_id IS NULL
-               AND a.funnel_stage IS DISTINCT FROM 'deduplicated'
+               AND a.case_id IS NULL
                AND COALESCE(a.correlation_state,'') IS DISTINCT FROM 'suppressed'
                AND COALESCE(a.disposition,'') NOT IN ('false_positive','benign','benign_true_positive')
+               AND (
+                     NULLIF(BTRIM(COALESCE(a.disposition,'')), '') IS NOT NULL
+                     OR a.created_at <= now() - make_interval(secs => $4)
+               )
                AND NOT EXISTS (
                    SELECT 1 FROM correlation_rebuild_items i
                     WHERE i.job_id=$1 AND i.tenant_id=$2 AND i.alert_id=a.id
@@ -402,6 +501,7 @@ async def _seeding_phase(conn: asyncpg.Connection, job: asyncpg.Record) -> None:
         job_id,
         tenant_id,
         int(start or 0),
+        int(settings.triage_grace_seconds),
     )
     seeded = await conn.fetchval(
         "SELECT count(*) FROM correlation_rebuild_items WHERE job_id=$1 AND tenant_id=$2",
@@ -545,6 +645,10 @@ async def run_rebuild_phase_cycle(pool: asyncpg.Pool, tenant_id: UUID) -> Rebuil
     cycle = RebuildPhaseCycle(False)
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await conn.execute(
+                "SELECT set_config('app.current_tenant_id', $1, true)",
+                str(tenant_id),
+            )
             row = await conn.fetchrow(
                 """
                 SELECT j.*
@@ -563,27 +667,97 @@ async def run_rebuild_phase_cycle(pool: asyncpg.Pool, tenant_id: UUID) -> Rebuil
 
             phase = row["phase"]
             job_id = row["id"]
-            # Destructive rebuild phases opt in for this transaction only; the
-            # flags are transaction-local and vanish on commit/rollback.
-            await conn.execute("SELECT set_config('aisoc.allow_case_unlink','on',true)")
-            await conn.execute("SELECT set_config('aisoc.allow_case_delete','on',true)")
-            if row["cancel_requested"]:
-                destructive_started = phase not in {"pausing", "archiving"}
+            try:
+                # A nested transaction creates a savepoint so a failed phase can
+                # roll back cleanly and record a terminal failure state instead
+                # of leaving the job stuck in running/paused forever.
+                async with conn.transaction():
+                    # Destructive rebuild phases opt in for this transaction only;
+                    # the flags are transaction-local and vanish on commit/rollback.
+                    await conn.execute("SELECT set_config('aisoc.allow_case_unlink','on',true)")
+                    await conn.execute("SELECT set_config('aisoc.allow_case_delete','on',true)")
+                    if row["cancel_requested"]:
+                        destructive_started = phase not in {"pausing", "archiving"}
+                        await conn.execute(
+                            """
+                            UPDATE correlation_rebuild_jobs
+                               SET state=$3,
+                                   phase=$4,
+                                   recovery_action=$5,
+                                   completed_at=now(),
+                                   updated_at=now()
+                             WHERE id=$1 AND tenant_id=$2
+                            """,
+                            job_id,
+                            tenant_id,
+                            "cancelled_after_reset" if destructive_started else "cancelled",
+                            "recovery_required" if destructive_started else "done",
+                            "continue_or_recover" if destructive_started else None,
+                        )
+                        await conn.execute(
+                            """
+                            UPDATE correlation_tenant_controls
+                               SET worker_paused=false, rebuild_generation=NULL,
+                                   reset_job_id=NULL, paused_confirmed_at=now(),
+                                   updated_at=now()
+                             WHERE tenant_id=$1 AND reset_job_id=$2
+                            """,
+                            tenant_id,
+                            job_id,
+                        )
+                        return RebuildPhaseCycle(True, "cancelled", _as_uuid(job_id))
+                    if phase == "pausing":
+                        await conn.execute(
+                            """
+                            UPDATE correlation_tenant_controls
+                               SET paused_confirmed_at=now(), updated_at=now()
+                             WHERE tenant_id=$1 AND reset_job_id=$2
+                            """,
+                            tenant_id,
+                            job_id,
+                        )
+                        await conn.execute(
+                            """
+                            UPDATE correlation_rebuild_jobs
+                               SET state='running', phase='archiving', phase_processed=0,
+                                   phase_total=expected_case_count+eligible_alert_count,
+                                   progress_percent=5, updated_at=now()
+                             WHERE id=$2 AND tenant_id=$1
+                            """,
+                            tenant_id,
+                            job_id,
+                        )
+                    elif phase == "archiving":
+                        await _archive_phase(conn, row)
+                    elif phase == "detaching":
+                        await _detaching_phase(conn, row)
+                    elif phase == "deleting":
+                        await _deleting_phase(conn, row)
+                    elif phase == "seeding":
+                        await _seeding_phase(conn, row)
+                    elif phase == "finalizing":
+                        await _finalizing_phase(conn, row)
+            except Exception as exc:
+                sanitized = str(exc).replace("\r", " ").replace("\n", " ")[:500]
+                logger.error(
+                    "correlation.rebuild_phase_failed",
+                    tenant=str(tenant_id),
+                    job_id=str(job_id),
+                    phase=phase,
+                    error_type=type(exc).__name__,
+                    error=sanitized,
+                )
                 await conn.execute(
                     """
                     UPDATE correlation_rebuild_jobs
-                       SET state=$3,
-                           phase=$4,
-                           recovery_action=$5,
-                           completed_at=now(),
-                           updated_at=now()
-                     WHERE id=$1 AND tenant_id=$2
+                       SET state='failed', phase='recovery_required',
+                           recovery_action='retry', error=$3,
+                           completed_at=now(), updated_at=now()
+                     WHERE id=$1 AND tenant_id=$2 AND state IN ('queued','running')
                     """,
                     job_id,
                     tenant_id,
-                    "cancelled_after_reset" if destructive_started else "cancelled",
-                    "recovery_required" if destructive_started else "done",
-                    "continue_or_recover" if destructive_started else None,
+                    sanitized,
                 )
                 await conn.execute(
                     """
@@ -596,38 +770,6 @@ async def run_rebuild_phase_cycle(pool: asyncpg.Pool, tenant_id: UUID) -> Rebuil
                     tenant_id,
                     job_id,
                 )
-                return RebuildPhaseCycle(True, "cancelled", _as_uuid(job_id))
-            if phase == "pausing":
-                await conn.execute(
-                    """
-                    UPDATE correlation_tenant_controls
-                       SET paused_confirmed_at=now(), updated_at=now()
-                     WHERE tenant_id=$1 AND reset_job_id=$2
-                    """,
-                    tenant_id,
-                    job_id,
-                )
-                await conn.execute(
-                    """
-                    UPDATE correlation_rebuild_jobs
-                       SET state='running', phase='archiving', phase_processed=0,
-                           phase_total=expected_case_count+eligible_alert_count,
-                           progress_percent=5, updated_at=now()
-                     WHERE id=$2 AND tenant_id=$1
-                    """,
-                    tenant_id,
-                    job_id,
-                )
-            elif phase == "archiving":
-                await _archive_phase(conn, row)
-            elif phase == "detaching":
-                await _detaching_phase(conn, row)
-            elif phase == "deleting":
-                await _deleting_phase(conn, row)
-            elif phase == "seeding":
-                await _seeding_phase(conn, row)
-            elif phase == "finalizing":
-                await _finalizing_phase(conn, row)
             updated = await conn.fetchrow(
                 """
                 SELECT state, phase, progress_percent, phase_processed, phase_total

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any, AsyncIterator, Awaitable, Callable, TypeVar
 
 import asyncpg
@@ -20,6 +21,22 @@ from app.core.config import settings
 logger = structlog.get_logger()
 
 T = TypeVar("T")
+
+_current_tenant_id: ContextVar[str | None] = ContextVar(
+    "correlation_current_tenant_id",
+    default=None,
+)
+
+
+@asynccontextmanager
+async def tenant_db_scope(tenant_id: Any) -> AsyncIterator[None]:
+    """Bind correlation database operations to one tenant for the active task."""
+    token = _current_tenant_id.set(str(tenant_id))
+    try:
+        yield
+    finally:
+        _current_tenant_id.reset(token)
+
 
 # Errors that mean "the connection is unusable", not "the SQL is wrong".
 _CONNECTION_ERRORS = (
@@ -57,13 +74,26 @@ async def _connection(pool: Any) -> AsyncIterator[Any]:
         yield pool
         return
     async with pool.acquire() as conn:
+        tenant_id = _current_tenant_id.get()
+        if tenant_id is not None:
+            await conn.execute(
+                "SELECT set_config('app.current_tenant_id', $1, false)",
+                tenant_id,
+            )
+        cancelled = False
         try:
             yield conn
         except asyncio.CancelledError:
+            cancelled = True
             terminate = getattr(conn, "terminate", None)
             if callable(terminate):
                 terminate()
             raise
+        finally:
+            if tenant_id is not None and not cancelled:
+                await conn.execute(
+                    "SELECT set_config('app.current_tenant_id', '', false)",
+                )
 
 
 async def _run(
@@ -167,6 +197,7 @@ async def safe_transaction(
 
 __all__ = [
     "SafeDbUnavailableError",
+    "tenant_db_scope",
     "safe_fetch",
     "safe_execute",
     "safe_executemany",

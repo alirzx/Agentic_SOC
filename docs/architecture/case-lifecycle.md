@@ -134,9 +134,12 @@ The rules now:
 and never touches `correlation_state`. Losers keep their alert rows and
 occurrence metadata. An uncased loser keeps `case_id` NULL; a case-member loser
 keeps `case_id`, leaves `aisoc_cases.alert_ids`, and is recorded in
-`case_dedup_witnesses`. Losers do not enter `aisoc_cases.alert_ids` or
-correlation observations and are not independent case evidence. The canonical
-winner remains the sole Case and correlation member.
+`case_dedup_witnesses`. Eligible uncased losers may contribute witness context
+to correlation observations whether dedup ran before or after a prior
+correlation cycle. Their IDs remain observation provenance, but they do not
+enter `aisoc_cases.alert_ids` or the case-scoped observation-member projection
+and are not counted as independent Case members. The canonical winner remains
+the sole Case member.
 
 `funnel_stage='deduplicated'` and `canonical_alert_id IS NOT NULL` are the
 load-bearing guards: every query that hides losers checks at least one of them

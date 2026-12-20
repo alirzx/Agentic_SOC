@@ -851,8 +851,14 @@ export function CorrelationInspectModal({
     setFocusId(`${kind}:${value}`);
   };
 
+  const attackChainCount = useMemo(
+    () => buildTimelineChain(timeline, observations).length,
+    [timeline, observations],
+  );
+
   const tabs: Array<{ id: Tab; label: string; count?: number }> = [
     { id: 'graph', label: 'Graph', count: displayGraph?.nodes.length },
+    { id: 'attack-chain', label: 'Attack chain', count: attackChainCount },
     { id: 'timeline', label: 'Timeline', count: timeline.length },
     { id: 'observations', label: 'Observations', count: observations.length },
     { id: 'alerts', label: 'Alerts', count: candidate?.alert_count },

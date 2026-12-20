@@ -33,7 +33,8 @@ ALTER TABLE splunk_rule_context ENABLE ROW LEVEL SECURITY;
 ALTER TABLE splunk_rule_context FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS splunk_rule_context_tenant ON splunk_rule_context;
 CREATE POLICY splunk_rule_context_tenant ON splunk_rule_context
-    USING (tenant_id = current_tenant_id() OR current_tenant_id() IS NULL);
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
 
 COMMENT ON TABLE splunk_rule_context IS
     'Live saved-search and macro context used to build Simple-mode Splunk llm_payload values.';

@@ -17,6 +17,7 @@ running this app without spinning up a polling loop.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
@@ -26,9 +27,13 @@ from contextlib import asynccontextmanager
 # Python 3.13 on Windows has an assertion in SelectorSocketTransport callbacks
 # after an HTTP socket buffer drains. Proactor is the native loop for network
 # transports on Windows. Linux/containers remain on the platform default loop.
+#
+# uvicorn's `--reload` / `--workers > 1` on Windows force
+# WindowsSelectorEventLoopPolicy before this module is imported, which defeats
+# the policy set below and re-enables the failing selector transport. For local
+# development start the service with `python -m app.scripts.dev` (uvicorn with
+# loop="none"); see the README and docs/ahmadi/start-dev-local.ps1.
 if sys.platform == "win32":  # pragma: no cover
-    import asyncio
-
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
 from fastapi import FastAPI
@@ -36,6 +41,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app._health import install_health_routes
 from app.api.router import router
+from app.asyncio_guard import install_loop_exception_guard
 from app.db.engine import dispose_engine
 from app.scheduler import ConnectorScheduler, scheduler_disabled
 from app.security.cors import build_cors_kwargs
@@ -51,6 +57,9 @@ logger = logging.getLogger("aisoc.connectors.main")
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Start/stop the scheduler alongside the HTTP server."""
+    # Rate-limit the Python 3.13 Windows selector-write assertion flood even
+    # when the service is launched on a selector loop (e.g. uvicorn --reload).
+    install_loop_exception_guard()
     scheduler: ConnectorScheduler | None = None
     if scheduler_disabled():
         logger.info("connector.scheduler.disabled AISOC_CONNECTORS_DISABLE_SCHEDULER set; HTTP only mode")

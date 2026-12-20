@@ -78,7 +78,8 @@ class RawAlert(BaseModel):
     # the agents' prompt evidence never depends on unwrapping raw_event.
     llm_payload: dict[str, Any] | None = None
     tags: list[str] = Field(default_factory=list)
-    risk_score: float = 0.0
+    # None means the vendor did not provide a score (treated as unknown).
+    risk_score: float | None = None
 
     # Provenance (issue #568) — carried first-class end-to-end so downstream
     # (auto-triage, the investigation graph, the Splunk evidence tool) can

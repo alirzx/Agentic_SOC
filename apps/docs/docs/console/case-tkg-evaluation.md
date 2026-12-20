@@ -209,8 +209,10 @@ engine's verdict fills the `agree` flag; `refresh` bypasses the cache.
   run; sending is idempotent because a delivered notable resolves and is skipped).
 
 A run sends in one pass containing only canonical winner alerts. Hidden
-soft-deduplicated loser rows are excluded before payload construction and do not
-wait in the graph queue or affect case coverage.
+soft-deduplicated loser rows are excluded before TKG payload construction and do
+not wait in the graph queue or count toward TKG coverage. This is separate from
+correlation analysis, where eligible losers may remain witness context without
+becoming independent Case members.
 
 While it runs, the stepper names the canonical pass and the wait stage. A
 canonical-only payload arrives as a complete evaluation for the current member set;

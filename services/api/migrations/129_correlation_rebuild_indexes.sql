@@ -1,3 +1,5 @@
+BEGIN;
+
 -- Correlation rebuild hot-path indexes
 
 CREATE INDEX IF NOT EXISTS ix_alerts_rebuild_candidate
@@ -22,3 +24,5 @@ CREATE INDEX IF NOT EXISTS ix_rebuild_items_tenant_cursor
 
 CREATE INDEX IF NOT EXISTS ix_rebuild_jobs_tenant_active
     ON correlation_rebuild_jobs (tenant_id, state, phase, updated_at DESC);
+
+COMMIT;

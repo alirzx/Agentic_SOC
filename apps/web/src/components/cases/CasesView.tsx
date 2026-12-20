@@ -16,6 +16,7 @@ import {
   type CorrelationRebuildPreview,
   correlationRebuildApi,
   getActiveTenantId,
+  type CorrelationRebuildHistoryItem,
   type CorrelationRebuildProgress,
 } from '@/lib/api';
 import { clsx } from 'clsx';
@@ -420,6 +421,7 @@ export function CasesView() {
   const [rebuildPreview, setRebuildPreview] = useState<CorrelationRebuildPreview | null>(null);
   const [rebuildPhrase, setRebuildPhrase] = useState('');
   const [rebuildWorking, setRebuildWorking] = useState(false);
+  const [showRebuildHistory, setShowRebuildHistory] = useState(false);
   const [manualCaseOpen, setManualCaseOpen] = useState(false);
 
   useEffect(() => {
@@ -497,7 +499,22 @@ export function CasesView() {
     building: 'Rebuilding correlation cases',
     consolidating: 'Consolidating rebuilt cases',
     finalizing: 'Finalizing and resuming streaming',
+    recovery_required: 'Recovery required',
     done: 'Complete',
+  };
+  const rebuildStateLabels: Record<string, string> = {
+    queued: 'Queued',
+    running: 'Running',
+    paused: 'Paused',
+    completed: 'Completed',
+    completed_with_warnings: 'Completed with warnings',
+    failed: 'Failed',
+    cancelled: 'Cancelled',
+    cancelled_after_reset: 'Cancelled after reset',
+  };
+  const rebuildScopeLabels: Record<string, string> = {
+    all_cases: 'All cases',
+    engine_untouched_only: 'Engine-untouched only',
   };
 
   const { data: rebuildProgress, mutate: mutateRebuild } = useSWR<CorrelationRebuildProgress | null>(
@@ -506,6 +523,15 @@ export function CasesView() {
     {
       refreshInterval: rebuildProgress =>
         rebuildProgress && ['queued', 'running'].includes(rebuildProgress.state) ? 2_000 : 30_000,
+      revalidateOnFocus: true,
+    }
+  );
+
+  const { data: rebuildHistory = [], mutate: mutateRebuildHistory } = useSWR<CorrelationRebuildHistoryItem[]>(
+    ['cases-correlation-rebuild-history', tenantId],
+    () => correlationRebuildApi.history(),
+    {
+      refreshInterval: rebuildProgress && ['queued', 'running'].includes(rebuildProgress.state) ? 5_000 : 30_000,
       revalidateOnFocus: true,
     }
   );
@@ -660,6 +686,14 @@ export function CasesView() {
           </span>
           <button
             type="button"
+            onClick={() => setShowRebuildHistory((current) => !current)}
+            className="h-8 rounded-md border border-gray-600 px-3 text-xs font-medium text-gray-300 hover:bg-dark-50"
+            aria-expanded={showRebuildHistory}
+          >
+            Reset history{rebuildHistory.length > 0 ? ` (${rebuildHistory.length})` : ''}
+          </button>
+          <button
+            type="button"
             onClick={async () => {
               try {
                 const preview = await correlationRebuildApi.preview('all_cases');
@@ -694,6 +728,11 @@ export function CasesView() {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-gray-200">
                 <span>Correlation rebuild</span>
+                {!['queued', 'running'].includes(rebuildProgress.state) && (
+                  <span className="rounded border border-gray-600 bg-dark-50 px-2 py-0.5 text-[11px] text-gray-300">
+                    {rebuildStateLabels[rebuildProgress.state] ?? rebuildProgress.state.replaceAll('_', ' ')}
+                  </span>
+                )}
                 <span className={clsx(
                   'rounded border px-2 py-0.5 text-[11px]',
                   rebuildProgress.worker_paused
@@ -704,7 +743,8 @@ export function CasesView() {
                 </span>
               </div>
               <div className="mt-1 text-xs font-medium text-amber-700">
-                Step {rebuildProgress.phase_index} of {rebuildProgress.phase_count}:{' '}
+                Step {Math.min(rebuildProgress.phase_index, rebuildProgress.phase_count)} of{' '}
+                {rebuildProgress.phase_count}:{' '}
                 {rebuildPhaseLabels[rebuildProgress.phase] ?? rebuildProgress.phase.replaceAll('_', ' ')}
               </div>
               <div className="mt-1 text-xs text-gray-500">
@@ -723,7 +763,7 @@ export function CasesView() {
                 onClick={async () => {
                   try {
                     await correlationRebuildApi.cancel(rebuildProgress.job_id);
-                    await mutateRebuild();
+                    await Promise.all([mutateRebuild(), mutateRebuildHistory()]);
                     toast.success('Rebuild cancellation requested');
                   } catch (error) {
                     toast.error(error instanceof Error ? error.message : 'Could not cancel rebuild');
@@ -741,6 +781,91 @@ export function CasesView() {
               style={{ width: `${Math.max(0, Math.min(100, rebuildProgress.progress_percent))}%` }}
             />
           </div>
+        </section>
+      )}
+
+      {showRebuildHistory && (
+        <section
+          aria-live="polite"
+          className="rounded-lg border border-[#374151]/60 bg-dark-60"
+          data-testid="correlation-reset-history"
+        >
+          <div className="flex items-center justify-between gap-3 border-b border-[#374151]/60 px-4 py-2.5">
+            <div>
+              <h2 className="text-sm font-medium text-gray-200">Correlation reset history</h2>
+              <p className="text-[11px] text-gray-500">
+                Past reset and rebuild jobs for this tenant. Case snapshots are archived for 90 days.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void mutateRebuildHistory()}
+              className="h-7 shrink-0 rounded-md border border-gray-600 px-2.5 text-[11px] text-gray-300 hover:bg-dark-50"
+            >
+              Refresh
+            </button>
+          </div>
+          {rebuildHistory.length === 0 ? (
+            <p className="px-4 py-4 text-xs text-gray-500">No correlation reset operations yet.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[720px] text-left">
+                <thead>
+                  <tr className="text-[11px] uppercase tracking-wide text-gray-500">
+                    <th className="px-4 py-2 font-medium">Started</th>
+                    <th className="px-4 py-2 font-medium">Scope</th>
+                    <th className="px-4 py-2 font-medium">Status</th>
+                    <th className="px-4 py-2 font-medium">Cases</th>
+                    <th className="px-4 py-2 font-medium">Alerts</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rebuildHistory.map((job) => (
+                    <tr key={job.job_id} className="border-t border-[#374151]/40 align-top">
+                      <td className="whitespace-nowrap px-4 py-2.5 text-xs text-gray-300">
+                        <div>{format(new Date(job.created_at), 'yyyy-MM-dd HH:mm')}</div>
+                        <div className="font-mono text-[11px] text-gray-500">{job.job_id.slice(0, 8)}</div>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5 text-xs text-gray-400">
+                        {rebuildScopeLabels[job.scope] ?? job.scope}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs">
+                        <span
+                          className={clsx(
+                            'inline-flex rounded border px-2 py-0.5 text-[11px]',
+                            ['completed'].includes(job.state) && 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400',
+                            ['completed_with_warnings', 'cancelled', 'cancelled_after_reset'].includes(job.state) && 'border-amber-500/40 bg-amber-500/10 text-amber-400',
+                            job.state === 'failed' && 'border-red-500/40 bg-red-500/10 text-red-400',
+                            ['queued', 'running', 'paused'].includes(job.state) && 'border-sky-500/40 bg-sky-500/10 text-sky-400'
+                          )}
+                        >
+                          {rebuildStateLabels[job.state] ?? job.state.replaceAll('_', ' ')}
+                        </span>
+                        {job.error && (
+                          <div
+                            className="mt-1 max-w-[280px] truncate text-[11px] text-red-400"
+                            title={job.error}
+                          >
+                            {job.error}
+                          </div>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5 text-xs text-gray-400">
+                        {job.deleted_case_count.toLocaleString()} deleted
+                        {' · '}{job.cases_created.toLocaleString()} created
+                        {job.cases_reused > 0 && ` · ${job.cases_reused.toLocaleString()} reused`}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5 text-xs text-gray-400">
+                        {job.processed_items.toLocaleString()} / {job.total_items.toLocaleString()} processed
+                        {job.cased_items > 0 && ` · ${job.cased_items.toLocaleString()} cased`}
+                        {job.failed_items > 0 && ` · ${job.failed_items.toLocaleString()} failed`}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
       )}
 
@@ -796,8 +921,7 @@ export function CasesView() {
                       acknowledge_analyst_work: rebuildPreview.human_constraint_count === 0,
                     });
                     setRebuildPreview(null);
-                    await mutateRebuild();
-                    await mutateCases();
+                    await Promise.all([mutateRebuild(), mutateRebuildHistory(), mutateCases()]);
                     toast.success('Tenant correlation rebuild started');
                   } catch (error) {
                     toast.error(error instanceof Error ? error.message : 'Could not start rebuild');

@@ -378,6 +378,8 @@ def test_migration_134_allows_case_member_dedupe_behind_transaction_flag():
     assert "enforce_alerts_case_membership_guard" in m134
     assert "aisoc.allow_case_dedupe" in m134
     assert "aisoc.allow_case_unlink" in m134
+    assert "OLD.funnel_stage IS DISTINCT FROM 'deduplicated'" in m134
+    assert "NEW.funnel_stage = 'deduplicated'" in m134
 
 
 def test_witness_migrations_define_table_guards_and_backfill():
@@ -396,7 +398,13 @@ def test_witness_migrations_define_table_guards_and_backfill():
     assert "DELETE FROM aisoc_cases" not in m132
 
     m133 = (migrations / "133_case_membership_guards.sql").read_text(encoding="utf-8")
-    assert "trg_alerts_case_membership_guard" in m133
+    assert "CREATE TRIGGER trg_alerts_case_membership_guard" not in m133
+    assert "CREATE OR REPLACE FUNCTION enforce_alerts_case_membership_guard" not in m133
     assert "trg_cases_delete_guard" in m133
-    assert "aisoc.allow_case_unlink" in m133
     assert "aisoc.allow_case_delete" in m133
+
+    all_migrations = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted(migrations.glob("*.sql"))
+    )
+    assert all_migrations.count("CREATE OR REPLACE FUNCTION enforce_alerts_case_membership_guard") == 1

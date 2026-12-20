@@ -63,10 +63,6 @@ COMMENT ON COLUMN alerts.correlation_evidence_version IS
 COMMENT ON COLUMN alerts.correlation_no_case_at IS
   'Timestamp when the alert received a terminal no-case correlation decision.';
 
-CREATE INDEX IF NOT EXISTS ix_correlation_rule_catalog_role_family
-  ON correlation_rule_catalog (role_family)
-  WHERE role_family IS NOT NULL;
-
 CREATE INDEX IF NOT EXISTS ix_correlation_observations_role
   ON correlation_observations (tenant_id, role)
   WHERE role IS NOT NULL;

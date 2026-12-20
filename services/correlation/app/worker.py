@@ -16,7 +16,7 @@ import structlog
 
 from app.core.config import settings
 from app.db import create_pool
-from app.safe_db import SafeDbUnavailableError, safe_fetch
+from app.safe_db import SafeDbUnavailableError, safe_fetch, tenant_db_scope
 from app.services.case_client import CaseClient
 from app.services.engine import CorrelationEngine
 from app.services.graph import GraphProjector
@@ -215,79 +215,97 @@ class CorrelationWorker:
         self._cycle_running = False
         return results
 
-    async def next_poll_seconds(self) -> float:
+    async def next_poll_seconds(self, *, cycle_claimed: bool = False) -> float:
+        if cycle_claimed:
+            return max(1.0, float(settings.busy_poll_interval_seconds))
         try:
-            rows = await safe_fetch(
-                self._pool,
-                """
-                WITH pending_work AS (
-                    SELECT 1 AS work_kind
-                      FROM correlation_tenant_controls controls
-                      JOIN correlation_rebuild_jobs jobs
-                        ON jobs.id=controls.reset_job_id
-                       AND jobs.tenant_id=controls.tenant_id
-                     WHERE controls.worker_paused=true
-                       AND jobs.state IN ('queued','running')
+            tenant_ids = await active_tenants(self._pool)
+            for tenant_id in tenant_ids:
+                async with tenant_db_scope(tenant_id):
+                    rows = await safe_fetch(
+                        self._pool,
+                        """
+                        WITH pending_work AS (
+                            SELECT 1 AS work_kind
+                              FROM correlation_tenant_controls controls
+                              JOIN correlation_rebuild_jobs jobs
+                                ON jobs.id=controls.reset_job_id
+                               AND jobs.tenant_id=controls.tenant_id
+                             WHERE controls.worker_paused=true
+                               AND jobs.state IN ('queued','running')
+                               AND controls.tenant_id=$3
 
-                    UNION ALL
+                            UNION ALL
 
-                    SELECT 1
-                      FROM correlation_rebuild_items rebuild_items
-                     WHERE rebuild_items.state IN ('pending','claimed')
+                            SELECT 1
+                              FROM correlation_rebuild_items rebuild_items
+                             WHERE rebuild_items.tenant_id=$3
+                               AND (
+                                    rebuild_items.state='pending'
+                                    OR (rebuild_items.state='claimed'
+                                        AND rebuild_items.lease_expires_at < now())
+                               )
 
-                    UNION ALL
+                            UNION ALL
 
-                    SELECT 1
-                      FROM correlation_reassessment_queue reassessment
-                     WHERE reassessment.state IN ('pending','claimed')
-                       AND (
-                            reassessment.state='pending'
-                            OR reassessment.claimed_at < now() - make_interval(mins => $1)
-                       )
+                            SELECT 1
+                              FROM correlation_reassessment_queue reassessment
+                             WHERE reassessment.tenant_id=$3
+                               AND reassessment.state IN ('pending','claimed')
+                               AND (
+                                    reassessment.state='pending'
+                                    OR reassessment.claimed_at < now() - make_interval(mins => $1)
+                               )
 
-                    UNION ALL
+                            UNION ALL
 
-                    SELECT 1
-                      FROM case_entity_rebuild_queue entity_queue
+                            SELECT 1
+                              FROM case_entity_rebuild_queue entity_queue
+                             WHERE entity_queue.tenant_id=$3
 
-                    UNION ALL
+                            UNION ALL
 
-                    SELECT 1
-                      FROM alerts alert
-                     WHERE alert.llm_payload IS NOT NULL
-                       AND alert.case_id IS NULL
-                       AND alert.canonical_alert_id IS NULL
-                       AND alert.funnel_stage IS DISTINCT FROM 'deduplicated'
-                       AND COALESCE(alert.disposition, '') NOT IN
-                           ('false_positive','benign','benign_true_positive')
-                       AND (
-                            NULLIF(BTRIM(COALESCE(alert.disposition, '')), '') IS NOT NULL
-                            OR alert.created_at <= now() - make_interval(secs => $2)
-                       )
-                       AND COALESCE(alert.correlation_state, '') NOT IN
-                           ('cased','claimed','no_case')
-                       AND (
-                            alert.correlation_owner IS NULL
-                            OR alert.correlation_state='error'
-                            OR (
-                                alert.correlation_state='deferred'
-                                AND (alert.correlation_retry_at IS NULL
-                                     OR alert.correlation_retry_at <= now())
-                            )
-                       )
-                )
-                SELECT 1 FROM pending_work LIMIT 1
-                """,
-                settings.claim_ttl_minutes,
-                settings.triage_grace_seconds,
-                operation_name="correlation_pending_work_poll",
-            )
+                            SELECT 1
+                              FROM alerts alert
+                             WHERE alert.tenant_id=$3
+                               AND alert.llm_payload IS NOT NULL
+                               AND alert.case_id IS NULL
+                               AND alert.canonical_alert_id IS NULL
+                               AND alert.funnel_stage IS DISTINCT FROM 'deduplicated'
+                               AND COALESCE(alert.disposition, '') NOT IN
+                                   ('false_positive','benign','benign_true_positive')
+                               AND (
+                                    NULLIF(BTRIM(COALESCE(alert.disposition, '')), '') IS NOT NULL
+                                    OR alert.created_at <= now() - make_interval(secs => $2)
+                               )
+                               AND COALESCE(alert.correlation_state, '') NOT IN ('cased','no_case')
+                               AND (
+                                    alert.correlation_state IS DISTINCT FROM 'deferred'
+                                    OR alert.correlation_retry_at IS NULL
+                                    OR alert.correlation_retry_at <= now()
+                               )
+                               AND (
+                                    alert.correlation_owner IS NULL
+                                    OR (alert.correlation_owner=$4
+                                        AND alert.correlation_state='error')
+                                    OR (alert.correlation_owner=$4
+                                        AND alert.correlation_claimed_at < now() - make_interval(mins => $1))
+                               )
+                        )
+                        SELECT 1 FROM pending_work LIMIT 1
+                        """,
+                        settings.claim_ttl_minutes,
+                        settings.triage_grace_seconds,
+                        tenant_id,
+                        settings.owner,
+                        operation_name="correlation_pending_work_poll",
+                    )
+                if rows:
+                    busy_seconds = max(1.0, float(settings.busy_poll_interval_seconds))
+                    return busy_seconds
         except SafeDbUnavailableError as exc:
             logger.warning("worker.poll_failed", error=str(exc))
             return float(settings.poll_interval_seconds)
-        if rows:
-            busy_seconds = max(1.0, float(settings.busy_poll_interval_seconds))
-            return busy_seconds
         return float(settings.poll_interval_seconds)
 
     async def run_forever(self) -> None:
@@ -298,14 +316,16 @@ class CorrelationWorker:
             theta=settings.theta,
         )
         while not self._stop.is_set():
+            results: list[dict] = []
             try:
-                await self.run_cycle()
+                results = await self.run_cycle()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("worker.cycle_failed", error=str(exc))
             
             # Rebuild phases continue one committed batch at a time without the
             # normal 60-second idle delay; there is still only one worker cycle.
-            poll_seconds = await self.next_poll_seconds()
+            cycle_claimed = any(int(result.get("claimed") or 0) > 0 for result in results)
+            poll_seconds = await self.next_poll_seconds(cycle_claimed=cycle_claimed)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=poll_seconds)
         

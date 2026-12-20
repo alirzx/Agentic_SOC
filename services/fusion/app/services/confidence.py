@@ -32,7 +32,7 @@ ml_anomaly         0.18   IsolationForest anomaly_score (0–1)
 ml_priority        0.18   LightGBM priority_score (0–1)
 mitre_coverage     0.14   number of mapped MITRE techniques
 threat_intel       0.16   enrichment hits (TI feed match)
-upstream_risk      0.08   raw_alert.risk_score (0–1, vendor-provided)
+upstream_risk      0.08   raw_alert.risk_score (0–1, vendor-provided; absent = unknown, 0 weight)
 ioc_density        0.06   distinct populated IOC fields
 ================== ====== ==========================================
 
@@ -254,14 +254,21 @@ class ConfidenceScorer:
             )
         )
 
-        # 6. Upstream vendor risk score
-        upstream = max(0.0, min(1.0, alert.risk_score or 0.0))
-        upstream_contribution = _ml_contribution(upstream)
+        # 6. Upstream vendor risk score. A missing score is unknown, not 0:
+        # it must not pull confidence down like a real "no risk" signal.
+        raw_risk = getattr(alert, "risk_score", None)
+        if raw_risk is None:
+            upstream_value = "not provided"
+            upstream_contribution = 0.0
+        else:
+            upstream = max(0.0, min(1.0, float(raw_risk)))
+            upstream_value = f"{upstream:.2f}"
+            upstream_contribution = _ml_contribution(upstream)
         rationale.append(
             ConfidenceFactor(
                 factor="upstream_risk",
                 label="Upstream vendor risk score",
-                value=f"{upstream:.2f}",
+                value=upstream_value,
                 contribution=upstream_contribution,
                 weight=WEIGHT_UPSTREAM_RISK,
             )

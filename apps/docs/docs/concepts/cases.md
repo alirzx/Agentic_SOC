@@ -184,10 +184,13 @@ The case header and the correlation graph measure different things on purpose:
 ### Deduplicated occurrences in the graph and Alerts tab
 
 Soft-dedup losers remain as PostgreSQL alert rows and occurrence metadata, but
-they are hidden from the Case evidence set. A campaign shows only canonical
-member winners in `aisoc_cases.alert_ids`, `alerts.case_id`, correlation
-observations, and Neo4j. Repeated volume remains visible through
-`occurrence_count` and `alert_occurrences` on the canonical winner.
+they are not independent Case members. Eligible uncased losers can participate
+as witness context in correlation observations regardless of whether exact
+dedup ran before or after correlation; the observation ledger retains their IDs
+as provenance. A campaign still shows only canonical member winners in
+`aisoc_cases.alert_ids` and the case-scoped observation-member projection.
+Repeated volume remains visible through `occurrence_count` and
+`alert_occurrences` on the canonical winner.
 
 The `dedup hidden N` switch beside `Field filter` (on by default, the same chip
 the TKG attribution table uses) applies one decision to both surfaces:

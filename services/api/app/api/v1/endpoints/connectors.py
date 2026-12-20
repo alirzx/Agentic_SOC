@@ -516,6 +516,47 @@ def _load_fallback_catalog() -> list[dict[str, Any]]:
     return data if isinstance(data, list) else []
 
 
+# Keep in sync with services/connectors/app/connectors/splunk.py::_SIMPLE_NOTABLE_SPL.
+_SPLUNK_SIMPLE_NOTABLE_SPL = "search index=notable | table _time _raw"
+
+
+# Marker present in the full Mission Control pipeline default and absent from
+# the legacy/truncated notable table stub.
+_SPLUNK_PIPELINE_MARKER = "| eval llm_payload=json_object"
+
+
+def _fallback_splunk_query_default(query_mode: str) -> str | None:
+    """Resolve a Splunk notable query default without the connectors service.
+
+    Accepts the connector's canonical mode names (``pipeline``, ``auto``,
+    ``simple``) plus the legacy ``full`` alias. Never returns the legacy
+    truncated ``index=notable | table …`` stub: if the bundled catalog is stale,
+    the endpoint returns 503 instead of silently changing the query.
+    """
+    raw_mode = str(query_mode or "").strip().lower()
+    mode = {"full": "pipeline"}.get(raw_mode, raw_mode)
+    if mode == "simple":
+        return _SPLUNK_SIMPLE_NOTABLE_SPL
+    if mode in {"pipeline", "auto"}:
+        for entry in _load_fallback_catalog():
+            if entry.get("connector_id") != "splunk":
+                continue
+            for field in entry.get("fields") or []:
+                if field.get("name") == "custom_search":
+                    value = field.get("default")
+                    if (
+                        isinstance(value, str)
+                        and value.strip()
+                        and _SPLUNK_PIPELINE_MARKER in value
+                    ):
+                        return value
+                    logger.warning(
+                        "connectors_service.query_default.fallback_rejected mode=%s reason=not_pipeline",
+                        mode,
+                    )
+    return None
+
+
 async def _fetch_catalog() -> list[dict[str, Any]]:
     """Pull the connector catalog from the connectors microservice, with fallback.
 
@@ -694,14 +735,30 @@ async def get_splunk_query_default(
     query_mode: str,
     current_user: Annotated[AuthUser, Depends(require_permission("connectors:read"))],
 ) -> dict[str, Any]:
-    """Proxy the canonical Splunk query default from the connectors service."""
-    url = _connectors_service_url(f"/connectors/splunk/query-default/{query_mode}")
+    """Proxy the canonical Splunk query default from the connectors service.
+
+    Falls back to the catalog bundled with the API image when the connectors
+    service is unavailable, so the Add/Edit connector form does not change or
+    error when that service is temporarily down.
+    """
+    raw_mode = str(query_mode or "").strip().lower()
+    mode = {"full": "pipeline"}.get(raw_mode, raw_mode)
+    if mode not in {"pipeline", "auto", "simple"}:
+        raise HTTPException(status_code=422, detail="unknown Splunk notable query_mode")
+    url = _connectors_service_url(f"/connectors/splunk/query-default/{mode}")
     try:
         async with httpx.AsyncClient(timeout=_CATALOG_TIMEOUT) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             body = resp.json()
     except httpx.HTTPError as exc:
+        fallback = _fallback_splunk_query_default(mode)
+        if fallback is not None:
+            logger.warning(
+                "connectors_service.query_default.unreachable mode=%s falling_back=true",
+                mode,
+            )
+            return {"query_mode": mode, "custom_search": fallback}
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="connectors service is unavailable; cannot resolve Splunk query default",

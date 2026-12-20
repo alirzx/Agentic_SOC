@@ -251,6 +251,41 @@ SELECT c.tenant_id, c.id, 'migration_backfill'
   FROM aisoc_cases c
 ON CONFLICT DO NOTHING;
 
+ALTER TABLE case_observation_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE case_observation_members FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON case_observation_members;
+CREATE POLICY tenant_isolation ON case_observation_members
+  USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+ALTER TABLE case_entity_rebuild_queue ENABLE ROW LEVEL SECURITY;
+ALTER TABLE case_entity_rebuild_queue FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON case_entity_rebuild_queue;
+CREATE POLICY tenant_isolation ON case_entity_rebuild_queue
+  USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+ALTER TABLE case_entities ENABLE ROW LEVEL SECURITY;
+ALTER TABLE case_entities FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON case_entities;
+CREATE POLICY tenant_isolation ON case_entities
+  USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+ALTER TABLE case_entity_alerts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE case_entity_alerts FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON case_entity_alerts;
+CREATE POLICY tenant_isolation ON case_entity_alerts
+  USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+ALTER TABLE case_entity_observations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE case_entity_observations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON case_entity_observations;
+CREATE POLICY tenant_isolation ON case_entity_observations
+  USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
 COMMENT ON TABLE case_observation_members IS
     'Case-scoped membership projection over global correlation observations.';
 COMMENT ON TABLE case_entity_rebuild_queue IS

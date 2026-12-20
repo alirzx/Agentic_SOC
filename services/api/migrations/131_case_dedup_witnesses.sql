@@ -3,9 +3,10 @@ BEGIN;
 -- Case <-> dedup-witness links.
 --
 -- A witness is a soft-deduplicated (loser) alert whose canonical winner belongs
--- to a Case. It is NOT a case member: it never gets alerts.case_id set and never
--- appears in aisoc_cases.alert_ids. This table is the source of truth for the
--- "Hide dedup" / "Dedup hidden" toggle in the correlation inspect modal.
+-- to a Case. It is not a canonical Case member and is excluded from
+-- aisoc_cases.alert_ids. When a cased alert is later deduplicated, alerts.case_id
+-- remains set as the witness ownership reference (see migration 134).
+-- This table is the source of truth for the "Hide dedup" / "Dedup hidden" toggle.
 CREATE TABLE IF NOT EXISTS case_dedup_witnesses (
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     case_id UUID NOT NULL REFERENCES aisoc_cases(id) ON DELETE CASCADE,
@@ -31,7 +32,7 @@ CREATE INDEX IF NOT EXISTS ix_case_dedup_witnesses_canonical
     ON case_dedup_witnesses (tenant_id, canonical_alert_id);
 
 COMMENT ON TABLE case_dedup_witnesses IS
-    'Soft-deduplicated loser alerts linked to a Case through their canonical winner. Witnesses are not case members and are excluded from aisoc_cases.alert_ids.';
+    'Soft-deduplicated loser alerts linked to a Case through their canonical winner. They are excluded from aisoc_cases.alert_ids; alerts.case_id may remain set as the witness ownership reference.';
 COMMENT ON COLUMN case_dedup_witnesses.alert_id IS
     'Loser alert (funnel_stage=deduplicated / canonical_alert_id set) shown as a witness of the Case.';
 COMMENT ON COLUMN case_dedup_witnesses.canonical_alert_id IS

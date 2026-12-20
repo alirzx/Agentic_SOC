@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from app.api.v1.deps import AuthUser, DBSession, require_permission
 from app.db.rls import TenantDBSession
 from app.models.alert import Alert
+from app.models.case import Case
 from app.models.connector import Connector
 from app.services.alert_queue import (
     AlertAlreadyClaimedError,
@@ -119,6 +120,15 @@ class AlertResponse(BaseModel):
     snoozed_by_id: uuid.UUID | None = None
     created_at: datetime
     updated_at: datetime
+    # Alerts work-queue row additions (derived at read time, no schema change).
+    canonical_alert_id: uuid.UUID | None = None
+    occurrence_count: int | None = None
+    context: dict | None = None
+    dup_summary: dict | None = None
+    resolved_by_type: str | None = None
+    ai_verdict: dict | None = None
+    case_title: str | None = None
+    case_number: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -164,6 +174,12 @@ def _to_alert_response(
     llm_payload = alert.llm_payload if isinstance(alert.llm_payload, dict) else {}
     rule_payload = llm_payload.get("rule") if isinstance(llm_payload.get("rule"), dict) else {}
     rule_title = rule_payload.get("title") or rule_payload.get("title_template")
+    from app.services.alert_views import (
+        derive_ai_verdict,
+        derive_context,
+        derive_resolved_by,
+    )
+
     return payload.model_copy(
         update={
             "connector_id": alert.connector_id,
@@ -174,6 +190,10 @@ def _to_alert_response(
                 connector_name=connector_name,
                 connector_type=alert.connector_type,
             ),
+            "occurrence_count": int(getattr(alert, "occurrence_count", 1) or 1),
+            "context": derive_context(alert),
+            "resolved_by_type": derive_resolved_by(alert),
+            "ai_verdict": derive_ai_verdict(alert),
         }
     )
 
@@ -181,10 +201,82 @@ def _to_alert_response(
 async def _alert_responses(
     db: TenantDBSession | DBSession,
     alerts: list[Alert],
+    *,
+    include_dup_summaries: bool = False,
 ) -> list[AlertResponse]:
     connector_ids = {a.connector_id for a in alerts if a.connector_id is not None}
     names = await _connector_names_by_id(db, connector_ids)
-    return [_to_alert_response(a, names) for a in alerts]
+    responses = [_to_alert_response(a, names) for a in alerts]
+
+    # Case title/number for the "In cases" rows (short id + readable title).
+    case_ids = {a.case_id for a in alerts if getattr(a, "case_id", None) is not None}
+    if case_ids:
+        rows = (
+            await db.execute(
+                select(Case.id, Case.case_number, Case.title).where(
+                    Case.id.in_(case_ids)
+                )
+            )
+        ).all()
+        case_map = {row[0]: (row[1], row[2]) for row in rows}
+        if case_map:
+            updated_cases = []
+            for response in responses:
+                meta = case_map.get(getattr(response, "case_id", None))
+                if meta:
+                    updated_cases.append(
+                        response.model_copy(
+                            update={"case_number": meta[0], "case_title": meta[1]}
+                        )
+                    )
+                else:
+                    updated_cases.append(response)
+            responses = updated_cases
+
+    # Resolve technique names from the MITRE catalog only when a row actually
+    # carries technique IDs (keeps legacy list calls at two queries).
+    technique_ids: list[str] = []
+    for alert in alerts:
+        for tid in getattr(alert, "mitre_techniques", None) or []:
+            text_id = str(tid.get("technique_id") if isinstance(tid, dict) else tid).strip().upper()
+            if text_id and text_id not in technique_ids:
+                technique_ids.append(text_id)
+    technique_names: dict[str, str] = {}
+    if technique_ids:
+        from app.services.alert_views import (
+            derive_context,
+            technique_names_for_ids,
+        )
+
+        technique_names = await technique_names_for_ids(db, technique_ids)
+        if technique_names:
+            updated = []
+            for alert, response in zip(alerts, responses, strict=False):
+                updated.append(
+                    response.model_copy(
+                        update={"context": derive_context(alert, technique_names)}
+                    )
+                )
+            responses = updated
+
+    if include_dup_summaries and alerts:
+        tenant_id = alerts[0].tenant_id
+        from app.services.alert_views import attach_dup_summaries
+
+        summaries = await attach_dup_summaries(db, tenant_id, alerts)
+        if summaries:
+            responses = [
+                response.model_copy(
+                    update={
+                        "dup_summary": summaries.get(response.id),
+                    }
+                )
+                if summaries.get(response.id)
+                else response
+                for response in responses
+            ]
+
+    return responses
 
 
 async def _single_alert_response(
@@ -310,6 +402,41 @@ class AlertStatsResponse(BaseModel):
     by_status: dict[str, int]
     new_last_24h: int
     critical_open: int
+
+
+class AlertFacetItem(BaseModel):
+    value: str
+    label: str
+    count: int
+
+
+class AlertFilterFacetsResponse(BaseModel):
+    total: int = 0
+    stage: list[AlertFacetItem] = []
+    status: list[AlertFacetItem] = []
+    severity: list[AlertFacetItem] = []
+    disposition: list[AlertFacetItem] = []
+    confidence: list[AlertFacetItem] = []
+    resolved_by: list[AlertFacetItem] = []
+    rules: list[AlertFacetItem] = []
+    tactics: list[AlertFacetItem] = []
+    techniques: list[AlertFacetItem] = []
+    hosts: list[AlertFacetItem] = []
+    users: list[AlertFacetItem] = []
+    cases: list[AlertFacetItem] = []
+    case: dict[str, int] = {}
+    duplicates: dict[str, int] = {}
+    signal: dict[str, int] = {}
+
+
+class AlertViewCountsResponse(BaseModel):
+    views: dict[str, int] = {}
+    cards: dict[str, int] = {}
+    summary: dict[str, int] = {}
+
+
+class AlertReopenRequest(BaseModel):
+    reason: str | None = None
 
 
 class AlertSubmitRequest(BaseModel):
@@ -792,6 +919,25 @@ async def list_alerts(
     rule_names: list[str] | None = Query(default=None),
     connector_ids: list[uuid.UUID] | None = Query(default=None),
     include_facets: bool = False,
+    # Work-queue filters for the redesigned Alerts page (derived, no schema change).
+    stage: Annotated[list[str] | None, Query()] = None,
+    statuses: Annotated[list[str] | None, Query()] = None,
+    severities: Annotated[list[str] | None, Query()] = None,
+    case: str | None = None,
+    duplicates: str | None = None,
+    group: str | None = None,
+    dispositions: Annotated[list[str] | None, Query()] = None,
+    confidence: Annotated[list[str] | None, Query()] = None,
+    resolved_by: Annotated[list[str] | None, Query()] = None,
+    rule: Annotated[list[str] | None, Query()] = None,
+    mitre_technique: Annotated[list[str] | None, Query()] = None,
+    mitre_tactic: Annotated[list[str] | None, Query()] = None,
+    host: str | None = None,
+    user: str | None = None,
+    tag: Annotated[list[str] | None, Query()] = None,
+    assigned_to: str | None = None,
+    signal: str | None = None,
+    sort: str | None = None,
 ) -> AlertListResponse:
     """List alerts for the current tenant with filtering and pagination.
 
@@ -811,85 +957,108 @@ async def list_alerts(
     default Alerts workbench — they belong on the SOC Funnel Deduplicated
     column. Pass ``funnel_stage=deduplicated`` explicitly to inspect them.
     """
-    from app.services.funnel_stages import DEDUPLICATED, FUNNEL_STAGES, normalize_stage
+    from app.services.alert_views import (
+        AlertQuery,
+        build_alert_filters,
+        order_clauses,
+        prepare_query,
+    )
+    from app.services.funnel_stages import FUNNEL_STAGES, normalize_stage
 
-    filters = [Alert.tenant_id == current_user.tenant_id]
+    # Direct Python callers (unit tests) can omit legacy ``Query(default=...)``
+    # parameters; those arrive as ``Query`` sentinels instead of ``None``.
+    rule_names = rule_names if isinstance(rule_names, list) else None
+    connector_ids = connector_ids if isinstance(connector_ids, list) else None
+    severity = severity if isinstance(severity, str) else None
+    status = status if isinstance(status, str) else None
+    category = category if isinstance(category, str) else None
+    assigned_to_me = assigned_to_me if isinstance(assigned_to_me, bool) else False
+    search = search if isinstance(search, str) else None
+    min_confidence = min_confidence if isinstance(min_confidence, int) else None
+    confidence_label = confidence_label if isinstance(confidence_label, str) else None
+    funnel_stage = funnel_stage if isinstance(funnel_stage, str) else None
+    disposition = disposition if isinstance(disposition, str) else None
+    case_state = case_state if isinstance(case_state, str) else None
+    include_facets = include_facets if isinstance(include_facets, bool) else False
 
-    if severity:
-        filters.append(Alert.severity == severity)
-    if status:
-        filters.append(Alert.status == status)
-    if category:
-        filters.append(Alert.category == category)
-    if assigned_to_me:
-        filters.append(Alert.assigned_to_id == current_user.user_id)
-    if search:
-        needle = search.strip()
-        if needle:
-            escaped = f"%{_escape_like(needle)}%"
-            filters.append(
-                or_(
-                    Alert.title.ilike(escaped, escape="\\"),
-                    Alert.rule_name.ilike(escaped, escape="\\"),
-                    cast(Alert.llm_payload, String).ilike(escaped, escape="\\"),
-                )
-            )
-    if min_confidence is not None:
-        filters.append(Alert.confidence >= min_confidence)
-    if confidence_label is not None:
-        if confidence_label not in {"high", "medium", "low"}:
-            # NOTE: the local `status` query parameter shadows the
-            # `fastapi.status` module here, so use the literal 400.
-            raise HTTPException(
-                status_code=400,
-                detail="confidence_label must be one of: high, medium, low",
-            )
-        filters.append(Alert.confidence_label == confidence_label)
     if funnel_stage is not None:
-        stage = normalize_stage(funnel_stage, default="")
-        if stage not in FUNNEL_STAGES:
+        stage_norm = normalize_stage(funnel_stage, default="")
+        if stage_norm not in FUNNEL_STAGES:
             raise HTTPException(
                 status_code=400,
                 detail=f"funnel_stage must be one of: {', '.join(FUNNEL_STAGES)}",
             )
-        filters.append(Alert.funnel_stage == stage)
-    else:
-        # Default workbench: never surface soft-deduped copies.
-        filters.append(Alert.funnel_stage.is_distinct_from(DEDUPLICATED))
-    if disposition is not None:
-        disposition_value = disposition.strip().lower()
-        if disposition_value == "waiting":
-            filters.append(
-                or_(
-                    Alert.disposition.is_(None),
-                    func.btrim(Alert.disposition) == "",
+        funnel_stage = stage_norm
+    normalized_stages: list[str] | None = None
+    if stage:
+        normalized_stages = []
+        for raw_stage in stage:
+            normalized = normalize_stage(raw_stage, default="")
+            if normalized not in FUNNEL_STAGES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"stage must be one of: {', '.join(FUNNEL_STAGES)}",
                 )
-            )
-        else:
-            filters.append(Alert.disposition == disposition_value)
-    if case_state == "uncased":
-        filters.extend(
-            (
-                Alert.case_id.is_(None),
-                Alert.canonical_alert_id.is_(None),
-                Alert.funnel_stage.is_distinct_from(DEDUPLICATED),
-            )
+            normalized_stages.append(normalized)
+    if confidence_label is not None and confidence_label not in {"high", "medium", "low"}:
+        raise HTTPException(
+            status_code=400,
+            detail="confidence_label must be one of: high, medium, low",
         )
+    if duplicates is not None and duplicates not in {"hide", "only", "has"}:
+        raise HTTPException(status_code=400, detail="duplicates must be one of: hide, only, has")
+    if signal is not None and signal not in {"only", "exclude"}:
+        raise HTTPException(status_code=400, detail="signal must be one of: only, exclude")
+    if sort is not None and sort not in {"priority", "time", "severity"}:
+        raise HTTPException(status_code=400, detail="sort must be one of: priority, time, severity")
 
-    raw_rule_names = rule_names if isinstance(rule_names, list) else []
-    raw_connector_ids = connector_ids if isinstance(connector_ids, list) else []
-    selected_rules = [name.strip() for name in raw_rule_names if name.strip()]
-    selected_connectors = list(raw_connector_ids)
-    rule_facet_filters = list(filters)
-    connector_facet_filters = list(filters)
-    if selected_rules:
-        rule_filter = Alert.rule_name.in_(selected_rules)
-        filters.append(rule_filter)
-        connector_facet_filters.append(rule_filter)
-    if selected_connectors:
-        connector_filter = Alert.connector_id.in_(selected_connectors)
-        filters.append(connector_filter)
-        rule_facet_filters.append(connector_filter)
+    query = AlertQuery(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.user_id,
+        severity=severity,
+        status=status,
+        category=category,
+        assigned_to_me=assigned_to_me,
+        search=search,
+        min_confidence=min_confidence,
+        confidence_label=confidence_label,
+        funnel_stage=funnel_stage,
+        disposition=disposition,
+        case_state=case_state,
+        rule_names=rule_names,
+        connector_ids=connector_ids,
+        stages=normalized_stages,
+        statuses=statuses,
+        severities=severities,
+        dispositions=dispositions,
+        confidence=confidence,
+        resolved_by=resolved_by,
+        rule=rule,
+        mitre_technique=mitre_technique,
+        mitre_tactic=mitre_tactic,
+        host=host,
+        user=user,
+        tag=tag,
+        assigned_to=assigned_to,
+        signal=signal,
+        case=case,
+        duplicates=duplicates,
+        group=group,
+        sort=sort,
+    )
+    try:
+        filters = build_alert_filters(query)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if query.mitre_tactic:
+        query = await prepare_query(db, query)
+        try:
+            filters = build_alert_filters(query)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    rule_facet_filters = build_alert_filters(query, skip=frozenset({"rules"}))
+    connector_facet_filters = build_alert_filters(query, skip=frozenset({"connector_ids"}))
 
     # Count
     count_result = await db.execute(select(func.count()).select_from(Alert).where(and_(*filters)))
@@ -897,9 +1066,15 @@ async def list_alerts(
 
     # Fetch
     offset = (page - 1) * page_size
-    result = await db.execute(select(Alert).where(and_(*filters)).order_by(Alert.created_at.desc()).offset(offset).limit(page_size))
+    result = await db.execute(
+        select(Alert)
+        .where(and_(*filters))
+        .order_by(*order_clauses(query))
+        .offset(offset)
+        .limit(page_size)
+    )
     alerts = list(result.scalars().all())
-    items = await _alert_responses(db, alerts)
+    items = await _alert_responses(db, alerts, include_dup_summaries=True)
 
     facets = AlertFacets()
     if include_facets is True:
@@ -990,6 +1165,126 @@ async def list_alerts(
         pages=(total + page_size - 1) // page_size,
         facets=facets,
     )
+
+
+@router.get("/facets", response_model=AlertFilterFacetsResponse)
+async def get_alert_facets(
+    current_user: Annotated[AuthUser, Depends(require_permission("alerts:read"))],
+    db: TenantDBSession,
+    severity: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    assigned_to_me: bool = Query(default=False),
+    search: str | None = Query(default=None),
+    min_confidence: int | None = Query(default=None, ge=0, le=100),
+    confidence_label: str | None = Query(default=None),
+    funnel_stage: str | None = Query(default=None),
+    disposition: str | None = Query(default=None),
+    case_state: Literal["uncased"] | None = None,
+    rule_names: list[str] | None = Query(default=None),
+    connector_ids: list[uuid.UUID] | None = Query(default=None),
+    stage: Annotated[list[str] | None, Query()] = None,
+    statuses: Annotated[list[str] | None, Query()] = None,
+    severities: Annotated[list[str] | None, Query()] = None,
+    case: str | None = None,
+    duplicates: str | None = None,
+    group: str | None = None,
+    dispositions: Annotated[list[str] | None, Query()] = None,
+    confidence: Annotated[list[str] | None, Query()] = None,
+    resolved_by: Annotated[list[str] | None, Query()] = None,
+    rule: Annotated[list[str] | None, Query()] = None,
+    mitre_technique: Annotated[list[str] | None, Query()] = None,
+    mitre_tactic: Annotated[list[str] | None, Query()] = None,
+    host: str | None = None,
+    user: str | None = None,
+    tag: Annotated[list[str] | None, Query()] = None,
+    assigned_to: str | None = None,
+    signal: str | None = None,
+    sort: str | None = None,
+) -> AlertFilterFacetsResponse:
+    """Facet counts for the Alerts work-queue filters.
+
+    Counts respect all other active filters (standard faceting: each
+    dimension ignores its own filter). Tenant-scoped and derived from the
+    same filter engine as ``GET /alerts`` (no extra schema).
+    """
+    from app.services.alert_views import AlertQuery, build_alert_facets
+    from app.services.funnel_stages import FUNNEL_STAGES, normalize_stage
+
+    if funnel_stage is not None:
+        stage_norm = normalize_stage(funnel_stage, default="")
+        if stage_norm not in FUNNEL_STAGES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"funnel_stage must be one of: {', '.join(FUNNEL_STAGES)}",
+            )
+        funnel_stage = stage_norm
+    normalized_stages: list[str] | None = None
+    if stage:
+        normalized_stages = []
+        for raw_stage in stage:
+            normalized = normalize_stage(raw_stage, default="")
+            if normalized not in FUNNEL_STAGES:
+                raise HTTPException(status_code=400, detail="invalid stage")
+            normalized_stages.append(normalized)
+    if confidence_label is not None and confidence_label not in {"high", "medium", "low"}:
+        raise HTTPException(status_code=400, detail="confidence_label must be one of: high, medium, low")
+
+    query = AlertQuery(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.user_id,
+        severity=severity,
+        status=status,
+        category=category,
+        assigned_to_me=assigned_to_me,
+        search=search,
+        min_confidence=min_confidence,
+        confidence_label=confidence_label,
+        funnel_stage=funnel_stage,
+        disposition=disposition,
+        case_state=case_state,
+        rule_names=rule_names,
+        connector_ids=connector_ids,
+        stages=normalized_stages,
+        statuses=statuses,
+        severities=severities,
+        dispositions=dispositions,
+        confidence=confidence,
+        resolved_by=resolved_by,
+        rule=rule,
+        mitre_technique=mitre_technique,
+        mitre_tactic=mitre_tactic,
+        host=host,
+        user=user,
+        tag=tag,
+        assigned_to=assigned_to,
+        signal=signal,
+        case=case,
+        duplicates=duplicates,
+        group=group,
+        sort=sort,
+    )
+    try:
+        payload = await build_alert_facets(db, query)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return AlertFilterFacetsResponse.model_validate(payload)
+
+
+@router.get("/views/counts", response_model=AlertViewCountsResponse)
+async def get_alert_view_counts(
+    current_user: Annotated[AuthUser, Depends(require_permission("alerts:read"))],
+    db: TenantDBSession,
+) -> AlertViewCountsResponse:
+    """Live counts for system views, header cards and the summary strip.
+
+    Every count runs through the same filter engine as ``GET /alerts`` so the
+    view badge always equals the list total for that view.
+    """
+    from app.services.alert_views import build_view_counts
+
+    payload = await build_view_counts(db, current_user.tenant_id, current_user.user_id)
+    return AlertViewCountsResponse.model_validate(payload)
 
 
 @router.get("/stats", response_model=AlertStatsResponse)
@@ -1648,8 +1943,24 @@ async def update_alert(
     now = datetime.now(UTC)
     if request.status is not None:
         updates["status"] = request.status
-        if request.status in ("resolved", "false_positive", "fp", "closed"):
+        status_lower = request.status.strip().lower()
+        base_tags = (
+            list(request.tags)
+            if request.tags is not None
+            else list(getattr(alert, "tags", None) or [])
+        )
+        if status_lower in ("resolved", "false_positive", "fp", "closed"):
             updates["resolved_at"] = now
+            # No resolved_by column in this schema: record a human marker in
+            # the existing tags so the Alerts page can tell human decisions
+            # from AI/pipeline closure.
+            if "resolved_by:human" not in base_tags:
+                base_tags.append("resolved_by:human")
+                updates["tags"] = base_tags
+        else:
+            cleaned = [t for t in base_tags if not str(t).startswith("resolved_by:")]
+            if request.tags is not None or len(cleaned) != len(base_tags):
+                updates["tags"] = cleaned
     if request.priority is not None:
         updates["priority"] = request.priority
     if request.tags is not None:
@@ -1749,6 +2060,79 @@ async def update_alert(
         except Exception:  # noqa: BLE001
             pass
 
+    return await _single_alert_response(db, alert)
+
+
+@router.post("/{alert_id}/reopen", response_model=AlertResponse)
+async def reopen_alert(
+    alert_id: uuid.UUID,
+    current_user: Annotated[AuthUser, Depends(require_permission("alerts:write"))],
+    db: DBSession,
+    request: AlertReopenRequest | None = None,
+) -> AlertResponse:
+    """Reopen an alert closed by AI/pipeline.
+
+    Sets ``status=new``, clears ``resolved_at`` and the AI verdict, removes
+    resolution tags and records a human marker so the alert leaves the
+    AI-closed audit views and returns to the work queue. The case link and
+    dedupe pointers are left untouched.
+    """
+    result = await db.execute(
+        select(Alert).where(Alert.id == alert_id, Alert.tenant_id == current_user.tenant_id)
+    )
+    alert = result.scalar_one_or_none()
+    if alert is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
+
+    previous = {
+        "status": getattr(alert, "status", None),
+        "funnel_stage": getattr(alert, "funnel_stage", None),
+        "disposition": getattr(alert, "disposition", None),
+        "tags": getattr(alert, "tags", None),
+    }
+    now = datetime.now(UTC)
+    old_tags = [str(t) for t in (getattr(alert, "tags", None) or [])]
+    new_tags: list[str] = []
+    for tag in old_tags:
+        if tag in ("false_positive", "ai_closed", "resolved_by:ai", "resolved_by:system", "resolved_by:rule"):
+            continue
+        if tag.startswith("resolved_by:") and tag != "resolved_by:human":
+            continue
+        new_tags.append(tag)
+    if "reopened_by_human" not in new_tags:
+        new_tags.append("reopened_by_human")
+
+    current_stage = str(getattr(alert, "funnel_stage", "") or "")
+    new_stage = current_stage if current_stage in ("triaged", "investigating", "cased", "ready_for_jira", "jira_pushed") else "triaged"
+
+    updates = {
+        "status": "new",
+        "resolved_at": None,
+        "disposition": None,
+        "funnel_stage": new_stage,
+        "tags": new_tags,
+        "updated_at": now,
+    }
+    await db.execute(update(Alert).where(Alert.id == alert_id).values(**updates))
+    try:
+        await emit_alert_update_events(
+            db,
+            alert=alert,
+            tenant_id=current_user.tenant_id,
+            actor_id=str(current_user.user_id),
+            actor_label=current_user.email,
+            updates={
+                "status": "new",
+                "disposition": None,
+                "funnel_stage": new_stage,
+                "tags": new_tags,
+            },
+            previous=previous,
+        )
+    except Exception:  # noqa: BLE001 — ledger is best effort
+        logger.exception("reopen ledger write failed for alert %s", alert_id)
+    await db.commit()
+    await db.refresh(alert)
     return await _single_alert_response(db, alert)
 
 
