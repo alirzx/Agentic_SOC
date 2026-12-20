@@ -235,6 +235,93 @@ async def get_connector_schema(connector_id: str):
     return schema_dict
 
 
+@router.get("/connectors/splunk/query-default/{query_mode}")
+async def get_splunk_query_default(query_mode: str) -> dict[str, Any]:
+    """Return the canonical Splunk SPL for a notable query mode."""
+    from app.connectors.splunk import (
+        _DEFAULT_NOTABLE_SPL,
+        _SIMPLE_NOTABLE_SPL,
+    )
+
+    mode = str(query_mode or "").strip().lower()
+    if mode == "simple":
+        return {"query_mode": mode, "custom_search": _SIMPLE_NOTABLE_SPL}
+    if mode in {"pipeline", "auto"}:
+        return {"query_mode": mode, "custom_search": _DEFAULT_NOTABLE_SPL}
+    raise HTTPException(status_code=422, detail="unknown Splunk notable query_mode")
+
+
+@router.post("/connectors/splunk/build-llm-payload")
+async def build_splunk_llm_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Build a canonical Splunk llm_payload using the connector-owned field list.
+
+    When the caller sends ``tenant_id``/``connector_id`` (UUIDs) and a
+    ``rule_name``, the persisted rule context is loaded through the
+    tenant/connector-scoped ``RuleContextTtlLru`` (at most one scoped
+    database batch for cache misses) and attached as ``_rule_context``
+    before the payload is built. Missing/invalid scope or database
+    errors fail soft: the payload is still built without that context.
+    No live Splunk REST lookup runs here.
+    """
+    from app.connectors.splunk import SplunkConnector
+
+    connector = SplunkConnector(base_url="https://unused.invalid", token="")
+    connector._poll_provenance = {
+        "source": "splunk",
+        "query_mode": str(payload.get("query_mode") or "custom"),
+        "llm_payload_source": "code",
+    }
+    raw_row = payload.get("row") if isinstance(payload.get("row"), dict) else payload
+    row = dict(raw_row)
+
+    tenant_raw = payload.get("tenant_id")
+    connector_raw = payload.get("connector_id")
+    rule_name = str(
+        payload.get("rule_name")
+        or row.get("search_name")
+        or row.get("source")
+        or ""
+    )
+    if tenant_raw and connector_raw and rule_name.strip():
+        try:
+            tenant_id = tenant_raw if isinstance(tenant_raw, uuid.UUID) else uuid.UUID(str(tenant_raw))
+            connector_id = (
+                connector_raw if isinstance(connector_raw, uuid.UUID) else uuid.UUID(str(connector_raw))
+            )
+        except (TypeError, ValueError):
+            logger.warning(
+                "connector.splunk.build_llm_payload.invalid_scope tenant_id=%s connector_id=%s",
+                _safe_log_val(str(tenant_raw)),
+                _safe_log_val(str(connector_raw)),
+            )
+        else:
+            try:
+                from app.db import splunk_rule_context_repo as _repo
+                from app.db.engine import get_engine
+                from app.db.splunk_rule_context_repo import normalize_rule_key
+
+                rule_key = normalize_rule_key(rule_name)
+                if rule_key:
+                    engine = get_engine()
+                    async with engine.begin() as connection:
+                        contexts = await _repo.load_rule_contexts(
+                            connection,
+                            tenant_id=tenant_id,
+                            connector_id=connector_id,
+                            rule_names=[rule_key],
+                        )
+                    context = contexts.get(rule_key) if isinstance(contexts, dict) else None
+                    if isinstance(context, dict) and context:
+                        row["_rule_context"] = context
+            except Exception:  # noqa: BLE001 - payload build must fail soft
+                logger.warning(
+                    "connector.splunk.build_llm_payload.rule_context_failed tenant_id=%s connector_id=%s",
+                    _safe_log_val(str(tenant_id)),
+                    _safe_log_val(str(connector_id)),
+                )
+    return connector._build_llm_payload(row)
+
+
 @router.post("/connectors/{connector_id}/test")
 async def test_connector_connection(connector_id: str, payload: TestConnectionRequest):
     """Run a stateless ``test_connection()`` for the given connector.
@@ -548,12 +635,31 @@ async def scheduler_poll_now(connector_id: uuid.UUID, request: Request) -> dict[
     import asyncio
 
     scheduler = getattr(request.app.state, "scheduler", None)
+    in_flight = getattr(request.app.state, "poll_in_flight", None)
+    if in_flight is None:
+        in_flight = set()
+        request.app.state.poll_in_flight = in_flight
+
+    connector_key = str(connector_id)
+    if connector_key in in_flight:
+        return {
+            "ok": True,
+            "connector_id": connector_key,
+            "status": "already_running",
+        }
+
+    in_flight.add(connector_key)
 
     async def _run(poller: Any) -> None:
         try:
-            await poller._poll_one(connector_id=connector_id)
+            await poller._poll_one(
+                connector_id=connector_id,
+                force_catalog_refresh=True,
+            )
         except Exception:
             logger.exception("scheduler.poll_now.failed", connector_id=str(connector_id))
+        finally:
+            in_flight.discard(connector_key)
 
     if scheduler is None:
         # Scheduler failed to start (e.g. transient DB / vault). Still allow a

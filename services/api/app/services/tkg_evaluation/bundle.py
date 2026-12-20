@@ -53,6 +53,7 @@ _FIELD_MAP: dict[str, str] = {
     **dict.fromkeys(("url", "uri", "http_url", "request_url"), "urls"),
     **dict.fromkeys(("file_hash", "md5", "sha1", "sha256", "process_hash", "hash"), "hashes"),
     **dict.fromkeys(("process_name", "parent_process_name", "image", "parent_process"), "processes"),
+    **dict.fromkeys(("process_guid", "process_guid_value", "processguid"), "process_guids"),
     **dict.fromkeys(("command_line", "process", "parent_process_exec", "process_exec"), "commands"),
 }
 
@@ -72,6 +73,7 @@ _ENTITY_TYPES: dict[str, str] = {
     "domain_name": "domains",
     "url": "urls",
     "process": "processes",
+    "process_guid": "process_guids",
     "file": "hashes",
 }
 
@@ -81,7 +83,7 @@ _TECHNIQUE_KEYS = ("mitre_attack", "mitre_technique_id", "technique_id", "techni
 _IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 _FQDN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{1,252}[A-Za-z0-9])?$")
 _BINARY_SUFFIX = re.compile(r"\.(exe|dll|sys|tmp|ps1|bat|zip|log|dat|bin|txt)$", re.IGNORECASE)
-_TOKENISH = re.compile(r"^[A-Za-z0-9@._:/\\-]{2,300}$")
+_TOKENISH = re.compile(r"^[A-Za-z0-9@._:/\\|-]{2,300}$")
 _TECHNIQUE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b")
 
 #: Keys never copied, even if the payload carries them.
@@ -300,8 +302,7 @@ def normalize_alert(row: Mapping[str, Any]) -> dict[str, Any]:
     if stage:
         item["funnel_stage"] = stage
     if stage == "deduplicated":
-        # Soft-dedup witness: still evidence the engine scores, but a reviewer
-        # (and the model) must see that it is not an independent observation.
+        # Hidden occurrence metadata: never independent evidence or TKG payload.
         item["deduplicated"] = True
         occurrences = row.get("occurrence_count")
         if isinstance(occurrences, int) and occurrences > 1:
@@ -311,7 +312,7 @@ def normalize_alert(row: Mapping[str, Any]) -> dict[str, Any]:
     encoded = json.dumps(item, default=str, ensure_ascii=False)
     if len(encoded) > MAX_ALERT_CHARS:
         # Trim the widest lists first; the time/title/rule stay intact.
-        for key in ("urls", "commands", "hashes", "processes", "domains", "ips", "hosts", "users"):
+        for key in ("urls", "commands", "hashes", "processes", "process_guids", "domains", "ips", "hosts", "users"):
             values = item.get(key) or []
             if isinstance(values, list) and len(values) > 4:
                 item[key] = values[:4]
@@ -382,9 +383,29 @@ def build_bundle(
 
     rows = list(alerts)
     if not rows:
-        return {"ok": False, "payload": None, "reason": R_NO_ALERTS, "stats": {"alerts": 0}}
+        return {"ok": False, "payload": None, "reason": R_NO_ALERTS, "stats": {"alerts": 0, "canonical": 0, "deduplicated": 0}}
 
-    normalized = [normalize_alert(row) for row in rows]
+    deduplicated_rows = [
+        row for row in rows
+        if str(row.get("funnel_stage") or "") == "deduplicated"
+        or row.get("canonical_alert_id") is not None
+    ]
+    canonical_rows = [row for row in rows if row not in deduplicated_rows]
+    deduplicated_count = len(deduplicated_rows)
+
+    if not canonical_rows:
+        return {
+            "ok": False,
+            "payload": None,
+            "reason": R_NO_ALERTS,
+            "stats": {
+                "alerts": 0,
+                "canonical": 0,
+                "deduplicated": deduplicated_count,
+            },
+        }
+
+    normalized = [normalize_alert(row) for row in canonical_rows]
     normalized.sort(key=lambda a: (a.get("time") or "", a["alert_id"]))
 
     without_payload = [
@@ -400,13 +421,12 @@ def build_bundle(
             "stats": {"alerts": len(normalized), "without_payload": len(without_payload)},
         }
 
-    # The cap protects the graph from a genuinely wide case, so it counts the
-    # *distinct* observations only. Soft-dedup witnesses are repeats of an alert
-    # already in the set: a campaign with three real alerts and several hundred
+    # The cap protects the graph from a genuinely wide case, so it counts canonical
+    # winner observations only. Hidden dedup occurrences are repeats of an alert
     # repeats is still a three-alert case, and refusing it would throw away the
     # verdict the three canonical alerts can earn.
-    canonical = [alert for alert in normalized if not alert.get("deduplicated")]
-    deduplicated = len(normalized) - len(canonical)
+    canonical = normalized
+    deduplicated = deduplicated_count
     if len(canonical) > max_alerts:
         return {
             "ok": False,
@@ -431,20 +451,20 @@ def build_bundle(
             "id": str(case.get("id")),
             "title": str(case.get("title") or "")[:300],
             "severity": case.get("severity"),
-            "alert_count": len(normalized),
+            "alert_count": len(canonical),
             "time_first": times[0] if times else None,
             "time_last": times[-1] if times else None,
         },
         "scope": dict(scope or {}),
-        "alerts": normalized,
+        "alerts": canonical,
     }
 
     size = len(json.dumps(payload, default=str, ensure_ascii=False))
     if size > max_chars:
-        # A campaign with hundreds of dedup witnesses is still one case: shrink
+        # A campaign with hundreds of hidden dedup occurrences is still one case: shrink
         # each alert to its authority fields before giving up on the payload.
         # Dropping the case would replace a real verdict with "too big".
-        payload["alerts"] = [_compact(alert) for alert in normalized]
+        payload["alerts"] = [_compact(alert) for alert in canonical]
         payload["trimmed"] = True
         size = len(json.dumps(payload, default=str, ensure_ascii=False))
     if size > max_chars:

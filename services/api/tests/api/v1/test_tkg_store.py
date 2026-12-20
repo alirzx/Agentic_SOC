@@ -1,7 +1,8 @@
-"""Evidence-union tests for the shared store.
+"""Winner-only evidence tests for the shared TKG store.
 
-A case's evidence is ``aisoc_cases.alert_ids`` ∪ ``alerts.case_id`` — the cached
-array is a fast path that drifts, and soft-dedup alerts live on ``case_id`` only.
+A case's evidence is canonical ``aisoc_cases.alert_ids`` ∪ canonical
+``alerts.case_id`` ownership. Deduplicated loser rows are hidden occurrences,
+not independent evidence.
 """
 
 from __future__ import annotations
@@ -53,7 +54,15 @@ class _DB:
         return _Result(self.rows)
 
 
-def _row(alert_id: str, *, case_id=None, stage="cased", dedup_into=None):
+def _row(
+    alert_id: str,
+    *,
+    case_id=None,
+    stage="cased",
+    dedup_into=None,
+    canonical_alert_id=None,
+    canonical_case_id=None,
+):
     """Stand-in for an asyncpg Record: attribute access plus ``_mapping``."""
 
     values = {
@@ -69,29 +78,27 @@ def _row(alert_id: str, *, case_id=None, stage="cased", dedup_into=None):
         "mitre_techniques": [],
         "llm_payload": None,
         "dedup_into": dedup_into,
+        "canonical_alert_id": canonical_alert_id,
+        "canonical_case_id": canonical_case_id,
     }
     record = SimpleNamespace(**values)
     record._mapping = values
     return record
 
 
-def test_union_keeps_owned_and_unowned_cached_alerts_only():
-    owned = _row("a", case_id=CASE, stage="deduplicated")
-    unowned_cached = _row("b", case_id=None)
+def test_union_keeps_only_canonical_winners():
+    loser = _row("a", case_id=CASE, stage="deduplicated")
+    canonical = _row("b", case_id=None)
     foreign = _row("c", case_id=OTHER)
-    db = _DB([owned, unowned_cached, foreign])
+    db = _DB([loser, canonical, foreign])
 
     rows = asyncio.run(load_alerts(db, uuid4(), CASE, ["b", "c"], set()))
 
-    assert [str(row["id"]) for row in rows] == ["a", "b"]
-    # Soft-dedup evidence is included, not filtered out.
-    assert rows[0]["funnel_stage"] == "deduplicated"
+    assert [str(row["id"]) for row in rows] == ["b"]
     assert any("case_id = :case_id" in sql for sql in db.statements)
 
 
-def test_dedup_losers_of_a_case_winner_are_evidence():
-    """The engine links only the winner; its losers are still campaign evidence."""
-
+def test_dedup_losers_are_hidden_not_evidence():
     db = _DB(
         [
             _row("a", case_id=CASE),
@@ -100,7 +107,33 @@ def test_dedup_losers_of_a_case_winner_are_evidence():
         ]
     )
     rows = asyncio.run(load_alerts(db, uuid4(), CASE, [], set()))
-    assert [str(row["id"]) for row in rows] == ["a", "loser"]
+    assert [str(row["id"]) for row in rows] == ["a"]
+
+
+def test_all_scope_includes_only_witnesses_of_case_canonical_roots():
+    db = _DB(
+        [
+            _row("canonical", case_id=CASE),
+            _row(
+                "same-case-witness",
+                case_id=None,
+                stage="deduplicated",
+                canonical_alert_id="canonical",
+                canonical_case_id=CASE,
+            ),
+            _row(
+                "foreign-witness",
+                case_id=None,
+                stage="deduplicated",
+                canonical_alert_id="foreign",
+                canonical_case_id=OTHER,
+            ),
+        ]
+    )
+
+    rows = asyncio.run(load_alerts(db, uuid4(), CASE, [], set(), delivery_scope="all"))
+
+    assert [str(row["id"]) for row in rows] == ["canonical", "same-case-witness"]
 
 
 def test_excluded_alerts_are_dropped():

@@ -18,6 +18,7 @@ The control surface is deliberately narrow:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -30,7 +31,7 @@ from app.services.tkg.projection import freeze
 from app.services.tkg_evaluation import constants as C
 from app.services.tkg_evaluation.client import TkgClient, TkgError, config_from_settings
 from app.services.tkg_evaluation.sender import RecordError, build_curated_record
-from app.services.tkg_evaluation.store import load_alerts, load_case, load_case_scope
+from app.services.tkg_evaluation.store import DeliveryScope, load_alerts, load_case, load_case_scope
 
 logger = logging.getLogger(__name__)
 
@@ -43,10 +44,11 @@ async def sync_missing_alerts(
     dry_run: bool = True,
     limit: int = 25,
     delay: float = 1.0,
+    delivery_scope: DeliveryScope = "canonical",
     client: TkgClient | None = None,
     settings_obj: Any | None = None,
 ) -> dict[str, Any]:
-    """Resolve each alert; push the ones the graph does not know about."""
+    """Resolve each selected alert; push the ones the graph does not know about."""
 
     started = datetime.now(UTC)
     cfg = config_from_settings(settings_obj) if client is not None else await workspace_config(db, tenant_id, settings_obj)
@@ -57,7 +59,14 @@ async def sync_missing_alerts(
         return {"ok": False, "reason": C.R_TKG_NOT_CONFIGURED, "dry_run": dry_run}
 
     excluded, _filters = await load_case_scope(db, case_id, tenant_id)
-    alerts = await load_alerts(db, tenant_id, case_id, [str(value) for value in case["alert_ids"]], set(excluded))
+    alerts = await load_alerts(
+        db,
+        tenant_id,
+        case_id,
+        [str(value) for value in case["alert_ids"]],
+        set(excluded),
+        delivery_scope=delivery_scope,
+    )
     alerts = alerts[: max(1, limit)]
 
     if cfg.binding:
@@ -80,31 +89,88 @@ async def sync_missing_alerts(
                         "receipt_id": str(current["receipt_id"]) if current["receipt_id"] else None}
                 if current["state"] == "bound":
                     known.append(item)
-                else:
+                    continue
+                if current["state"] in {"pending_materialization", "submitting"}:
                     already_queued.append(item)
-                continue
+                    continue
             try:
-                freeze(row, cfg.binding)
+                payload = freeze(row, cfg.binding)
             except RecordError as exc:
                 invalid.append({"alert_id":str(row["id"]), "error":exc.code})
                 continue
-            planned.append({"alert_id":str(row["id"])})
+            planned.append({"alert_id":str(row["id"]), "payload": payload})
         if not dry_run and not cfg.allow_send:
             return {"ok":False, "dry_run":False, "reason":"tkg_send_disabled"}
         if not dry_run:
-            await db.execute(text("""SELECT tkg_enqueue(a,b) FROM alerts a JOIN workspace_tkg_bindings b
-                ON (a.tenant_id,a.connector_id)=(b.tenant_id,b.connector_id)
-                WHERE a.tenant_id=:tenant AND b.enabled AND b.evaluation AND b.id=:binding
-                AND a.id = ANY(CAST(:ids AS uuid[]))"""),
-                {"tenant":tenant_id,"binding":cfg.binding.id,"ids":[UUID(r["alert_id"]) for r in planned]})
-            await db.commit()
-        return {"ok":True,"dry_run":dry_run,"would_send":planned if dry_run else [],
+            tkg = client or TkgClient(cfg)
+            sent: list[dict[str, Any]] = []
+            rejected: list[dict[str, Any]] = []
+            failed: list[dict[str, Any]] = []
+            try:
+                source_id, ingest_token = await tkg.ensure_source()
+                if planned:
+                    await db.execute(text("""SELECT tkg_enqueue_scoped(a,b,:delivery_scope)
+                        FROM alerts a JOIN workspace_tkg_bindings b
+                        ON (a.tenant_id,a.connector_id)=(b.tenant_id,b.connector_id)
+                        WHERE a.tenant_id=:tenant AND b.enabled AND b.evaluation AND b.id=:binding
+                        AND a.id = ANY(CAST(:ids AS uuid[]))"""),
+                        {"tenant":tenant_id,"binding":cfg.binding.id,
+                         "ids":[UUID(item["alert_id"]) for item in planned],
+                         "delivery_scope":delivery_scope})
+                    await db.flush()
+                for index, item in enumerate(planned):
+                    if index and delay > 0:
+                        await asyncio.sleep(delay)
+                    try:
+                        response = await tkg.ingest(
+                            source_id,
+                            ingest_token,
+                            json.loads(bytes(item["payload"])),
+                        )
+                    except TkgError as exc:
+                        target = rejected if exc.status == 422 else failed
+                        target.append({"alert_id": item["alert_id"], "error": exc.code})
+                        continue
+                    try:
+                        receipt_id = UUID(str(response.get("receipt_id")))
+                    except (TypeError, ValueError):
+                        failed.append({"alert_id": item["alert_id"], "error": "invalid_receipt"})
+                        continue
+                    await db.execute(text("""UPDATE tkg_alert_deliveries
+                       SET state='pending_materialization', receipt_id=:receipt_id,
+                           receipt_status=:receipt_status, receipt_delivery_state=:delivery_state,
+                           attempts=attempts+1, error_code=NULL, receipt_accepted_at=now(),
+                           updated_at=now()
+                     WHERE tenant_id=:tenant AND binding_id=:binding AND alert_row_id=:alert_id"""),
+                        {"receipt_id":receipt_id,"receipt_status":response.get("status"),
+                         "delivery_state":response.get("delivery_state"),"tenant":tenant_id,
+                         "binding":cfg.binding.id,"alert_id":UUID(item["alert_id"])})
+                    sent.append({
+                        "alert_id": item["alert_id"],
+                        "receipt_id": str(receipt_id),
+                        "status": response.get("status"),
+                    })
+                await db.commit()
+            finally:
+                if client is None:
+                    await tkg.aclose()
+            return {"ok":True,"dry_run":False,"delivery_scope":delivery_scope,
+                    "source_id": source_id if "source_id" in locals() else None,
+                    "sent":sent,"rejected":rejected,"failed":failed,
+                    "invalid":invalid,"allow_send":cfg.allow_send,
+                    "already_in_graph":known,"existing_deliveries":already_queued,
+                    "counts":{"sent":len(sent),"rejected":len(rejected),"failed":len(failed),
+                              "invalid":len(invalid),"already_in_graph":len(known),
+                              "existing_deliveries":len(already_queued)},
+                    "note":"Receipts mean the graph accepted the record; materialisation is asynchronous."}
+        return {"ok":True,"dry_run":True,"delivery_scope":delivery_scope,
+                "would_send":[{"alert_id": item["alert_id"]} for item in planned],
                 "invalid":invalid,"allow_send":cfg.allow_send,
-                "already_in_graph": known,
-                "existing_deliveries": already_queued,
+                "already_in_graph":known,
+                "existing_deliveries":already_queued,
                 "counts":{"eligible":len(planned),"invalid":len(invalid),"already_in_graph":len(known),
                           "existing_deliveries":len(already_queued)},
-                "detail": "Eligible deliveries are processed by the TKG sync worker."}
+                "detail":"Eligible deliveries can be sent to TKG."}
 
     own_client = client is None
     tkg = client or TkgClient(cfg)
@@ -138,6 +204,7 @@ async def sync_missing_alerts(
             return {
                 "ok": True,
                 "dry_run": True,
+                "delivery_scope": delivery_scope,
                 "would_send": [
                     {"alert_id": item["alert_id"], "notable_id": item["notable_id"], "warnings": item["warnings"]} for item in plan
                 ],
@@ -153,6 +220,7 @@ async def sync_missing_alerts(
                 "ok": False,
                 "reason": "tkg_send_disabled",
                 "detail": "Set AISOC_TKG_ALLOW_SEND=true to enable manual sends.",
+                "delivery_scope": delivery_scope,
                 "would_send": [{"alert_id": item["alert_id"], "notable_id": item["notable_id"]} for item in plan],
                 "already_in_graph": skipped,
                 "invalid": invalid,
@@ -195,6 +263,7 @@ async def sync_missing_alerts(
         return {
             "ok": True,
             "dry_run": False,
+            "delivery_scope": delivery_scope,
             "source_id": source_id,
             "sent": sent,
             "rejected": rejected,

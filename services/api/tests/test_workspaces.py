@@ -14,9 +14,20 @@ from app.api.v1.endpoints import auth as auth_module
 from app.api.v1.endpoints import workspaces as workspaces_module
 from app.api.v1.endpoints.connectors import get_connector, list_connectors
 from app.core.security import create_access_token, decode_token
+from app.models.tenant import WorkspaceMembership
 from app.services.workspaces import slugify_workspace_name
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
+
+
+def test_workspace_membership_has_database_timestamp_defaults() -> None:
+    created_at = WorkspaceMembership.__table__.c.created_at
+    updated_at = WorkspaceMembership.__table__.c.updated_at
+
+    assert created_at.nullable is False
+    assert created_at.server_default is not None
+    assert updated_at.nullable is False
+    assert updated_at.server_default is not None
 
 
 def test_slugify_workspace_name_is_stable_and_unique_suffix() -> None:
@@ -244,6 +255,90 @@ async def test_get_connector_cross_workspace_returns_404() -> None:
         await get_connector(connector_id=uuid.uuid4(), current_user=user, db=db)
     assert exc.value.status_code == 404
     _assert_bound_tenant(db.executed, ws1)
+
+
+@pytest.mark.asyncio
+async def test_get_current_user_uses_tenant_header_in_development() -> None:
+    from app.models.tenant import Tenant
+
+    hinted = uuid.uuid4()
+    tenant_row = MagicMock(spec=Tenant)
+    tenant_row.id = hinted
+    tenant_row.is_active = True
+
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = tenant_row
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=result)
+
+    with patch.object(deps_module, "is_dev_mode", return_value=True):
+        current = await deps_module.get_current_user(
+            credentials=None,
+            db=db,
+            x_tenant_id=str(hinted),
+        )
+
+    assert current.tenant_id == hinted
+    assert current.explicit_workspace is True
+
+
+@pytest.mark.asyncio
+async def test_internal_correlation_token_resolves_tenant_header() -> None:
+    hinted = uuid.uuid4()
+    tenant_row = MagicMock()
+    tenant_row.id = hinted
+
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = tenant_row
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=result)
+    creds = HTTPAuthorizationCredentials(
+        scheme="Bearer",
+        credentials="internal-correlation-secret",
+    )
+
+    with patch.object(deps_module.settings, "AISOC_INTERNAL_TOKEN", "internal-correlation-secret"):
+        current = await deps_module.get_current_user(
+            credentials=creds,
+            db=db,
+            x_tenant_id=str(hinted),
+        )
+
+    assert current.tenant_id == hinted
+    assert current.role == "api_service"
+    assert "cases:write:correlation" in (current.scopes or [])
+
+
+@pytest.mark.asyncio
+async def test_get_current_user_rejects_unresolved_tenant_header_in_development() -> None:
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = None
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=result)
+
+    with patch.object(deps_module, "is_dev_mode", return_value=True):
+        current = await deps_module.get_current_user(
+            credentials=None,
+            db=db,
+            x_tenant_id="11111111-1111-1111-1111-111111111111",
+        )
+
+    assert current.tenant_id == deps_module.DEMO_TENANT_ID
+
+
+@pytest.mark.asyncio
+async def test_get_current_user_rejects_tenant_header_in_production() -> None:
+    db = AsyncMock()
+
+    with patch.object(deps_module, "is_dev_mode", return_value=False):
+        with pytest.raises(HTTPException) as exc:
+            await deps_module.get_current_user(
+                credentials=None,
+                db=db,
+                x_tenant_id="153d548e-0a21-4c69-94ae-561817e2ec63",
+            )
+
+    assert exc.value.status_code == 401
 
 
 @pytest.mark.asyncio

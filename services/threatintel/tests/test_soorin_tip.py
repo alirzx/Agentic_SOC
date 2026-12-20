@@ -152,4 +152,3 @@ async def test_iter_indicators_pages_full_24h_window(monkeypatch):
     assert stats["pages"] >= 3
     assert stats["window_hours"] == 24
     assert len(iocs) == 200
-

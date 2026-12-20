@@ -94,6 +94,7 @@ function makeView(overrides: Record<string, unknown> = {}) {
 
 describe('SavedViewsBar', () => {
   beforeEach(() => {
+    window.sessionStorage.clear();
     swrCalls.clear();
     swrErrors.clear();
     listMock.mockReset();
@@ -239,6 +240,83 @@ describe('SavedViewsBar', () => {
       );
     });
     expect(toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it('deactivates an applied view when its chip is clicked again', async () => {
+    const presetFilters = { status: 'closed', q: 'apt' };
+    seedViews('alerts', [
+      makeView({ id: 'v-1', name: 'My queue', filters: presetFilters }),
+    ]);
+    const onApply = vi.fn();
+    const user = userEvent.setup();
+
+    render(
+      <SavedViewsBar<TestFilters>
+        viewType="alerts"
+        filters={{ status: 'open' }}
+        onApply={onApply}
+      />,
+    );
+
+    await user.click(screen.getByTestId('saved-view-chip-v-1'));
+    await user.click(screen.getByTestId('saved-view-chip-v-1'));
+
+    expect(onApply).toHaveBeenLastCalledWith({});
+    expect(screen.getByTestId('saved-view-chip-v-1')).not.toHaveClass('bg-brand-600');
+  });
+
+  it('restores an applied view and active styling after remount', async () => {
+    const presetFilters = { status: 'closed', q: 'apt' };
+    seedViews('alerts', [
+      makeView({ id: 'v-1', name: 'My queue', filters: presetFilters }),
+    ]);
+    const onApply = vi.fn();
+    const user = userEvent.setup();
+
+    const first = render(
+      <SavedViewsBar<TestFilters>
+        viewType="alerts"
+        filters={{ status: 'open' }}
+        onApply={onApply}
+      />,
+    );
+    await user.click(screen.getByTestId('saved-view-chip-v-1'));
+    first.unmount();
+
+    render(
+      <SavedViewsBar<TestFilters>
+        viewType="alerts"
+        filters={presetFilters}
+        onApply={onApply}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(onApply).toHaveBeenCalledWith(presetFilters);
+      expect(screen.getByTestId('saved-view-chip-v-1')).toHaveClass('bg-brand-600');
+    });
+  });
+
+  it('offers Clear applied view in the active view menu', async () => {
+    seedViews('alerts', [
+      makeView({ id: 'v-1', name: 'My queue', filters: { status: 'closed' } }),
+    ]);
+    const onApply = vi.fn();
+    const user = userEvent.setup();
+
+    render(
+      <SavedViewsBar<TestFilters>
+        viewType="alerts"
+        filters={{ status: 'open' }}
+        onApply={onApply}
+      />,
+    );
+
+    await user.click(screen.getByTestId('saved-view-chip-v-1'));
+    await user.click(screen.getByTestId('saved-view-menu-v-1'));
+    await user.click(screen.getByRole('menuitem', { name: 'Clear applied view' }));
+
+    expect(onApply).toHaveBeenLastCalledWith({});
   });
 
   it('emits onApply with the preset filters when a chip is clicked', async () => {

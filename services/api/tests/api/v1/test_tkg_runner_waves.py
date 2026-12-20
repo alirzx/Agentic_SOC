@@ -176,6 +176,23 @@ async def _none():
     return None
 
 
+def test_empty_graph_allows_send_when_opted_in() -> None:
+    readiness = {
+        "ready": False,
+        "counts": {"nodes": 0, "edges": 0},
+        "checks": [{"id": "graph", "ok": False, "detail": "0 entities / 0 facts"}],
+    }
+    cfg = SimpleNamespace(allow_send=True)
+
+    assert runner._empty_graph_allows_send(readiness, cfg, send_missing=True)
+    assert not runner._empty_graph_allows_send(readiness, cfg, send_missing=False)
+    assert not runner._empty_graph_allows_send(
+        {"ready": False, "counts": {}, "error": "tkg_unreachable", "checks": []},
+        cfg,
+        send_missing=True,
+    )
+
+
 class _WritingClient(_Client):
     """A client that records the records a run pushes into the graph."""
 

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, status
@@ -58,16 +58,18 @@ class TkgHealthResponse(BaseModel):
 
 
 class TkgSyncRequest(BaseModel):
-    """Manual push of the case's missing alerts. ``dry_run`` defaults to true."""
+    """Manual push of the case's missing alerts. Canonical winners are the default."""
 
     dry_run: bool = True
-    limit: int = Field(25, ge=1, le=100)
+    delivery_scope: Literal["canonical", "all"] = "canonical"
+    limit: int = Field(25, ge=1, le=2000)
     delay_s: float | None = Field(None, ge=0, le=30)
 
 
 class TkgSyncResponse(BaseModel):
     ok: bool
     dry_run: bool = True
+    delivery_scope: Literal["canonical", "all"] = "canonical"
     reason: str | None = None
     detail: str | None = None
     source_id: str | None = None
@@ -162,13 +164,14 @@ async def tkg_health(user: AuthUser, db: DBSession) -> TkgHealthResponse:
     _ensure_enabled(user)
     cfg = await workspace_config(db, user.tenant_id, settings)
     if not cfg.configured:
+        reason = cfg.unavailable_reason or "tkg_not_configured"
         return TkgHealthResponse(
             enabled=True,
             configured=False,
             ready=False,
-            checks=[TkgCheck(id="config", ok=False, detail="TKG credentials are not configured")],
+            checks=[TkgCheck(id="config", ok=False, detail=reason)],
             kb_id=None,
-            error="tkg_not_configured",
+            error=reason,
             allow_send=False,
         )
 
@@ -452,6 +455,7 @@ async def sync_case_alerts_to_tkg(
             dry_run=body.dry_run,
             limit=body.limit,
             delay=body.delay_s if body.delay_s is not None else settings.AISOC_TKG_SEND_DELAY_S,
+            delivery_scope=body.delivery_scope,
             settings_obj=settings,
         )
     except LookupError as exc:

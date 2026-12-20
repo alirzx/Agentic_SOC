@@ -3,6 +3,23 @@
 Excludes mutable fields (severity, disposition). Different hosts/users stay
 separate. Missing entities use typed sentinels so unknowns do not collapse
 across unrelated alerts of the same rule.
+
+HARD CONTRACT — do not break the dedupe key (see
+``docs/plans/REPORT-20261220-alerts-grouping-dedupe-fa.md``):
+
+* Row-level mutable/lifecycle fields (``status``, ``funnel_stage``,
+  ``correlation_decision_reason``, ``disposition``, ``severity``, ``case_id``,
+  timestamps, AI/assignment fields, ...) MUST NOT enter ``alert_logical_key``
+  or ``_outcome_discriminator``. They live in ``_MUTABLE_ROW_FIELDS`` and are
+  stripped before outcome extraction. Triage status is merged on the winner by
+  ``exact_dedupe.merged_alert_status`` instead.
+* Outcome discrimination must see ONLY event content. Real event outcome
+  fields (HTTP status, ``action``, ``granted_access``, ...) must still split
+  observations; see ``services/api/tests/test_dedup_three_layer.py``.
+* Risk-Based Alerting stores ``risk_object`` / ``risk_object_type`` at the top
+  level of ``llm_payload``; ``extract_identity_entities`` must keep reading
+  them, otherwise risk alerts degrade to ``entity:unknown:<alert_id>`` and
+  never group.
 """
 
 from __future__ import annotations
@@ -12,13 +29,71 @@ import json
 import re
 from typing import Any
 
-ALERT_IDENTITY_VERSION = "alert:v1"
+from app._vendor.correlation_core import is_ambient_account
+from app._vendor.outcome_identity import extract_outcome_discriminator
+
+ALERT_IDENTITY_VERSION = "alert:v2"
 
 _IPV4_RE = re.compile(
     r"^(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)$"
 )
 _HASH_RE = re.compile(r"^[a-fA-F0-9]{32}$|^[a-fA-F0-9]{40}$|^[a-fA-F0-9]{64}$")
 _SID_RE = re.compile(r"^S-1-\d+(-\d+)+$", re.IGNORECASE)
+_GUID_RE = re.compile(
+    r"^\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?$",
+    re.IGNORECASE,
+)
+# Top-level fields on the alerts row that change over an alert's lifetime and
+# are not part of its event content. Outcome extraction must not see them,
+# otherwise triage state splits duplicates.
+#
+# DO NOT REMOVE OR SHRINK THIS SET WITHOUT EXPLICIT OWNER APPROVAL. Live bug
+# fixed here (Ngrok Reverse Proxy): two rows with the same host/time/reply_code
+# differed only by status=new vs in_progress, which produced outcome
+# ``new|status:0`` vs ``in_progress|status:0`` and two dedupe keys.
+#
+# Rule: anything an analyst or workflow can change after ingest belongs here.
+# Event content fields (e.g. ``alert_fields.status_code``, ``action``,
+# ``granted_access``) must remain visible so material differences still split.
+# Guard tests: ``test_mutable_row_state_does_not_split_identity``,
+# ``test_mutable_row_state_keeps_material_outcome_split``,
+# ``test_event_status_code_still_splits_identity`` in
+# ``services/api/tests/test_dedup_three_layer.py``.
+# See docs/plans/REPORT-20261220-alerts-grouping-dedupe-fa.md.
+_MUTABLE_ROW_FIELDS = frozenset(
+    {
+        "id",
+        "tenant_id",
+        "title",
+        "severity",
+        "disposition",
+        "status",
+        "funnel_stage",
+        "correlation_decision_reason",
+        "case_id",
+        "canonical_alert_id",
+        "dedup_hash",
+        "alert_dedup_key",
+        "occurrence_count",
+        "created_at",
+        "updated_at",
+        "event_time",
+        "first_seen",
+        "last_seen",
+        "snoozed_until",
+        "snoozed_by_id",
+        "assigned_to_id",
+        "ai_summary",
+        "ai_recommendations",
+        "confidence",
+        "confidence_label",
+        "confidence_rationale",
+        "priority",
+        "category",
+        "resolved_by_type",
+        "source_event_ids",
+    }
+)
 _NONE = {"", "none", "null", "n/a", "-", "—", "unknown"}
 
 
@@ -45,8 +120,13 @@ def _norm_host(value: Any) -> str:
     text = _norm_text(value)
     if not text:
         return ""
-    # Do not treat IPs as hosts here — callers split roles.
+    # Do not treat IPs or GUIDs as hosts here — callers split roles.
+    # GUID rejection is intentional: Okta "Multiple Users" notables put a
+    # correlation UUID in ``dest``; treating it as a host made the identity
+    # meaningless. See REPORT-20261220-alerts-grouping-dedupe-fa.md.
     if _IPV4_RE.match(text) or (":" in text and text.count(":") >= 2):
+        return ""
+    if _GUID_RE.match(text):
         return ""
     return text.lower().rstrip(".")
 
@@ -73,6 +153,45 @@ def _first_list(values: Any) -> list[Any]:
     if isinstance(values, list):
         return values
     return [values]
+
+
+def _iter_scalars(value: Any):
+    """Flatten multi-value alert fields (e.g. Okta user/src arrays).
+
+    Identity must see EVERY value of an array field, not only the first item:
+    Okta notables emit ``user`` / ``src`` / ``Country`` as lists, and dropping
+    the remaining values loses users from the key and the context line. Keep
+    this flattening when adding new entity fields.
+    """
+    if isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield from _iter_scalars(item)
+    elif isinstance(value, dict):
+        return
+    elif value is not None:
+        yield value
+
+
+def _field_value(row: dict[str, Any], af: dict[str, Any], key: str) -> Any:
+    value = row.get(key)
+    if value in (None, "", []):
+        value = af.get(key)
+    return value
+
+
+def _outcome_discriminator(row: dict[str, Any]) -> str:
+    """Return a stable outcome discriminator for exact-dedup identity.
+
+    Only event content contributes; mutable triage/row state is stripped so
+    the same observation keeps the same key before and after status changes
+    (bug fixed: status=new vs in_progress changed the key).
+
+    Never pass ``row`` directly to ``extract_outcome_discriminator`` — the
+    stripping below is what keeps ``alerts.status`` and other lifecycle
+    columns out of the key. Only event-content outcome fields may split.
+    """
+    content = {k: v for k, v in row.items() if k not in _MUTABLE_ROW_FIELDS}
+    return extract_outcome_discriminator(content)
 
 
 def _from_alert_fields(row: dict[str, Any]) -> dict[str, Any]:
@@ -104,8 +223,25 @@ def extract_identity_entities(row: dict[str, Any]) -> dict[str, list[str]]:
         if value and value not in bucket:
             bucket.append(value)
 
-    for key in ("hostname", "host", "dvc", "Computer", "computer", "dest_host", "endpoint"):
-        add(hosts, _norm_host(row.get(key) or af.get(key)))
+    for key in (
+        "hostname",
+        "host",
+        "dvc",
+        "Computer",
+        "computer",
+        "dest_host",
+        "dst_host",
+        "source_host",
+        "src_host",
+        "source",
+        "src",
+        "destination_host",
+        "dest",
+        "dst",
+        "endpoint",
+    ):
+        for value in _iter_scalars(_field_value(row, af, key)):
+            add(hosts, _norm_host(value))
     # extracted_host is a separate alias — keep out of primary host identity unless alone
     for item in _first_list(row.get("affected_hosts")):
         if isinstance(item, dict):
@@ -113,8 +249,42 @@ def extract_identity_entities(row: dict[str, Any]) -> dict[str, list[str]]:
         else:
             add(hosts, _norm_host(item))
 
+    # Risk-Based Alerting stores the entity at llm_payload top level, not in
+    # alert_fields. Without it every risk alert degrades to entity:unknown:<id>
+    # and each row gets a different key (bug fixed: "Risk - 24 Hour Risk
+    # Threshold Exceeded" rows on win-dc-892 stayed separate).
+    #
+    # Keep reading top-level ``llm_payload.risk_object`` / ``risk_object_type``
+    # (then ``entity``/``entity_type`` and alert_fields fallbacks).
+    # Guard tests: ``test_risk_alert_uses_top_level_risk_object_for_identity``,
+    # ``test_guid_dest_is_not_host_and_list_fields_are_flattened``.
+    payload = (
+        row.get("llm_payload") if isinstance(row.get("llm_payload"), dict) else {}
+    )
+    risk_type = _norm_text(
+        row.get("risk_object_type")
+        or payload.get("risk_object_type")
+        or payload.get("entity_type")
+        or af.get("risk_object_type")
+        or af.get("entity_type")
+    ).lower()
+    risk_object = (
+        row.get("risk_object")
+        or payload.get("risk_object")
+        or payload.get("entity")
+        or af.get("risk_object")
+        or af.get("entity")
+    )
+    if risk_type in {"system", "host", "hostname"}:
+        for value in _iter_scalars(risk_object):
+            add(hosts, _norm_host(value))
+    elif risk_type in {"user", "account"}:
+        for value in _iter_scalars(risk_object):
+            add(users, _norm_user(value))
+
     for key in ("username", "user", "src_user", "user_id", "User", "account"):
-        add(users, _norm_user(row.get(key) or af.get(key)))
+        for value in _iter_scalars(_field_value(row, af, key)):
+            add(users, _norm_user(value))
     for item in _first_list(row.get("affected_users")):
         if isinstance(item, dict):
             add(users, _norm_user(item.get("value") or item.get("user")))
@@ -122,9 +292,11 @@ def extract_identity_entities(row: dict[str, Any]) -> dict[str, list[str]]:
             add(users, _norm_user(item))
 
     for key in ("src_ip", "src", "source_ip", "client_ip"):
-        add(src_ips, _norm_ip(row.get(key) or af.get(key)))
-    for key in ("dest_ip", "dst_ip", "destination_ip", "dst"):
-        add(dst_ips, _norm_ip(row.get(key) or af.get(key)))
+        for value in _iter_scalars(_field_value(row, af, key)):
+            add(src_ips, _norm_ip(value))
+    for key in ("dest_ip", "dst_ip", "destination_ip", "dest", "dst"):
+        for value in _iter_scalars(_field_value(row, af, key)):
+            add(dst_ips, _norm_ip(value))
     for item in _first_list(row.get("affected_ips")):
         if isinstance(item, dict):
             add(src_ips, _norm_ip(item.get("value") or item.get("ip")))
@@ -132,7 +304,8 @@ def extract_identity_entities(row: dict[str, Any]) -> dict[str, list[str]]:
             add(src_ips, _norm_ip(item))
 
     for key in ("file_hash", "sha256", "sha1", "md5", "hash"):
-        add(hashes, _norm_hash(row.get(key) or af.get(key)))
+        for value in _iter_scalars(_field_value(row, af, key)):
+            add(hashes, _norm_hash(value))
     for ioc in _first_list(row.get("iocs")):
         if not isinstance(ioc, dict):
             continue
@@ -146,12 +319,14 @@ def extract_identity_entities(row: dict[str, Any]) -> dict[str, list[str]]:
             add(domains, _norm_host(val))
 
     for key in ("process_name", "process", "Image", "ParentImage"):
-        p = _norm_text(row.get(key) or af.get(key))
-        if p:
-            add(processes, p.lower())
+        for value in _iter_scalars(_field_value(row, af, key)):
+            p = _norm_text(value)
+            if p:
+                add(processes, p.lower())
 
     for key in ("domain", "query", "url_domain"):
-        add(domains, _norm_host(row.get(key) or af.get(key)))
+        for value in _iter_scalars(_field_value(row, af, key)):
+            add(domains, _norm_host(value))
 
     alias_host = _norm_host(af.get("extracted_host") or row.get("extracted_host"))
     alias_hosts: list[str] = []
@@ -183,12 +358,21 @@ def _rule_identity(row: dict[str, Any]) -> str:
     return f"name:{rule_name}" if rule_name else "name:"
 
 
-def _primary_entity_token(entities: dict[str, list[str]]) -> str:
-    """Stable primary entity for identity — prefer host, then user, then IPs, then hash."""
+def _primary_entity_token(
+    entities: dict[str, list[str]],
+    row: dict[str, Any] | None = None,
+) -> str:
+    """Stable primary entity for identity — prefer host, then strong user, then IP/hash."""
     if entities["hosts"]:
         return f"host:{entities['hosts'][0]}"
-    if entities["users"]:
-        return f"user:{entities['users'][0]}"
+
+    strong_users = [
+        value
+        for value in entities["users"]
+        if not is_ambient_account(value)
+    ]
+    if strong_users:
+        return f"user:{strong_users[0]}"
     if entities["dst_ips"]:
         return f"dst:{entities['dst_ips'][0]}"
     if entities["src_ips"]:
@@ -199,8 +383,9 @@ def _primary_entity_token(entities: dict[str, list[str]]) -> str:
         return f"domain:{entities['domains'][0]}"
     if entities["processes"]:
         return f"proc:{entities['processes'][0]}"
-    # Typed unknown — includes rule in outer key so different rules stay apart,
-    # but same-rule unknowns without entities still share a bucket (rare).
+    alert_id = str((row or {}).get("id") or "").strip().lower()
+    if alert_id:
+        return f"entity:unknown:{alert_id}"
     return "entity:unknown"
 
 
@@ -223,13 +408,14 @@ def alert_logical_key_parts(row: dict[str, Any]) -> dict[str, Any]:
         "rule": _rule_identity(row),
         "detection_type": detection_type,
         "security_domain": security_domain,
-        "primary_entity": _primary_entity_token(entities),
+        "primary_entity": _primary_entity_token(entities, row),
         # Secondary anchors reduce false merges when primary is sparse.
         "hosts": entities["hosts"][:5],
         "users": entities["users"][:5],
         "src_ips": entities["src_ips"][:5],
         "dst_ips": entities["dst_ips"][:5],
         "hashes": entities["hashes"][:3],
+        "outcome": _outcome_discriminator(row),
     }
 
 

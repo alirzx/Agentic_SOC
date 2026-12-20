@@ -160,8 +160,10 @@ export function setActiveTenantId(tenantId: string | null): void {
   }
 }
 
+type QueryParamValue = string | number | boolean | undefined | ReadonlyArray<string | number | boolean>;
+
 interface FetchOptions extends RequestInit {
-  params?: Record<string, string | number | boolean | undefined>;
+  params?: Record<string, QueryParamValue>;
   baseUrl?: string;
 }
 
@@ -184,7 +186,9 @@ export async function request<T>(path: string, options: FetchOptions = {}): Prom
   if (params) {
     const searchParams = new URLSearchParams();
     Object.entries(params).forEach(([key, value]) => {
-      if (value !== undefined && value !== null && value !== '') {
+      if (Array.isArray(value)) {
+        value.forEach((item) => searchParams.append(key, String(item)));
+      } else if (value !== undefined && value !== null && value !== '') {
         searchParams.set(key, String(value));
       }
     });
@@ -258,8 +262,17 @@ export async function request<T>(path: string, options: FetchOptions = {}): Prom
 
   if (!response.ok) {
     const errorText = await response.text().catch(() => '');
+    let detail = '';
+    try {
+      const parsed = JSON.parse(errorText) as { detail?: unknown };
+      if (typeof parsed.detail === 'string') detail = parsed.detail;
+      if (Array.isArray(parsed.detail)) detail = JSON.stringify(parsed.detail);
+    } catch {
+      detail = errorText.trim();
+    }
+    const suffix = detail ? ` — ${detail}` : '';
     throw new ApiError(
-      `API ${response.status} ${response.statusText} — ${path}`,
+      `API ${response.status} ${response.statusText} — ${path}${suffix}`,
       response.status,
       errorText,
     );
@@ -751,6 +764,40 @@ export type FunnelStage =
   | 'ready_for_jira'
   | 'jira_pushed';
 
+export interface AlertRowContext {
+  host?: string | null;
+  user?: string | null;
+  artifact?: string | null;
+  /** Source IP, app and country for identity/cloud alerts. */
+  src_ip?: string | null;
+  app?: string | null;
+  country?: string | null;
+  technique_id?: string | null;
+  technique_name?: string | null;
+  technique_names?: Record<string, string | null>;
+  techniques?: string[];
+  tactic?: string | null;
+  risk_object?: string | null;
+  risk_object_type?: string | null;
+  risk_score?: number | null;
+  rule_count?: number | null;
+}
+
+export interface AlertDupSummary {
+  count?: number;
+  distinct_processes?: number;
+  distinct_hashes?: number;
+  distinct_users?: number;
+  rare_count?: number;
+}
+
+export interface AlertAiVerdict {
+  disposition?: string | null;
+  confidence?: number | null;
+  confidence_label?: string | null;
+  one_line_reason?: string | null;
+}
+
 export interface Alert {
   id: string;
   title: string;
@@ -771,6 +818,8 @@ export interface Alert {
   llmPayload?: Record<string, unknown> | null;
   assignee?: string;
   caseId?: string;
+  caseTitle?: string | null;
+  caseNumber?: string | null;
   tags?: string[];
   createdAt: string;
   updatedAt: string;
@@ -785,6 +834,9 @@ export interface Alert {
   funnelStage?: FunnelStage;
   /** Connector type that produced this alert (e.g. 'splunk', 'crowdstrike'). */
   connectorType?: string | null;
+  /** Database rule/search name and human-readable llm_payload.rule title. */
+  ruleName?: string | null;
+  ruleTitle?: string | null;
   // ─── Investigation Rail envelope (W6) ─────────────────────────────────────
   //
   // The list endpoint never populates these — they're only present
@@ -803,6 +855,15 @@ export interface Alert {
     analyst?: string;
     approved_by?: string;
   } | null;
+  // ─── Alerts work-queue row additions (derived by the API) ────────────────
+  canonicalAlertId?: string | null;
+  occurrenceCount?: number;
+  context?: AlertRowContext | null;
+  dupSummary?: AlertDupSummary | null;
+  resolvedByType?: 'human' | 'ai' | 'system' | 'rule' | null;
+  aiVerdict?: AlertAiVerdict | null;
+  firstSeen?: string;
+  lastSeen?: string;
 }
 
 /**
@@ -971,7 +1032,11 @@ function normalizeAlert(raw: unknown): Alert {
       (r.llmPayload as Record<string, unknown> | null | undefined),
     assignee: pickStr('assignee', 'assignee'),
     connectorType: pickStr('connector_type', 'connectorType') ?? null,
+    ruleName: pickStr('rule_name', 'ruleName') ?? null,
+    ruleTitle: pickStr('rule_title', 'ruleTitle') ?? null,
     caseId: pickStr('case_id', 'caseId'),
+    caseTitle: pickStr('case_title', 'caseTitle') ?? null,
+    caseNumber: pickStr('case_number', 'caseNumber') ?? null,
     funnelStage: (pickStr('funnel_stage', 'funnelStage') as FunnelStage | undefined) ?? 'ingested',
     tags,
     createdAt:
@@ -1015,7 +1080,43 @@ function normalizeAlert(raw: unknown): Alert {
         approved_by: typeof h.approved_by === 'string' ? h.approved_by : '',
       };
     })(),
+    canonicalAlertId: pickStr('canonical_alert_id', 'canonicalAlertId') ?? null,
+    occurrenceCount: pickNum('occurrence_count', 'occurrenceCount') ?? 1,
+    context: (() => {
+      const v = r['context'];
+      return v && typeof v === 'object' ? (v as AlertRowContext) : null;
+    })(),
+    dupSummary: (() => {
+      const v = r['dup_summary'] ?? r['dupSummary'];
+      return v && typeof v === 'object' ? (v as AlertDupSummary) : null;
+    })(),
+    resolvedByType: (() => {
+      const v = r['resolved_by_type'] ?? r['resolvedByType'];
+      return typeof v === 'string' ? (v as Alert['resolvedByType']) : null;
+    })(),
+    aiVerdict: (() => {
+      const v = r['ai_verdict'] ?? r['aiVerdict'];
+      return v && typeof v === 'object' ? (v as AlertAiVerdict) : null;
+    })(),
+    firstSeen: pickStr('first_seen', 'firstSeen'),
+    lastSeen: pickStr('last_seen', 'lastSeen'),
   };
+}
+
+export interface AlertFacet {
+  value: string;
+  label: string;
+  count: number;
+  triage_waiting?: number;
+  true_positive?: number;
+  false_positive?: number;
+  benign?: number;
+  escalate?: number;
+}
+
+export interface AlertFacets {
+  ruleNames: AlertFacet[];
+  connectors: AlertFacet[];
 }
 
 export interface AlertsResponse {
@@ -1023,6 +1124,7 @@ export interface AlertsResponse {
   total: number;
   page: number;
   pageSize: number;
+  facets?: AlertFacets;
 }
 
 export interface AlertFilters {
@@ -1038,6 +1140,60 @@ export interface AlertFilters {
   tenantId?: string;
   funnel_stage?: FunnelStage | string;
   disposition?: string;
+  case_state?: 'uncased';
+  rule_names?: string[];
+  connector_ids?: string[];
+  include_facets?: boolean;
+  // ─── Work-queue filters (Alerts page redesign) ───────────────────────────
+  stage?: string[];
+  statuses?: string[];
+  severities?: string[];
+  case?: string;
+  duplicates?: 'hide' | 'only' | 'has';
+  group?: string;
+  dispositions?: string[];
+  confidence?: string[];
+  resolved_by?: string[];
+  rule?: string[];
+  mitre_technique?: string[];
+  mitre_tactic?: string[];
+  host?: string;
+  user?: string;
+  tag?: string[];
+  assigned_to?: string;
+  signal?: 'only' | 'exclude';
+  sort?: 'priority' | 'time' | 'severity';
+}
+
+export interface AlertFacetItem {
+  value: string;
+  label: string;
+  count: number;
+}
+
+export interface AlertFilterFacets {
+  total: number;
+  stage: AlertFacetItem[];
+  status: AlertFacetItem[];
+  severity: AlertFacetItem[];
+  disposition: AlertFacetItem[];
+  confidence: AlertFacetItem[];
+  resolved_by: AlertFacetItem[];
+  rules: AlertFacetItem[];
+  tactics: AlertFacetItem[];
+  techniques: AlertFacetItem[];
+  hosts: AlertFacetItem[];
+  users: AlertFacetItem[];
+  cases: AlertFacetItem[];
+  case: { none?: number; in?: number };
+  duplicates: { hide?: number; only?: number; has?: number };
+  signal?: { only?: number; exclude?: number };
+}
+
+export interface AlertViewCounts {
+  views: Record<string, number>;
+  cards: Record<string, number>;
+  summary: Record<string, number>;
 }
 
 export interface FunnelBoardStage {
@@ -1170,18 +1326,38 @@ export const alertsApi = {
       page?: number;
       page_size?: number;
       pageSize?: number;
+      facets?: {
+        rule_names?: unknown[];
+        ruleNames?: unknown[];
+        connectors?: unknown[];
+      };
     }>('/api/v1/alerts', {
       // The API reads `page_size` (snake_case); `pageSize` alone was ignored.
       params: {
         ...filters,
         ...(filters.pageSize ? { page_size: filters.pageSize } : {}),
-      } as Record<string, string | number>,
+      },
     });
     const rows = Array.isArray(raw.alerts)
       ? raw.alerts
       : Array.isArray(raw.items)
         ? raw.items
         : [];
+    const normalizeFacet = (value: unknown): AlertFacet | null => {
+      if (!value || typeof value !== 'object') return null;
+      const facet = value as Record<string, unknown>;
+      return {
+        value: String(facet.value ?? ''),
+        label: String(facet.label ?? facet.value ?? ''),
+        count: Number(facet.count ?? 0),
+        triage_waiting: Number(facet.triage_waiting ?? facet.triageWaiting ?? 0),
+        true_positive: Number(facet.true_positive ?? facet.truePositive ?? 0),
+        false_positive: Number(facet.false_positive ?? facet.falsePositive ?? 0),
+        benign: Number(facet.benign ?? 0),
+        escalate: Number(facet.escalate ?? 0),
+      };
+    };
+    const rawRuleFacets = raw.facets?.rule_names ?? raw.facets?.ruleNames;
     return {
       alerts: rows.map(normalizeAlert),
       total: typeof raw.total === 'number' ? raw.total : 0,
@@ -1192,8 +1368,33 @@ export const alertsApi = {
           : typeof raw.page_size === 'number'
             ? raw.page_size
             : 50,
+      facets: raw.facets
+        ? {
+            ruleNames: Array.isArray(rawRuleFacets)
+              ? rawRuleFacets.map(normalizeFacet).filter((facet): facet is AlertFacet => facet !== null)
+              : [],
+            connectors: Array.isArray(raw.facets.connectors)
+              ? raw.facets.connectors.map(normalizeFacet).filter((facet): facet is AlertFacet => facet !== null)
+              : [],
+          }
+        : undefined,
     } satisfies AlertsResponse;
   },
+
+  facets: (filters: AlertFilters = {}) => {
+    const { page: _page, pageSize: _pageSize, include_facets: _facets, ...rest } = filters;
+    return request<AlertFilterFacets>('/api/v1/alerts/facets', {
+      params: { ...rest },
+    });
+  },
+
+  viewCounts: () => request<AlertViewCounts>('/api/v1/alerts/views/counts'),
+
+  reopen: (id: string, reason?: string) =>
+    request<unknown>(`/api/v1/alerts/${id}/reopen`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason ?? null }),
+    }).then(normalizeAlert),
 
   get: async (id: string, resolve?: { title?: string; host?: string }) => {
     try {
@@ -1905,6 +2106,7 @@ export type CaseCreationMethod =
   | 'graph_correlation_manual'
   | 'agentic_funnel'
   | 'manual'
+  | 'manual_split'
   | 'system';
 
 export const CASE_CREATION_METHODS: readonly CaseCreationMethod[] = [
@@ -1912,8 +2114,40 @@ export const CASE_CREATION_METHODS: readonly CaseCreationMethod[] = [
   'graph_correlation_manual',
   'agentic_funnel',
   'manual',
+  'manual_split',
   'system',
 ];
+
+export interface CaseEntityDnsProvenance {
+  observation_key: string;
+  first_seen?: string | null;
+  last_seen?: string | null;
+  search_windows: Array<{
+    window_id?: string;
+    earliest?: string | null;
+    latest?: string | null;
+    search_time?: string | null;
+    source?: string;
+    rule_name?: string | null;
+    quality?: string | null;
+    specificity?: string | null;
+    alert_ids?: string[];
+  }>;
+}
+
+export interface CaseEntityRollup {
+  entityType: string;
+  normalizedValue: string;
+  displayValue: string;
+  alertCount: number;
+  observationCount: number;
+  firstSeen?: string;
+  lastSeen?: string;
+  source: string;
+  alertIds: string[];
+  observationKeys: string[];
+  dnsProvenance: CaseEntityDnsProvenance[];
+}
 
 export interface Case {
   id: string;
@@ -1933,14 +2167,23 @@ export interface Case {
   alertIds?: string[];
   /** Cached count from the backend so the UI doesn't have to re-aggregate. */
   alertCount?: number;
+  /** Raw event occurrences represented by the canonical member winners. */
+  occurrenceCount?: number;
   /** Rule name → count of occurrences in member alerts. */
   rules?: Record<string, number>;
+  /** Typed entity rollup projected from Case-scoped Observation membership. */
+  entityRollup?: CaseEntityRollup[];
   tags?: string[];
   mitre?: string[];
   resolution?: string;
   createdBy?: string;
   /** Origin of the case — see {@link CaseCreationMethod}. */
   creationMethod?: CaseCreationMethod;
+  mergeState?: 'active' | 'merged';
+  mergedIntoCaseId?: string;
+  mergedAt?: string;
+  mergedBy?: string;
+  splitFromCaseId?: string;
   createdAt: string;
   updatedAt: string;
   closedAt?: string;
@@ -1974,9 +2217,20 @@ const UI_TO_BACKEND_STATUS: Record<CaseStatus, string> = {
   closed: 'closed',
 };
 
+export function caseStatusToBackend(status: CaseStatus): string {
+  return UI_TO_BACKEND_STATUS[status] ?? status;
+}
+
 function toUiStatus(raw: unknown): CaseStatus {
   if (typeof raw !== 'string') return 'open';
   return BACKEND_TO_UI_STATUS[raw] ?? 'open';
+}
+
+export interface CasesTotalsResponse {
+  statusTotals: Record<string, number>;
+  alertTotal: number;
+  ruleTotal: number;
+  triagePendingAlertTotal: number;
 }
 
 export interface CasesResponse {
@@ -1986,6 +2240,10 @@ export interface CasesResponse {
   pageSize: number;
   /** Backend status → count (tenant-scoped). Optional for mock/legacy. */
   statusTotals?: Record<string, number>;
+  /** Canonical linked alerts across the filtered case set. */
+  alertTotal?: number;
+  /** Distinct rules represented by alerts across the filtered case set. */
+  ruleTotal?: number;
 }
 
 // ─── WS-D2 — Per-case auto-summary artifact ─────────────────────────────────
@@ -2114,6 +2372,8 @@ export interface CaseFilters {
   severity?: string;
   assignee?: string;
   search?: string;
+  entity_type?: string;
+  entity_value?: string;
   /**
    * Filter by case-creation origin (`aisoc_cases.creation_method`). Passed
    * straight through to `GET /api/v1/cases?creation_method=…`, which is backed
@@ -2122,6 +2382,11 @@ export interface CaseFilters {
   creation_method?: CaseCreationMethod | 'all';
   page?: number;
   pageSize?: number;
+  sort_field?: 'created_at' | 'updated_at';
+  sort_direction?: 'asc' | 'desc';
+  date_field?: 'created_at' | 'updated_at';
+  date_from?: string;
+  date_to?: string;
 }
 
 /**
@@ -2180,6 +2445,28 @@ function normalizeCase(raw: unknown): Case {
         ) as Record<string, number>)
       : undefined;
 
+  const entityRollup = Array.isArray(r.entity_rollup ?? r.entityRollup)
+    ? ((r.entity_rollup ?? r.entityRollup) as Array<Record<string, unknown>>).map((item) => ({
+        entityType: String(item.entity_type ?? item.entityType ?? 'key'),
+        normalizedValue: String(item.normalized_value ?? item.normalizedValue ?? ''),
+        displayValue: String(item.display_value ?? item.displayValue ?? item.normalized_value ?? ''),
+        alertCount: Number(item.alert_count ?? item.alertCount ?? 0),
+        observationCount: Number(item.observation_count ?? item.observationCount ?? 0),
+        firstSeen: (item.first_seen ?? item.firstSeen ?? undefined) as string | undefined,
+        lastSeen: (item.last_seen ?? item.lastSeen ?? undefined) as string | undefined,
+        source: String(item.source ?? 'correlation_observations'),
+        alertIds: Array.isArray(item.alert_ids ?? item.alertIds)
+          ? ((item.alert_ids ?? item.alertIds) as unknown[]).map(String)
+          : [],
+        observationKeys: Array.isArray(item.observation_keys ?? item.observationKeys)
+          ? ((item.observation_keys ?? item.observationKeys) as unknown[]).map(String)
+          : [],
+        dnsProvenance: Array.isArray(item.dns_provenance ?? item.dnsProvenance)
+          ? ((item.dns_provenance ?? item.dnsProvenance) as CaseEntityDnsProvenance[])
+          : [],
+      }))
+    : undefined;
+
   const createdAt =
     (r.created_at as string | undefined) ??
     (r.createdAt as string | undefined) ??
@@ -2212,10 +2499,37 @@ function normalizeCase(raw: unknown): Case {
       (r.alert_count as number | undefined) ??
       (r.alertCount as number | undefined) ??
       (alertIds ? alertIds.length : undefined),
+    occurrenceCount:
+      (r.occurrence_count as number | undefined) ??
+      (r.occurrenceCount as number | undefined) ??
+      undefined,
     creationMethod: toCreationMethod(r.creation_method ?? r.creationMethod),
+    mergeState:
+      r.merge_state === 'merged' || r.mergeState === 'merged'
+        ? 'merged'
+        : r.merge_state === 'active' || r.mergeState === 'active'
+          ? 'active'
+          : undefined,
+    mergedIntoCaseId:
+      (r.merged_into_case_id as string | null | undefined) ??
+      (r.mergedIntoCaseId as string | undefined) ??
+      undefined,
+    mergedAt:
+      (r.merged_at as string | null | undefined) ??
+      (r.mergedAt as string | undefined) ??
+      undefined,
+    mergedBy:
+      (r.merged_by as string | null | undefined) ??
+      (r.mergedBy as string | undefined) ??
+      undefined,
+    splitFromCaseId:
+      (r.split_from_case_id as string | null | undefined) ??
+      (r.splitFromCaseId as string | undefined) ??
+      undefined,
     tags,
     mitre,
     rules,
+    entityRollup,
     resolution: (r.resolution as string | undefined) ?? undefined,
     createdBy:
       (r.created_by as string | undefined) ?? (r.createdBy as string | undefined),
@@ -2277,6 +2591,8 @@ export function normalizeCasesResponse(raw: unknown, filters: CaseFilters = {}):
     page,
     pageSize: limit,
     statusTotals: statusRaw && typeof statusRaw === 'object' ? statusRaw : undefined,
+    alertTotal: Number(r.alert_total ?? r.alertTotal ?? 0),
+    ruleTotal: Number(r.rule_total ?? r.ruleTotal ?? 0),
   };
 }
 
@@ -2290,7 +2606,7 @@ export const casesApi = {
     const pageSize = filters.pageSize ?? 100;
     for (const [key, value] of Object.entries(filters)) {
       if (value === undefined || value === null || value === '') continue;
-      if (key === 'page' || key === 'pageSize' || key === 'search') continue;
+      if (key === 'page' || key === 'pageSize') continue;
       // `all` is the console's "no filter" sentinel, never a backend value.
       if (key === 'creation_method' && value === 'all') continue;
       if (key === 'status' && typeof value === 'string' && value !== 'all') {
@@ -2304,6 +2620,25 @@ export const casesApi = {
     params.offset = String(Math.max(0, (page - 1) * pageSize));
     const raw = await request<unknown>('/api/v1/cases', { params });
     return normalizeCasesResponse(raw, { ...filters, page, pageSize });
+  },
+
+  totals: async (filters: CaseFilters = {}) => {
+    const params: Record<string, string> = {};
+    if (filters.severity && filters.severity !== 'all') params.severity = String(filters.severity);
+    if (filters.creation_method && filters.creation_method !== 'all') params.creation_method = String(filters.creation_method);
+    if (filters.search) params.search = String(filters.search);
+    if (filters.date_field) params.date_field = filters.date_field;
+    if (filters.date_from) params.date_from = filters.date_from;
+    if (filters.date_to) params.date_to = filters.date_to;
+    const raw = await request<unknown>('/api/v1/cases/totals', { params });
+    const r = (raw ?? {}) as Record<string, unknown>;
+    const statusRaw = r.status_totals as Record<string, number> | undefined;
+    return {
+      statusTotals: statusRaw ?? {},
+      alertTotal: Number(r.alert_total ?? 0),
+      ruleTotal: Number(r.rule_total ?? 0),
+      triagePendingAlertTotal: Number(r.triage_pending_alert_total ?? 0),
+    } satisfies CasesTotalsResponse;
   },
 
   get: async (id: string) => {
@@ -2332,9 +2667,13 @@ export const casesApi = {
   },
 
   update: async (id: string, data: Partial<Case>) => {
+    const body: Record<string, unknown> = { ...data };
+    if (data.status !== undefined) {
+      body.status = caseStatusToBackend(data.status);
+    }
     const raw = await request<unknown>(`/api/v1/cases/${id}`, {
       method: 'PATCH',
-      body: JSON.stringify(data),
+      body: JSON.stringify(body),
     });
     return normalizeCase(raw);
   },
@@ -2628,6 +2967,122 @@ export const casesApi = {
   },
 };
 
+export interface CorrelationRebuildPreview {
+  job_id: string;
+  tenant_slug: string;
+  scope: 'all_cases' | 'engine_untouched_only';
+  analyst_touched_case_count: number;
+  engine_untouched_case_count: number;
+  human_constraint_count: number;
+  case_count: number;
+  alert_count: number;
+  eligible_alert_count: number;
+  deduplicated_alert_count: number;
+  suppressed_alert_count: number;
+  merged_case_count: number;
+  external_ref_count: number;
+  jira_pushed_alert_count: number;
+  comments_count: number;
+  tasks_count: number;
+  confirmation_phrase: string;
+  confirmation_token: string;
+  expires_at: string;
+  estimated_duration_seconds: number | null;
+  warnings: string[];
+}
+
+export interface CorrelationRebuildProgress {
+  job_id: string;
+  tenant_id: string;
+  state: string;
+  phase: string;
+  recovery_action: string | null;
+  worker_paused: boolean;
+  phase_index: number;
+  phase_count: number;
+  total_items: number;
+  processed_items: number;
+  progress_percent: number;
+  cased_items: number;
+  no_case_items: number;
+  deferred_items: number;
+  failed_items: number;
+  handed_off_items: number;
+  late_arrival_items: number;
+  cases_created: number;
+  cases_reused: number;
+  current_batch: number;
+  current_alert_id: string | null;
+  throughput_per_minute: number | null;
+  eta_seconds: number | null;
+  last_error: string | null;
+  updated_at: string;
+}
+
+export interface CorrelationRebuildHistoryItem {
+  job_id: string;
+  kind: string;
+  scope: 'all_cases' | 'engine_untouched_only' | string;
+  state: string;
+  phase: string;
+  recovery_action: string | null;
+  expected_case_count: number;
+  expected_alert_count: number;
+  eligible_alert_count: number;
+  archived_case_count: number;
+  deleted_case_count: number;
+  detached_alert_count: number;
+  total_items: number;
+  processed_items: number;
+  cased_items: number;
+  no_case_items: number;
+  deferred_items: number;
+  failed_items: number;
+  cases_created: number;
+  cases_reused: number;
+  progress_percent: number;
+  error: string | null;
+  cancel_requested: boolean;
+  created_at: string;
+  started_at: string | null;
+  rebuild_started_at: string | null;
+  completed_at: string | null;
+  updated_at: string;
+}
+
+export const correlationRebuildApi = {
+  preview: (scope: 'all_cases' | 'engine_untouched_only' = 'all_cases') =>
+    request<CorrelationRebuildPreview>('/api/v1/cases/correlation-rebuild/preview', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+    }),
+  execute: (body: {
+    job_id: string;
+    confirmation_token: string;
+    confirmation_phrase: string;
+    acknowledge_external_state: boolean;
+    acknowledge_analyst_work: boolean;
+  }) =>
+    request<{ job_id: string; state: string }>(
+      '/api/v1/cases/correlation-rebuild',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  active: () =>
+    request<CorrelationRebuildProgress | null>(
+      '/api/v1/cases/correlation-rebuild/active',
+    ),
+  history: (limit = 25) =>
+    request<CorrelationRebuildHistoryItem[]>(
+      '/api/v1/cases/correlation-rebuild/history',
+      { params: { limit: String(limit) } },
+    ),
+  cancel: (jobId: string) =>
+    request<{ state: string }>(
+      `/api/v1/cases/correlation-rebuild/${encodeURIComponent(jobId)}/cancel`,
+      { method: 'POST' },
+    ),
+};
+
 // ─── Investigation Ledger (persistent agent decision log) ───────────────────
 //
 // Backed by /v1/investigations endpoints. Every event the agent emits during
@@ -2896,6 +3351,29 @@ export interface PipelineStage {
   p95_latency_ms: number;
   error_rate: number;
   status: 'unknown' | 'green' | 'yellow' | 'red';
+  worker_status?: 'started' | 'healthy' | 'degraded' | 'stopped' | 'disabled' | string | null;
+  last_seen_at?: string | null;
+  last_success_at?: string | null;
+  last_error?: string | null;
+  stale_claim_count?: number;
+  runtime_config?: {
+    streaming_mode?: 'shadow' | 'enforce';
+    theta?: number;
+    attach_threshold?: number;
+    attach_min_evidence_groups?: number;
+    attach_ambiguity_margin?: number;
+    attach_age_tier_1_days?: number;
+    attach_age_tier_2_days?: number;
+    min_case_alerts?: number;
+    lookback_hours?: number;
+    max_alerts_per_cycle?: number;
+    active_case_max_candidates?: number;
+    active_case_max_anchors?: number;
+    reassessment_max_alerts_per_cycle?: number;
+    reassessment_max_historical_candidates?: number;
+    normalizer_version?: string;
+    neo4j_candidate_mode?: 'off' | 'shadow' | 'enforce';
+  };
 }
 
 export interface PipelineHealth {
@@ -3326,6 +3804,22 @@ export interface TestConnectorPayload {
  * lands in ``raw_events``. ``data_flowing`` is the server's own
  * answer to "is data live?" so every client agrees on the rule.
  */
+export interface SplunkRuleContext {
+  rule_key: string;
+  rule_name: string;
+  spl: string | null;
+  title_template: string | null;
+  description_template: string | null;
+  description: string | null;
+  is_enabled: boolean;
+  cron_schedule: string | null;
+  dispatch_earliest: string | null;
+  dispatch_latest: string | null;
+  macro_definitions: Array<Record<string, unknown>>;
+  refreshed_at: string;
+  updated_at: string;
+}
+
 export interface ConnectorLastEvent {
   connector_id: string;
   last_event_at: string | null;
@@ -3380,6 +3874,14 @@ export const connectorsApi = {
   /** Catalog of available connector types (one entry per registered class). */
   catalog: () =>
     request<ConnectorCatalogResponse>('/api/v1/connectors/catalog'),
+
+  splunkQueryDefault: (queryMode: 'pipeline' | 'simple' | 'auto') =>
+    request<{ query_mode: string; custom_search: string }>(
+      `/api/v1/connectors/splunk/query-default/${queryMode}`,
+    ),
+
+  splunkRules: (id: string) =>
+    request<SplunkRuleContext[]>(`/api/v1/connectors/${id}/splunk-rules`),
 
   get: async (id: string): Promise<Connector> => {
     const row = await request<BackendConnectorResponse>(

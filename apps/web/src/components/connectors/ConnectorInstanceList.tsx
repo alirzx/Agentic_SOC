@@ -16,6 +16,7 @@
  */
 
 import { clsx } from 'clsx';
+import { ListFilter } from 'lucide-react';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { SkeletonCard } from '@/components/ui/Skeleton';
 import type { Connector } from '@/lib/api';
@@ -133,6 +134,7 @@ interface ConnectorCardProps {
   onPoll?: (id: string) => void;
   onResetFailures?: (id: string) => void;
   onConfigure?: (connector: Connector) => void;
+  onViewRules?: (connector: Connector) => void;
   onDelete?: (connector: Connector) => void;
 }
 
@@ -145,6 +147,7 @@ function ConnectorCard({
   onPoll,
   onResetFailures,
   onConfigure,
+  onViewRules,
   onDelete,
 }: ConnectorCardProps) {
   const statusCfg = STATUS_CONFIG[connector.status] ?? STATUS_CONFIG.configuring;
@@ -368,6 +371,18 @@ function ConnectorCard({
             Sync
           </button>
         )}
+        {connector.type === 'splunk' && onViewRules && (
+          <button
+            type="button"
+            onClick={() => onViewRules(connector)}
+            disabled={testing || polling}
+            aria-label={`View persisted Splunk rules for ${connector.name}`}
+            title="View persisted Splunk rules"
+            className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg bg-dark-20 text-cyan-300 transition-colors hover:bg-gray-700 disabled:opacity-60"
+          >
+            <ListFilter className="h-4 w-4" />
+          </button>
+        )}
         <button
           type="button"
           onClick={() => onConfigure?.(connector)}
@@ -423,6 +438,7 @@ export interface ConnectorInstanceListProps {
   onResetFailures?: (id: string) => void;
   onAdd: () => void;
   onConfigure?: (connector: Connector) => void;
+  onViewRules?: (connector: Connector) => void;
   onDelete?: (connector: Connector) => void;
 }
 
@@ -437,6 +453,7 @@ export function ConnectorInstanceList({
   onResetFailures,
   onAdd,
   onConfigure,
+  onViewRules,
   onDelete,
 }: ConnectorInstanceListProps) {
   if (isLoading) {
@@ -493,6 +510,7 @@ export function ConnectorInstanceList({
           onPoll={onPoll}
           onResetFailures={onResetFailures}
           onConfigure={onConfigure}
+          onViewRules={onViewRules}
           onDelete={onDelete}
         />
       ))}

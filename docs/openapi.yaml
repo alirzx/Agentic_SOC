@@ -13630,6 +13630,40 @@ paths:
               schema: {}
       security:
       - HTTPBearer: []
+/api/v1/connectors/{connector_id}/splunk-rules:
+  get:
+    tags:
+    - connectors
+    summary: List Splunk Rule Contexts
+    description: List persisted Splunk saved-search metadata for one owned connector.
+    operationId: list_splunk_rule_contexts_api_v1_connectors__connector_id__splunk_rules_get
+    security:
+    - HTTPBearer: []
+    parameters:
+    - name: connector_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        title: Connector Id
+    responses:
+      '200':
+        description: Successful Response
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '#/components/schemas/SplunkRuleContextResponse'
+              title: Response List Splunk Rule Contexts Api V1 Connectors  Connector
+                Id  Splunk Rules Get
+      '422':
+        description: Validation Error
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HTTPValidationError'
 components:
   schemas:
     ActionCount:
@@ -27879,6 +27913,75 @@ components:
         wall-clock span from first to last event. ``attempt_count`` counts unique
 
         retry attempts inferred from ``agent_start`` events.'
+    SplunkRuleContextResponse:
+      properties:
+        rule_key:
+          type: string
+          title: Rule Key
+        rule_name:
+          type: string
+          title: Rule Name
+        spl:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Spl
+        title_template:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Title Template
+        description_template:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Description Template
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Description
+        is_enabled:
+          type: boolean
+          title: Is Enabled
+        cron_schedule:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Cron Schedule
+        dispatch_earliest:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Dispatch Earliest
+        dispatch_latest:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Dispatch Latest
+        macro_definitions:
+          items:
+            additionalProperties: true
+            type: object
+          type: array
+          title: Macro Definitions
+        refreshed_at:
+          type: string
+          format: date-time
+          title: Refreshed At
+        updated_at:
+          type: string
+          format: date-time
+          title: Updated At
+      type: object
+      required:
+      - rule_key
+      - rule_name
+      - is_enabled
+      - refreshed_at
+      - updated_at
+      title: SplunkRuleContextResponse
+      description: Persisted saved-search metadata exposed by the Splunk rule browser.
   securitySchemes:
     HTTPBearer:
       type: http

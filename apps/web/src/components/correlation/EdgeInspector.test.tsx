@@ -58,7 +58,7 @@ describe('EdgeInspector', () => {
 
     expect(screen.getByText('shared host')).toBeTruthy();
     expect(screen.getByText('weight 2')).toBeTruthy();
-    expect(screen.getByText('credential_access:lsass')).toBeTruthy();
+    expect(screen.getByText('Credential access · LSASS')).toBeTruthy();
     expect(screen.getByText('win-dc-01')).toBeTruthy();
     // The shared key itself, so an analyst sees the exact value that linked them.
     expect(screen.getByText('host:win-dc-01')).toBeTruthy();
@@ -109,7 +109,6 @@ describe('EdgeInspector', () => {
           observation_key: 'a',
           techniques: ['T1190'],
           kill_chain: ['Delivery'],
-          path_step: 1,
         },
       ],
       [
@@ -122,7 +121,6 @@ describe('EdgeInspector', () => {
           observation_key: 'b',
           techniques: ['T1133'],
           kill_chain: ['Install'],
-          path_step: 2,
         },
       ],
     ]);
@@ -164,7 +162,6 @@ describe('EdgeInspector', () => {
     expect(screen.getAllByText('Unclassified intrusion').length).toBeGreaterThan(0);
     expect(screen.getByText('T1190')).toBeTruthy();
     expect(screen.getByText('T1133')).toBeTruthy();
-    expect(screen.getByText(/Attack path:/i)).toBeTruthy();
     expect(screen.getByText(/Exploit Public-Facing Application/)).toBeTruthy();
   });
 
@@ -252,6 +249,6 @@ describe('EdgeInspector', () => {
     );
 
     expect(screen.getByText('also on this key')).toBeTruthy();
-    expect(screen.getByText('lateral_movement:smb')).toBeTruthy();
+    expect(screen.getByText('Lateral movement · smb')).toBeTruthy();
   });
 });

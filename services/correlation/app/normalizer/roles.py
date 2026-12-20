@@ -22,50 +22,80 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-#: ``(regex on rule name, role)`` — first match wins. Ordered: the most
-#: specific rules first so "3CX Supply Chain … Network Indicators" never falls
-#: through to the generic ``supply_chain`` bucket.
-_BUILTIN_RULES: tuple[tuple[str, str], ...] = (
-    (r"lsass|credential dump", "credential_access:lsass"),
-    (r"ntdsutil|ntds", "credential_access:ntds"),
-    (r"password spray", "credential_access:spray"),
-    (r"kerberoast|as-rep|dcsync", "credential_access:kerberos"),
-    (r"3cx.*network indicators|3cx supply chain", "supply_chain:3cx_dns"),
-    (r"3cxdesktopapp|hunting 3cx", "supply_chain:3cx_app"),
-    (r"smb share", "lateral_movement:smb_share"),
-    (r"psexec|remote service", "lateral_movement:remote_service"),
-    (r"c2 framework|user agent", "command_and_control:http"),
-    (r"dns query length", "exfiltration:dns"),
-    (r"msi rollback", "privilege_escalation:msi"),
-    (r"powershell 4104|script block", "execution:powershell"),
-    (r"risk threshold|risk - ", "aggregation:risk"),
-    (r"webshell|sql.?injection|path.?traversal|cross[\-_ ]?site|xss|"
-     r"command.?injection|spring4shell|web[_ \-]?attack|owasp|waf",
-     "initial_access:web"),
-)
+#: Catalog-backed MITRE roles. Each technique maps to every distinct role
+#: produced by the tactics that contain it. Ambiguous techniques stay ambiguous;
+#: rule/catalog metadata must disambiguate them rather than guessing a prefix.
+MitreTechniqueRoleMap = Mapping[str, tuple[str, ...]]
+MitreTacticRoleMap = Mapping[str, str]
 
-#: Techniques are a fallback when the rule name is unfamiliar (custom rules,
-#: Sigma imports). More specific sub-techniques first.
-_TECHNIQUE_ROLES: tuple[tuple[str, str], ...] = (
-    ("T1003.001", "credential_access:lsass"),
-    ("T1003.003", "credential_access:ntds"),
-    ("T1110", "credential_access:spray"),
-    ("T1021.002", "lateral_movement:smb_share"),
-    ("T1071.001", "command_and_control:http"),
-    ("T1048.003", "exfiltration:dns"),
-    ("T1068", "privilege_escalation:msi"),
-    ("T1059.001", "execution:powershell"),
-    ("T1195.002", "supply_chain:software"),
-    # Web / edge intrusion — previously fell through to general:intrusion.
-    ("T1505.003", "persistence:webshell"),
-    ("T1505", "persistence:server_software"),
-    ("T1190", "initial_access:exploit_public"),
-    ("T1133", "initial_access:remote_services"),
-    ("T1078", "initial_access:valid_accounts"),
-    ("T1059", "execution:script"),
-    ("T1021", "lateral_movement:remote_services"),
-    ("T1071", "command_and_control:app_layer"),
-)
+
+def _normalized_mitre_id(value: str) -> str:
+    value = str(value or "").strip().upper()
+    if value.startswith("MITRE ATT&CK:"):
+        value = value.split(":", 1)[1].strip()
+    return value
+
+
+def _normalized_mitre_name(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(value or "").strip().lower()).strip("-")
+
+
+def resolve_mitre_role(
+    *,
+    techniques: list[str] | None,
+    tactics: list[str] | None,
+    technique_roles: MitreTechniqueRoleMap | None,
+    tactic_roles: MitreTacticRoleMap | None,
+) -> str | None:
+    """Resolve one stable role from the MITRE catalog, refusing ambiguity."""
+    candidates: set[str] = set()
+    candidate_sets: list[set[str]] = []
+
+    for technique in techniques or []:
+        technique_id = _normalized_mitre_id(technique)
+        if not technique_id:
+            continue
+
+        exact = (technique_roles or {}).get(technique_id)
+        if exact:
+            technique_candidates = {str(role) for role in exact if role}
+            candidate_sets.append(technique_candidates)
+            candidates.update(technique_candidates)
+            continue
+
+        if "." in technique_id:
+            parent_id = technique_id.rsplit(".", 1)[0]
+            parent_roles = (technique_roles or {}).get(parent_id)
+            if parent_roles:
+                technique_candidates = {str(role) for role in parent_roles if role}
+                candidate_sets.append(technique_candidates)
+                candidates.update(technique_candidates)
+
+    common_candidates = (
+        set.intersection(*candidate_sets) if candidate_sets else set()
+    )
+    tactic_candidates: set[str] = set()
+    for tactic in tactics or []:
+        normalized = _normalized_mitre_name(tactic)
+        role = (tactic_roles or {}).get(normalized)
+        if not role:
+            role = (tactic_roles or {}).get(str(tactic).strip().upper())
+        if role:
+            tactic_candidates.add(role)
+
+    if len(tactic_candidates) == 1:
+        tactic_role = next(iter(tactic_candidates))
+        if not candidates:
+            return tactic_role
+        if tactic_role in candidates:
+            return tactic_role
+        return None
+
+    if len(common_candidates) == 1:
+        return next(iter(common_candidates))
+    if len(candidates) == 1:
+        return next(iter(candidates))
+    return None
 
 _C2_TOOL_RE = re.compile(r"cobalt|sliver|meterpreter|beacon|empire|mythic|havoc|brute ?ratel|poshc2", re.IGNORECASE)
 
@@ -77,6 +107,10 @@ def assign_role(
     techniques: list[str] | None = None,
     role_overrides: Mapping[str, str] | None = None,
     rule_overrides: Mapping[str, str] | None = None,
+    catalog_role: Mapping[str, str] | None = None,
+    mitre_tactics: list[str] | None = None,
+    mitre_technique_roles: MitreTechniqueRoleMap | None = None,
+    mitre_tactic_roles: MitreTacticRoleMap | None = None,
 ) -> str:
     """Return a stable ``family:detail`` role for one alert.
 
@@ -90,7 +124,18 @@ def assign_role(
     if rule_overrides and name in rule_overrides:
         return rule_overrides[name]
 
-    # 2. C2 frameworks are identified by the tool they name, not by the rule.
+    # 3. Cataloged rule metadata is authoritative for all catalogued rules.
+    if catalog_role:
+        c2_family = str(catalog_role.get("c2_family") or "").strip().lower()
+        if c2_family:
+            c2_family = re.sub(r"\s+", " ", c2_family)
+            return f"c2:{c2_family}"
+        role_family = str(catalog_role.get("role_family") or "").strip().lower()
+        role_detail = str(catalog_role.get("role_detail") or "").strip().lower()
+        if role_family:
+            return f"{role_family}:{role_detail}" if role_detail else role_family
+
+    # 4. C2 frameworks are identified by the tool they name, not by the rule.
     #    This is what makes two different frameworks mutually exclusive.
     tool = str((alert_fields or {}).get("tool") or "")
     if tool and _C2_TOOL_RE.search(tool):
@@ -98,18 +143,18 @@ def assign_role(
     if _C2_TOOL_RE.search(name):
         return f"c2:{_C2_TOOL_RE.search(name).group(0).lower()}"  # type: ignore[union-attr]
 
-    # 3. Built-in rule-name patterns.
-    for pattern, role in _BUILTIN_RULES:
-        if re.search(pattern, lowered):
-            return role
+    # 5. MITRE catalog fallback. Exact/sub-technique candidates must agree;
+    # a technique with tactics from multiple role families stays ambiguous.
+    mitre_role = resolve_mitre_role(
+        techniques=techniques,
+        tactics=mitre_tactics,
+        technique_roles=mitre_technique_roles,
+        tactic_roles=mitre_tactic_roles,
+    )
+    if mitre_role:
+        return mitre_role
 
-    # 4. MITRE technique fallback.
-    for technique in techniques or []:
-        for prefix, role in _TECHNIQUE_ROLES:
-            if str(technique).upper().startswith(prefix):
-                return role
-
-    # 5. Legacy generic ``role_overrides`` keyed by role family.
+    # 6. Legacy generic ``role_overrides`` keyed by role family.
     family = lowered.split(" - ")[0] if " - " in lowered else ""
     if role_overrides and family in role_overrides:
         return role_overrides[family]

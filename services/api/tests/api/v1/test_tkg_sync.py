@@ -102,11 +102,13 @@ def _settings(*, allow_send: bool) -> SimpleNamespace:
 async def _case_stubs(monkeypatch, rows):
     case_id = uuid4()
     tenant_id = uuid4()
+    captured = {}
 
     async def fake_case(db, cid, tid):
         return {"id": case_id, "title": "Case", "severity": "high", "alert_ids": [r["id"] for r in rows]}
 
-    async def fake_alerts(db, tid, cid, ids, excluded):
+    async def fake_alerts(db, tid, cid, ids, excluded, *, delivery_scope="canonical"):
+        captured["delivery_scope"] = delivery_scope
         return list(rows)
 
     async def fake_scope(db, cid, tid):
@@ -115,12 +117,12 @@ async def _case_stubs(monkeypatch, rows):
     monkeypatch.setattr(sync_module, "load_case", fake_case)
     monkeypatch.setattr(sync_module, "load_alerts", fake_alerts)
     monkeypatch.setattr(sync_module, "load_case_scope", fake_scope)
-    return case_id, tenant_id
+    return case_id, tenant_id, captured
 
 
 def test_dry_run_never_sends(monkeypatch):
     rows = [_row()]
-    case_id, tenant_id = asyncio.run(_case_stubs(monkeypatch, rows))
+    case_id, tenant_id, captured = asyncio.run(_case_stubs(monkeypatch, rows))
     client = _FakeClient()
 
     result = asyncio.run(
@@ -135,13 +137,35 @@ def test_dry_run_never_sends(monkeypatch):
     )
     assert result["dry_run"] is True
     assert result["counts"]["would_send"] == 1
+    assert captured["delivery_scope"] == "canonical"
     assert client.ingested == []
     assert client.ensured == 0
 
 
+def test_dry_run_accepts_explicit_all_delivery_scope(monkeypatch):
+    rows = [_row()]
+    case_id, tenant_id, captured = asyncio.run(_case_stubs(monkeypatch, rows))
+
+    result = asyncio.run(
+        sync_module.sync_missing_alerts(
+            None,
+            tenant_id=tenant_id,
+            case_id=case_id,
+            dry_run=True,
+            delivery_scope="all",
+            client=_FakeClient(),
+            settings_obj=_settings(allow_send=True),
+        )
+    )
+
+    assert result["ok"] is True
+    assert result["delivery_scope"] == "all"
+    assert captured["delivery_scope"] == "all"
+
+
 def test_send_is_blocked_when_the_flag_is_off(monkeypatch):
     rows = [_row()]
-    case_id, tenant_id = asyncio.run(_case_stubs(monkeypatch, rows))
+    case_id, tenant_id, _captured = asyncio.run(_case_stubs(monkeypatch, rows))
     client = _FakeClient()
 
     result = asyncio.run(
@@ -161,7 +185,7 @@ def test_send_is_blocked_when_the_flag_is_off(monkeypatch):
 
 def test_enabled_send_skips_alerts_already_in_the_graph(monkeypatch):
     rows = [_row()]
-    case_id, tenant_id = asyncio.run(_case_stubs(monkeypatch, rows))
+    case_id, tenant_id, _captured = asyncio.run(_case_stubs(monkeypatch, rows))
     client = _FakeClient(known={NOTABLE})
 
     result = asyncio.run(
@@ -181,7 +205,7 @@ def test_enabled_send_skips_alerts_already_in_the_graph(monkeypatch):
 
 def test_enabled_send_returns_receipts(monkeypatch):
     rows = [_row()]
-    case_id, tenant_id = asyncio.run(_case_stubs(monkeypatch, rows))
+    case_id, tenant_id, _captured = asyncio.run(_case_stubs(monkeypatch, rows))
     client = _FakeClient()
 
     result = asyncio.run(

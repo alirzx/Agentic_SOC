@@ -25,8 +25,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from app.api.v1.endpoints.connectors import (
+    _delete_connector_dependencies,
+    _fallback_splunk_query_default,
     _fetch_catalog,
+    _kick_initial_poll,
+    _load_fallback_catalog,
+    _merge_connector_config_update,
     _proxy_test_connection,
+    _splunk_rule_context_response,
     _validate_connector_type,
 )
 from fastapi import HTTPException
@@ -59,6 +65,23 @@ def _patched_client(get_resp: MagicMock | None = None, post_resp: MagicMock | No
 
 
 # ---------------------------------------------------------------- catalog
+
+
+@pytest.mark.asyncio
+async def test_delete_connector_dependencies_is_tenant_scoped() -> None:
+    import uuid
+
+    db = MagicMock()
+    db.execute = AsyncMock()
+    tenant_id = uuid.uuid4()
+    connector_id = uuid.uuid4()
+
+    await _delete_connector_dependencies(db, tenant_id, connector_id)
+
+    assert db.execute.await_count == 4
+    for call in db.execute.await_args_list:
+        params = call.args[1]
+        assert params == {"tenant_id": tenant_id, "connector_id": connector_id}
 
 
 @pytest.mark.asyncio
@@ -123,6 +146,61 @@ async def test_fetch_catalog_raises_503_when_unreachable_and_no_fallback() -> No
     assert exc_info.value.status_code == 503
 
 
+def test_fallback_catalog_splunk_matches_connector_schema() -> None:
+    """Bundled fallback must expose the same Splunk fields/defaults as the
+    connectors service so the Add/Edit form does not change when that service
+    is stopped."""
+    catalog = _load_fallback_catalog()
+    splunk = next(e for e in catalog if e.get("connector_id") == "splunk")
+    fields = {f.get("name"): f for f in splunk.get("fields", [])}
+    for name in (
+        "query_mode",
+        "pipeline_max_notables",
+        "fallback_to_simple_on_failure",
+        "enable_rule_enrichment",
+    ):
+        assert name in fields, name
+    assert fields["query_mode"]["default"] == "pipeline"
+    legacy_stub = (
+        "search index=notable | table _time source search_name severity urgency host "
+        "dvc dest dest_port transport src src_ip source_guid source_event_id event_id _cd _raw"
+    )
+    full_default = fields["custom_search"]["default"]
+    assert full_default != legacy_stub
+    assert "| eval llm_payload=json_object" in full_default
+    assert _fallback_splunk_query_default("simple") == "search index=notable | table _time _raw"
+    assert _fallback_splunk_query_default("pipeline") == full_default
+    assert _fallback_splunk_query_default("auto") == full_default
+    assert _fallback_splunk_query_default("full") == full_default
+    assert _fallback_splunk_query_default("full") != legacy_stub
+
+
+def test_fallback_splunk_query_default_rejects_legacy_table_stub() -> None:
+    """A stale fallback catalog must not silently serve the legacy table query."""
+    stale = [
+        {
+            "connector_id": "splunk",
+            "fields": [
+                {
+                    "name": "custom_search",
+                    "default": (
+                        "search index=notable | table _time source search_name severity urgency host "
+                        "dvc dest dest_port transport src src_ip source_guid source_event_id event_id _cd _raw"
+                    ),
+                }
+            ],
+        }
+    ]
+    with patch(
+        "app.api.v1.endpoints.connectors._load_fallback_catalog",
+        return_value=stale,
+    ):
+        assert _fallback_splunk_query_default("pipeline") is None
+        assert _fallback_splunk_query_default("auto") is None
+        assert _fallback_splunk_query_default("full") is None
+        assert _fallback_splunk_query_default("simple") == "search index=notable | table _time _raw"
+
+
 @pytest.mark.asyncio
 async def test_fetch_catalog_raises_502_for_malformed_body() -> None:
     """A 200 with the wrong shape is the connectors service's fault."""
@@ -131,6 +209,81 @@ async def test_fetch_catalog_raises_502_for_malformed_body() -> None:
         with pytest.raises(HTTPException) as exc_info:
             await _fetch_catalog()
     assert exc_info.value.status_code == 502
+
+
+# ------------------------------------------------ connector config updates
+
+
+def test_splunk_rule_context_response_normalizes_macro_jsonb() -> None:
+    from datetime import UTC, datetime
+
+    now = datetime.now(UTC)
+
+    response = _splunk_rule_context_response({
+        "rule_key": "disabled rule",
+        "rule_name": "Disabled Rule",
+        "spl": "search index=notable",
+        "title_template": None,
+        "description_template": None,
+        "description": "Disabled rule",
+        "is_enabled": False,
+        "cron_schedule": "0 * * * *",
+        "dispatch_earliest": "-1h",
+        "dispatch_latest": "now",
+        "macro_definitions": '[{"name":"approved_filter","definition":"search *"}]',
+        "refreshed_at": now,
+        "updated_at": now,
+    })
+
+    assert response.is_enabled is False
+    assert response.macro_definitions[0]["name"] == "approved_filter"
+    assert response.dispatch_earliest == "-1h"
+
+
+def test_query_config_change_clears_stale_checkpoint() -> None:
+    existing = {
+        "query_mode": "simple",
+        "custom_search": "search index=notable search_name=RuleA | head 1 | table _time _raw",
+        "page_size": 500,
+        "checkpoint": {
+            "time": "2026-12-06T21:10:56+03:30",
+            "id": "event-1",
+            "seen": ["event-1"],
+        },
+    }
+
+    merged = _merge_connector_config_update(
+        existing,
+        {"custom_search": "search index=notable search_name=RuleA | head 10 | table _time _raw"},
+    )
+
+    assert "checkpoint" not in merged
+    assert merged["page_size"] == 500
+    assert merged["custom_search"].endswith("head 10 | table _time _raw")
+
+
+@pytest.mark.parametrize(
+    ("incoming", "expected_checkpoint"),
+    [
+        ({"page_size": 1000}, True),
+        ({"query_mode": "simple"}, True),
+        ({"query_mode": "auto"}, False),
+        ({"saved_search": "New Search"}, False),
+        ({"earliest_time": "-30d@d"}, False),
+    ],
+)
+def test_unrelated_config_edits_preserve_checkpoint(incoming, expected_checkpoint) -> None:
+    checkpoint = {"time": "2026-12-06T21:10:56+03:30", "id": "event-1"}
+    existing = {
+        "query_mode": "simple",
+        "saved_search": "",
+        "earliest_time": "-90d@d",
+        "checkpoint": checkpoint,
+    }
+
+    merged = _merge_connector_config_update(existing, incoming)
+
+    assert (merged.get("checkpoint") is checkpoint) is expected_checkpoint
 
 
 # -------------------------------------------------------- type validation
@@ -365,3 +518,36 @@ def test_build_connector_response_recovers_corrupt_config_array() -> None:
     assert actual.freshness is not None
     assert actual.freshness.expected_cadence_seconds == 1800
     assert actual.freshness.status == "green"
+
+
+# ------------------------------------------------- initial poll on create
+
+
+@pytest.mark.asyncio
+async def test_kick_initial_poll_asks_scheduler_to_poll_new_connector() -> None:
+    """A new connector must start its first poll without waiting for the tick."""
+    from uuid import uuid4
+
+    connector_id = uuid4()
+    with _patched_client(post_resp=_mock_response(200, {"ok": True})) as patched:
+        await _kick_initial_poll(connector_id)
+
+    client_instance = patched.return_value.__aenter__.return_value
+    client_instance.post.assert_awaited_once()
+    url = client_instance.post.await_args.args[0]
+    assert url.endswith(f"/api/v1/scheduler/poll/{connector_id}")
+
+
+@pytest.mark.asyncio
+async def test_kick_initial_poll_swallows_connectors_outage() -> None:
+    """Creating a connector must not fail when the connectors service is down."""
+    from uuid import uuid4
+
+    with _patched_client() as patched:
+        client_instance = patched.return_value.__aenter__.return_value
+        client_instance.post = AsyncMock(
+            side_effect=httpx.ConnectError("connection refused")
+        )
+        await _kick_initial_poll(uuid4())
+
+    client_instance.post.assert_awaited_once()

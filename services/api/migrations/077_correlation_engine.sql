@@ -30,7 +30,7 @@ ALTER TABLE alerts
 COMMENT ON COLUMN alerts.correlation_owner IS
     'Which engine owns this alert: legacy | graph_engine. NULL = unclaimed.';
 COMMENT ON COLUMN alerts.correlation_state IS
-    'Engine outcome: claimed | cased | no_case | error | deduplicated_into_case.';
+    'Engine outcome: claimed | cased | no_case | error | deferred | suppressed.';
 COMMENT ON COLUMN alerts.normalizer_version IS
     'extract_keys() version used when this alert was last normalised.';
 

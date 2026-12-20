@@ -53,8 +53,16 @@ pnpm docker:dev               # bring up Postgres, Redis, Kafka, etc.
 
 # Run the service
 cd services/connectors
-python -m uvicorn app.main:app --reload --port 8003
+python -m app.scripts.dev
 ```
+
+`app.scripts.dev` runs uvicorn with reload on `127.0.0.1:8003` (override with
+`HOST` / `PORT`). On Windows + Python 3.13, run the service through it instead
+of `uvicorn app.main:app --reload`: uvicorn's subprocess mode forces
+`WindowsSelectorEventLoopPolicy`, which can fail with
+`AssertionError: Data should not be empty` in
+`_SelectorSocketTransport._write_send`. The dev entrypoint uses the Proactor
+loop and avoids that failure.
 
 Disable the polling scheduler in tests:
 

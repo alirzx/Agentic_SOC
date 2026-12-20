@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildEntityTimeline, observationHasEntity, type ObservationLike } from './entityTimeline';
+import { buildEntityTimeline, buildTimelineFromObservationKeys, observationHasEntity, type ObservationLike } from './entityTimeline';
 
 const observation = (overrides: Partial<ObservationLike>): ObservationLike => ({
   observation_key: 'entity|T1003|aaa',
@@ -71,6 +71,76 @@ describe('buildEntityTimeline', () => {
     ]);
   });
 
+  it('attaches a witness to the entity of its canonical winner', () => {
+    const detail = buildEntityTimeline(
+      entity,
+      observations,
+      [
+        {
+          alert_id: 'canonical-1',
+          observation_key: 'first',
+          title: 'Canonical alert',
+          time: '2026-11-14T07:31:00Z',
+          deduplicated: false,
+          occurrence_count: 2,
+        },
+        {
+          alert_id: 'witness-1',
+          observation_key: 'dedup:witness-1',
+          canonical_alert_id: 'canonical-1',
+          title: 'Witness alert',
+          time: '2026-11-14T07:32:00Z',
+          deduplicated: true,
+          occurrence_count: 3,
+        },
+      ]
+    );
+
+    expect(detail.events.map((event) => event.alertId)).toEqual([
+      'canonical-1',
+      'witness-1',
+    ]);
+    expect(detail.events[1]).toMatchObject({
+      deduplicated: true,
+      occurrenceCount: 3,
+    });
+  });
+
+  it('preserves deduplicated and occurrence-count metadata on entity alerts', () => {
+    const detail = buildEntityTimeline(
+      entity,
+      observations,
+      [
+        {
+          alert_id: 'canonical-1',
+          observation_key: 'first',
+          title: 'Canonical',
+          severity: 'medium',
+          time: '2026-11-14T07:24:00Z',
+          deduplicated: false,
+          occurrence_count: 2,
+        },
+        {
+          alert_id: 'witness-1',
+          observation_key: 'dedup:witness-1',
+          canonical_alert_id: 'canonical-1',
+          title: 'Witness',
+          severity: 'medium',
+          time: '2026-11-14T07:25:00Z',
+          deduplicated: true,
+          occurrence_count: 3,
+        },
+      ]
+    );
+
+    expect(detail.events).toHaveLength(2);
+    expect(detail.events[1]).toMatchObject({
+      alertId: 'witness-1',
+      deduplicated: true,
+      occurrenceCount: 3,
+    });
+  });
+
   it('uses first_seen when an observation has no events in the timeline', () => {
     const detail = buildEntityTimeline(entity, observations, []);
     expect(detail.firstObservation?.key).toBe('first');
@@ -86,5 +156,25 @@ describe('buildEntityTimeline', () => {
     );
     expect(detail.firstObservation).toBeNull();
     expect(detail.events).toHaveLength(0);
+  });
+});
+
+describe('buildTimelineFromObservationKeys', () => {
+  it('shows alerts for the given observation keys without entity matching', () => {
+    const obs = [observation({ observation_key: 'tw:key1', role: 'exfiltration' })];
+    const tl = [
+      { alert_id: 'a1', observation_key: 'tw:key1', title: 'Data exfil', time: '2026-11-25T08:45:00Z', severity: 'high' },
+      { alert_id: 'a2', observation_key: 'other:key', title: 'Unrelated', time: '2026-11-25T09:00:00Z' },
+    ];
+    const result = buildTimelineFromObservationKeys(['tw:key1'], obs, tl);
+    expect(result.events).toHaveLength(1);
+    expect(result.events[0].alertId).toBe('a1');
+    expect(result.firstObservation?.key).toBe('tw:key1');
+  });
+
+  it('returns empty timeline when no keys match', () => {
+    const result = buildTimelineFromObservationKeys(['missing'], [], []);
+    expect(result.firstObservation).toBeNull();
+    expect(result.events).toHaveLength(0);
   });
 });

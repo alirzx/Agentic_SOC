@@ -11,7 +11,7 @@
  *   - data     → header stats + `ConnectorInstanceList` + add-connector modal
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import useSWR from 'swr';
 import toast from 'react-hot-toast';
 import { clsx } from 'clsx';
@@ -25,6 +25,7 @@ import {
 import { AddConnectorModal } from './AddConnectorModal';
 import { ConnectorInstanceList } from './ConnectorInstanceList';
 import { InboxTokensPanel } from './InboxTokensPanel';
+import { SplunkRuleBrowserModal } from './SplunkRuleBrowserModal';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -32,17 +33,19 @@ const UUID_RE =
 export function ConnectorsView() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingConnector, setEditingConnector] = useState<Connector | null>(null);
+  const [ruleBrowserConnector, setRuleBrowserConnector] = useState<Connector | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [pollingId, setPollingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, boolean | undefined>>({});
+  const pollRevalidateTimerRef = useRef<number | null>(null);
 
   const { data, error, isLoading, mutate } = useSWR(
     'connectors',
     () => connectorsApi.list(),
-    { revalidateOnFocus: false },
+    { revalidateOnFocus: false, refreshInterval: 60_000 },
   );
 
-  const { data: healthSummary } = useSWR<ConnectorHealthSummary | null>(
+  const { data: healthSummary, mutate: mutateHealth } = useSWR<ConnectorHealthSummary | null>(
     'connectors:health',
     async () => {
       try {
@@ -54,6 +57,13 @@ export function ConnectorsView() {
     { revalidateOnFocus: false, refreshInterval: 60_000 },
   );
 
+
+  useEffect(() => () => {
+    if (pollRevalidateTimerRef.current !== null) {
+      window.clearInterval(pollRevalidateTimerRef.current);
+    }
+  }, []);
+
   const connectors: Connector[] = useMemo(() => data?.connectors ?? [], [data]);
 
   const localStats = useMemo(() => {
@@ -63,10 +73,9 @@ export function ConnectorsView() {
       (sum, c) => sum + (c.alertCount ?? c.alertsIngested ?? 0),
       0,
     );
-    const driftedRecently = connectors.filter((c) => {
-      if (!c.lastSchemaDriftAt) return false;
-      return Date.now() - new Date(c.lastSchemaDriftAt).getTime() < 24 * 60 * 60 * 1000;
-    }).length;
+    // The server health summary owns the 24-hour drift window. When it is
+    // unavailable, do not approximate it from wall-clock time during render.
+    const driftedRecently = 0;
     const totalDropped = connectors.reduce(
       (sum, c) => sum + (c.eventsDropped ?? 0),
       0,
@@ -128,18 +137,40 @@ export function ConnectorsView() {
       toast.error('This is not a saved connector.');
       return;
     }
+
+    const previousLastSync = connectors.find((connector) => connector.id === id)?.lastSync;
     setPollingId(id);
+
+    if (pollRevalidateTimerRef.current !== null) {
+      window.clearInterval(pollRevalidateTimerRef.current);
+      pollRevalidateTimerRef.current = null;
+    }
+
     try {
       await connectorsApi.pollNow(id);
       toast.success('Sync started — counters refresh when the poll finishes');
-      mutate();
-      window.setTimeout(() => {
-        void mutate();
-      }, 8_000);
+
+      await Promise.all([mutate(), mutateHealth()]);
+
+      let elapsedMs = 0;
+      pollRevalidateTimerRef.current = window.setInterval(() => {
+        elapsedMs += 2_000;
+        void Promise.all([mutate(), mutateHealth()]).then(([next]) => {
+          const updated = next?.connectors.find((connector) => connector.id === id);
+          const lastSyncChanged = Boolean(updated?.lastSync && updated.lastSync !== previousLastSync);
+
+          if (lastSyncChanged || elapsedMs >= 30_000) {
+            if (pollRevalidateTimerRef.current !== null) {
+              window.clearInterval(pollRevalidateTimerRef.current);
+              pollRevalidateTimerRef.current = null;
+            }
+            setPollingId(null);
+          }
+        });
+      }, 2_000);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Poll failed';
       toast.error(msg);
-    } finally {
       setPollingId(null);
     }
   };
@@ -321,10 +352,17 @@ export function ConnectorsView() {
           setModalOpen(true);
         }}
         onConfigure={handleConfigure}
+        onViewRules={(connector) => setRuleBrowserConnector(connector)}
         onDelete={handleDelete}
       />
 
       <InboxTokensPanel />
+
+      <SplunkRuleBrowserModal
+        connector={ruleBrowserConnector}
+        open={ruleBrowserConnector !== null}
+        onClose={() => setRuleBrowserConnector(null)}
+      />
 
       <AddConnectorModal
         open={modalOpen}

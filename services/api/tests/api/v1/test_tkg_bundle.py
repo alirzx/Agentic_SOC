@@ -120,9 +120,7 @@ def test_build_bundle_refuses_empty_and_unusable_cases():
     assert no_payload["reason"] == "no_llm_payload"
 
 
-def test_soft_deduplicated_alerts_are_sent_and_labelled():
-    """Dedup losers are case witnesses: they go to the graph, flagged as such."""
-
+def test_soft_deduplicated_alerts_are_hidden_from_bundle():
     alert = _alert(funnel_stage="deduplicated", occurrence_count=7)
     item = normalize_alert(alert)
     assert item["deduplicated"] is True
@@ -130,9 +128,10 @@ def test_soft_deduplicated_alerts_are_sent_and_labelled():
     assert item["occurrence_count"] == 7
 
     bundle = build_bundle(case={"id": "c"}, alerts=[alert])
-    assert bundle["ok"] is True
+    assert bundle["ok"] is False
+    assert bundle["reason"] == "no_alerts"
+    assert bundle["stats"]["canonical"] == 0
     assert bundle["stats"]["deduplicated"] == 1
-    assert bundle["payload"]["alerts"][0]["deduplicated"] is True
 
 
 def test_oversized_case_is_compacted_before_refusing():
@@ -162,8 +161,8 @@ def test_build_bundle_refuses_oversized_case():
     assert bundle["stats"]["canonical"] == 2
 
 
-def test_dedup_witnesses_do_not_count_toward_the_alert_cap():
-    """A campaign is as wide as its distinct alerts, not its repeats."""
+def test_dedup_witnesses_are_hidden_and_do_not_count_toward_the_alert_cap():
+    """A campaign is as wide as its canonical winners, not hidden occurrences."""
 
     canonical = _alert()
     witnesses = [
@@ -175,8 +174,7 @@ def test_dedup_witnesses_do_not_count_toward_the_alert_cap():
     assert bundle["ok"] is True
     assert bundle["stats"]["canonical"] == 1
     assert bundle["stats"]["deduplicated"] == 20
-    # Every witness still rides along: the second pass is what sends them.
-    assert len(bundle["payload"]["alerts"]) == 21
+    assert len(bundle["payload"]["alerts"]) == 1
 
 
 def test_canonical_alerts_over_the_cap_are_still_refused():

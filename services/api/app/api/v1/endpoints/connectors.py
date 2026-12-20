@@ -67,9 +67,15 @@ def _safe_connector_type(value: str) -> str:
 
 
 import httpx  # noqa: E402
-from fastapi import APIRouter, Depends, HTTPException, status  # noqa: E402
+from fastapi import (  # noqa: E402
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    status,
+)
 from pydantic import BaseModel, Field  # noqa: E402
-from sqlalchemy import select, update  # noqa: E402
+from sqlalchemy import select, text, update  # noqa: E402
 
 from app.api.v1.deps import AuthUser, DBSession, require_permission  # noqa: E402
 from app.core.config import settings  # noqa: E402
@@ -99,6 +105,24 @@ class FreshnessSLOResponse(BaseModel):
     expected_cadence_seconds: int
     seconds_since_last_event: int | None
     category: str
+
+
+class SplunkRuleContextResponse(BaseModel):
+    """Persisted saved-search metadata exposed by the Splunk rule browser."""
+
+    rule_key: str
+    rule_name: str
+    spl: str | None = None
+    title_template: str | None = None
+    description_template: str | None = None
+    description: str | None = None
+    is_enabled: bool
+    cron_schedule: str | None = None
+    dispatch_earliest: str | None = None
+    dispatch_latest: str | None = None
+    macro_definitions: list[dict[str, Any]] = Field(default_factory=list)
+    refreshed_at: datetime
+    updated_at: datetime
 
 
 class ConnectorResponse(BaseModel):
@@ -182,6 +206,44 @@ def _as_config_dict(value: Any) -> dict[str, Any]:
             merged.update(_as_config_dict(item))
         return merged
     return {}
+
+
+def _splunk_rule_context_response(row: dict[str, Any]) -> SplunkRuleContextResponse:
+    """Normalize one SQL row, including asyncpg or JSON-string macro values."""
+    macros = row.get("macro_definitions")
+    if isinstance(macros, str):
+        try:
+            macros = json.loads(macros)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            macros = []
+    if not isinstance(macros, list):
+        macros = []
+    return SplunkRuleContextResponse(
+        **{
+            **row,
+            "macro_definitions": [item for item in macros if isinstance(item, dict)],
+        }
+    )
+
+
+def _merge_connector_config_update(
+    existing: dict[str, Any],
+    incoming: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge operator config and invalidate cursors when query scope changes."""
+    merged = {**existing, **incoming}
+    query_scope_fields = {
+        "custom_search",
+        "earliest_time",
+        "query_mode",
+        "saved_search",
+    }
+    if any(
+        key in incoming and incoming.get(key) != existing.get(key)
+        for key in query_scope_fields
+    ):
+        merged.pop("checkpoint", None)
+    return merged
 
 
 def _as_str_list(value: Any) -> list[str]:
@@ -400,6 +462,33 @@ def _connectors_service_url(path: str) -> str:
     return f"{base}/api/v1{suffix}"
 
 
+# A brand-new connector must not wait for the next 5-minute tick: the first
+# poll fills the Splunk rule-context table (and ingests the opening window).
+# The call runs as a background task, so the browser never waits for it. The
+# timeout stays generous because a busy connectors service (thousands of saved
+# searches, one rule-context refresh) can take a while to even accept the call.
+_INITIAL_POLL_TIMEOUT = httpx.Timeout(180.0, connect=15.0)
+
+
+async def _kick_initial_poll(connector_id: uuid.UUID) -> None:
+    """Start one scheduler poll right after a connector is created.
+
+    Best effort: creation must succeed even when the connectors service is
+    slow, unreachable, or has not loaded the new row yet. The scheduled poll
+    retries on the next reload, so a failure here only delays the first fetch.
+    """
+    url = _connectors_service_url(f"/scheduler/poll/{connector_id}")
+    try:
+        async with httpx.AsyncClient(timeout=_INITIAL_POLL_TIMEOUT) as client:
+            await client.post(url)
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "connector.create.initial_poll_unavailable id=%s err=%s",
+            str(connector_id).replace("\r", "").replace("\n", " ")[:64],
+            str(exc).replace("\r", "").replace("\n", " ")[:200],
+        )
+
+
 # Fallback catalog shipped with the API image. Generated from the connectors
 # microservice's registry and committed alongside the API source. Used when
 # the connectors microservice is not deployed (single-tenant / demo) or
@@ -425,6 +514,47 @@ def _load_fallback_catalog() -> list[dict[str, Any]]:
         )
         return []
     return data if isinstance(data, list) else []
+
+
+# Keep in sync with services/connectors/app/connectors/splunk.py::_SIMPLE_NOTABLE_SPL.
+_SPLUNK_SIMPLE_NOTABLE_SPL = "search index=notable | table _time _raw"
+
+
+# Marker present in the full Mission Control pipeline default and absent from
+# the legacy/truncated notable table stub.
+_SPLUNK_PIPELINE_MARKER = "| eval llm_payload=json_object"
+
+
+def _fallback_splunk_query_default(query_mode: str) -> str | None:
+    """Resolve a Splunk notable query default without the connectors service.
+
+    Accepts the connector's canonical mode names (``pipeline``, ``auto``,
+    ``simple``) plus the legacy ``full`` alias. Never returns the legacy
+    truncated ``index=notable | table …`` stub: if the bundled catalog is stale,
+    the endpoint returns 503 instead of silently changing the query.
+    """
+    raw_mode = str(query_mode or "").strip().lower()
+    mode = {"full": "pipeline"}.get(raw_mode, raw_mode)
+    if mode == "simple":
+        return _SPLUNK_SIMPLE_NOTABLE_SPL
+    if mode in {"pipeline", "auto"}:
+        for entry in _load_fallback_catalog():
+            if entry.get("connector_id") != "splunk":
+                continue
+            for field in entry.get("fields") or []:
+                if field.get("name") == "custom_search":
+                    value = field.get("default")
+                    if (
+                        isinstance(value, str)
+                        and value.strip()
+                        and _SPLUNK_PIPELINE_MARKER in value
+                    ):
+                        return value
+                    logger.warning(
+                        "connectors_service.query_default.fallback_rejected mode=%s reason=not_pipeline",
+                        mode,
+                    )
+    return None
 
 
 async def _fetch_catalog() -> list[dict[str, Any]]:
@@ -600,6 +730,44 @@ async def list_catalog(
     return {"connectors": schemas}
 
 
+@router.get("/splunk/query-default/{query_mode}", status_code=status.HTTP_200_OK)
+async def get_splunk_query_default(
+    query_mode: str,
+    current_user: Annotated[AuthUser, Depends(require_permission("connectors:read"))],
+) -> dict[str, Any]:
+    """Proxy the canonical Splunk query default from the connectors service.
+
+    Falls back to the catalog bundled with the API image when the connectors
+    service is unavailable, so the Add/Edit connector form does not change or
+    error when that service is temporarily down.
+    """
+    raw_mode = str(query_mode or "").strip().lower()
+    mode = {"full": "pipeline"}.get(raw_mode, raw_mode)
+    if mode not in {"pipeline", "auto", "simple"}:
+        raise HTTPException(status_code=422, detail="unknown Splunk notable query_mode")
+    url = _connectors_service_url(f"/connectors/splunk/query-default/{mode}")
+    try:
+        async with httpx.AsyncClient(timeout=_CATALOG_TIMEOUT) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            body = resp.json()
+    except httpx.HTTPError as exc:
+        fallback = _fallback_splunk_query_default(mode)
+        if fallback is not None:
+            logger.warning(
+                "connectors_service.query_default.unreachable mode=%s falling_back=true",
+                mode,
+            )
+            return {"query_mode": mode, "custom_search": fallback}
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="connectors service is unavailable; cannot resolve Splunk query default",
+        ) from exc
+    if not isinstance(body, dict) or not isinstance(body.get("custom_search"), str):
+        raise HTTPException(status_code=502, detail="malformed Splunk query-default response")
+    return body
+
+
 # ------------------------------------------------------------------ health summary
 
 
@@ -724,6 +892,7 @@ async def list_connectors(
 @router.post("", response_model=ConnectorResponse, status_code=status.HTTP_201_CREATED)
 async def create_connector(
     request: CreateConnectorRequest,
+    background_tasks: BackgroundTasks,
     current_user: Annotated[AuthUser, Depends(require_permission("connectors:write"))],
     db: DBSession,
 ) -> ConnectorResponse:
@@ -758,6 +927,10 @@ async def create_connector(
     db.add(connector)
     await db.commit()
     await db.refresh(connector)
+    if connector.is_enabled:
+        # Fire after the response: the first poll can be slow (Splunk catalog
+        # with thousands of saved searches) and the wizard must not wait.
+        background_tasks.add_task(_kick_initial_poll, connector.id)
     return _build_connector_response(connector)
 
 
@@ -778,6 +951,50 @@ async def get_connector(
     if connector is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Connector not found")
     return _build_connector_response(connector)
+
+
+@router.get(
+    "/{connector_id}/splunk-rules",
+    response_model=list[SplunkRuleContextResponse],
+)
+async def list_splunk_rule_contexts(
+    connector_id: uuid.UUID,
+    current_user: Annotated[AuthUser, Depends(require_permission("connectors:read"))],
+    db: DBSession,
+) -> list[SplunkRuleContextResponse]:
+    """List persisted Splunk saved-search metadata for one owned connector."""
+    owned = await db.execute(
+        select(Connector.id).where(
+            Connector.id == connector_id,
+            Connector.tenant_id == current_user.tenant_id,
+            Connector.connector_type == "splunk",
+        )
+    )
+    if owned.scalar_one_or_none() is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Splunk connector not found")
+
+    result = await db.execute(
+        text(
+            """
+            SELECT rule_key, rule_name, spl, title_template,
+                   description_template, description, is_enabled, cron_schedule,
+                   dispatch_earliest, dispatch_latest, macro_definitions,
+                   refreshed_at, updated_at
+              FROM splunk_rule_context
+             WHERE tenant_id = :tenant_id
+               AND connector_id = :connector_id
+             ORDER BY is_enabled DESC, lower(rule_name)
+            """
+        ),
+        {
+            "tenant_id": current_user.tenant_id,
+            "connector_id": connector_id,
+        },
+    )
+    return [
+        _splunk_rule_context_response(dict(raw_row))
+        for raw_row in result.mappings().all()
+    ]
 
 
 @router.patch("/{connector_id}", response_model=ConnectorResponse)
@@ -813,9 +1030,9 @@ async def update_connector(
         if field == "connector_config":
             # Deep-merge so Configure edits (custom_search, poll interval, …)
             # never wipe scheduler checkpoints or other runtime keys.
-            existing_cfg = connector.connector_config if isinstance(connector.connector_config, dict) else {}
+            existing_cfg = _as_config_dict(connector.connector_config)
             incoming = val if isinstance(val, dict) else {}
-            val = {**existing_cfg, **incoming}
+            val = _merge_connector_config_update(existing_cfg, incoming)
         if field == "auth_config":
             # Partial credential update: empty/omitted secret leaves keep the
             # vaulted values so operators can edit Custom SPL without
@@ -943,6 +1160,47 @@ async def update_connector_capabilities(
     return _build_connector_response(connector)
 
 
+async def _delete_connector_dependencies(db: DBSession, tenant_id: uuid.UUID, connector_id: uuid.UUID) -> None:
+    """Remove connector-owned rows that block or delay a connector DELETE."""
+    await db.execute(
+        text("""
+            DELETE FROM tkg_alert_deliveries
+            WHERE tenant_id = :tenant_id
+              AND binding_id IN (
+                  SELECT id
+                  FROM workspace_tkg_bindings
+                  WHERE tenant_id = :tenant_id
+                    AND connector_id = :connector_id
+              )
+        """),
+        {"tenant_id": tenant_id, "connector_id": connector_id},
+    )
+    await db.execute(
+        text("""
+            DELETE FROM workspace_tkg_bindings
+            WHERE tenant_id = :tenant_id
+              AND connector_id = :connector_id
+        """),
+        {"tenant_id": tenant_id, "connector_id": connector_id},
+    )
+    await db.execute(
+        text("""
+            DELETE FROM oauth_states
+            WHERE tenant_id = :tenant_id
+              AND connector_id = :connector_id
+        """),
+        {"tenant_id": tenant_id, "connector_id": connector_id},
+    )
+    await db.execute(
+        text("""
+            DELETE FROM splunk_rule_context
+            WHERE tenant_id = :tenant_id
+              AND connector_id = :connector_id
+        """),
+        {"tenant_id": tenant_id, "connector_id": connector_id},
+    )
+
+
 @router.delete("/{connector_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
 async def delete_connector(
     connector_id: uuid.UUID,
@@ -959,6 +1217,7 @@ async def delete_connector(
     connector = result.scalar_one_or_none()
     if connector is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Connector not found")
+    await _delete_connector_dependencies(db, current_user.tenant_id, connector_id)
     await db.delete(connector)
     await db.commit()
 

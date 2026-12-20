@@ -221,9 +221,19 @@ async def reconcile_campaign_case(
             "dry_run": True,
         }
 
+    # A Case must keep at least one canonical member. The seed is always kept,
+    # but guard anyway so the last member can never be unlinked.
+    if not kept and unlinked:
+        kept = [unlinked[0]]
+        unlinked = unlinked[1:]
+
     # Unlink rejected alerts — clear case_id, demote ready_for_jira if set only
     # because of the megacase, reset disposition copied TP without evidence when
     # confidence is weak and title is powershell/admin-noise style.
+    if unlinked:
+        await db.execute(
+            text("SELECT set_config('aisoc.allow_case_unlink', 'on', true)")
+        )
     for a in unlinked:
         aid = a["id"]
         await db.execute(

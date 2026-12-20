@@ -10,8 +10,8 @@
 
 Why L3 is *not* "they share a key": a direct shared key is already counted by
 L1. If L3 fired on any overlap it would be a constant ``+1`` for every
-candidate pair and effectively drop θ to 2 — which doc §9 records as "almost
-always a false positive" on the 2026-11-08 corpus. L3 therefore requires a path
+candidate pair and effectively drop θ to 2 — which can turn noisy tenant data
+into almost always-false positives. L3 therefore requires a path
 *through a third alert*: A–K1–C–K2–B with ``K1 ≠ K2``. That is genuine
 graph evidence that the two observations sit in the same intrusion, not just on
 the same host.
@@ -21,49 +21,22 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from app.normalizer.extract_keys import WEIGHT_WEAK
-from app.normalizer.roles import roles_conflict
+from app._vendor.correlation_core import (
+    PureObservation,
+    is_ambient_token,
+)
+from app._vendor.correlation_core import (
+    TenantGraph as PureTenantGraph,
+)
+from app._vendor.correlation_core import (
+    score_pair as _core_score_pair,
+)
 from app.services.observations import Observation
 
 THETA = 3
 L1_CAP = 18
-
-#: Kinds whose value can be *ambient* — seen so often in a tenant that sharing
-#: it says nothing about two actions being related. IPs, hashes and host-scoped
-#: process GUIDs are never treated this way: a public IP, a file hash or a
-#: process instance is specific even when it is common.
-AMBIENT_KINDS: frozenset[str] = frozenset({"host", "user", "domain"})
-
-#: Kill-chain phases normalised to the Splunk/Lockheed ladder. Unknown phases
-#: are ignored rather than guessed at.
-_PHASE_ORDER: dict[str, int] = {
-    "reconnaissance": 0,
-    "recon": 0,
-    "delivery": 1,
-    "exploitation": 2,
-    "exploit": 2,
-    "installation": 3,
-    "execution": 4,
-    "persistence": 5,
-    "privilege-escalation": 6,
-    "privilege escalation": 6,
-    "defense-evasion": 7,
-    "defense evasion": 7,
-    "credential-access": 8,
-    "credential access": 8,
-    "discovery": 9,
-    "lateral-movement": 10,
-    "lateral movement": 10,
-    "collection": 11,
-    "command-and-control": 12,
-    "command and control": 12,
-    "exfiltration": 13,
-    "impact": 14,
-    "actions-on-objective": 14,
-}
-
 
 @dataclass(frozen=True)
 class PairScore:
@@ -109,17 +82,40 @@ class TenantGraph:
     pair, and it keeps the engine fully testable offline.
     """
 
-    def __init__(self, observations: Iterable[Observation] = ()) -> None:
+    def __init__(
+        self,
+        observations: Iterable[Observation] = (),
+        *,
+        hub_host_absolute: int = 50,
+        hub_host_ratio: float = 0.25,
+        hub_host_min_observations: int = 20,
+    ) -> None:
         self._tokens: dict[str, set[str]] = {}
+        self._token_weights: dict[str, dict[str, int]] = {}
         self._index: dict[str, set[str]] = defaultdict(set)
+        self._path_tokens: dict[str, set[str]] = {}
+        self._path_index: dict[str, set[str]] = defaultdict(set)
+        self.hub_host_absolute = hub_host_absolute
+        self.hub_host_ratio = hub_host_ratio
+        self.hub_host_min_observations = hub_host_min_observations
         for observation in observations:
             self.add(observation)
 
     def add(self, observation: Observation) -> None:
+        token_weights = {key.token: key.weight for key in observation.keys}
         tokens = observation.tokens
         self._tokens[observation.key] = tokens
+        self._token_weights[observation.key] = token_weights
         for token in tokens:
             self._index[token].add(observation.key)
+        path_tokens = {
+            token
+            for token in tokens
+            if not is_ambient_token(token, token_weights.get(token, 0))
+        }
+        self._path_tokens[observation.key] = path_tokens
+        for token in path_tokens:
+            self._path_index[token].add(observation.key)
 
     def tokens(self, node: str) -> set[str]:
         return self._tokens.get(node, set())
@@ -131,88 +127,50 @@ class TenantGraph:
         """True when A and B are joined through a third observation.
 
         The path must use two *distinct* shared keys (K1 for A↔C, K2 for C↔B).
-        A single key shared by all three would just be another direct overlap.
+        Ambient weight-one tokens remain available for direct veto diagnostics
+        but never enter this traversal index.
         """
         candidates: set[str] = set()
-        for token in self.tokens(a):
-            candidates |= self._index.get(token, set())
-        for token in self.tokens(b):
-            candidates |= self._index.get(token, set())
+        for token in self._path_tokens.get(a, set()):
+            candidates |= self._path_index.get(token, set())
+        for token in self._path_tokens.get(b, set()):
+            candidates |= self._path_index.get(token, set())
         candidates.discard(a)
         candidates.discard(b)
         for node in candidates:
-            common_a = self.tokens(a) & self.tokens(node)
-            common_b = self.tokens(b) & self.tokens(node)
+            common_a = self._path_tokens.get(a, set()) & self._path_tokens.get(node, set())
+            common_b = self._path_tokens.get(b, set()) & self._path_tokens.get(node, set())
             if not common_a or not common_b:
                 continue
             if (common_a - common_b) or (common_b - common_a):
                 return True
         return False
 
-
-#: Kinds whose values carry a suffix that a *twin* key duplicates.
-_SUFFIX_KINDS = frozenset({"host", "domain"})
-
-
-def _alias_group(token: str) -> tuple[str, str]:
-    """Collapse alias representations of ONE entity into a single L1 slot.
-
-    ``extract_keys`` deliberately emits more than one key for the same real
-    value so that evidence written by different rules can meet:
-    ``dest=ar-win-dc.attackrange.local`` also yields the short host
-    ``ar-win-dc`` and a ``domain`` twin of the FQDN, and a user's UPN also
-    yields the bare account name. Those are bridging keys, not independent
-    evidence.
-
-    Summing them as if they were independent made one shared host worth 6
-    instead of the documented 2 (``host`` 2 + short alias 2 + domain twin 2),
-    so any two alerts on a busy server cleared θ=3 on the hostname alone and
-    unrelated activity collapsed into one case. Grouping the aliases restores
-    the documented arithmetic: one shared host is 2, one shared account is 2,
-    and a pair needs genuine progression (L2) or graph proximity (L3) to pass.
-    """
-    kind, _, value = token.partition(":")
-    lowered = value.strip().lower()
-    if kind in _SUFFIX_KINDS:
-        return ("host", lowered.split(".", 1)[0])
-    if kind == "user":
-        return ("user", lowered.split("@", 1)[0].rsplit("\\", 1)[-1])
-    return (kind, lowered)
+    def candidate_pairs(self) -> set[tuple[str, str]]:
+        """Return every unordered pair that shares a positive-weight token."""
+        pairs: set[tuple[str, str]] = set()
+        for members in self._index.values():
+            ordered = sorted(members)
+            for left_index, left in enumerate(ordered):
+                for right in ordered[left_index + 1 :]:
+                    pairs.add((left, right))
+        return pairs
 
 
-def _is_ambient_token(token: str, weight: int) -> bool:
-    """True when the key is a bare ambient value (weak, and a name-space kind).
-
-    Weakness is how ``extract_keys`` records ambience: a hub host, a
-    high-frequency account and a well-known or tenant-wide domain are all
-    downgraded to ``WEIGHT_WEAK``. Alias twins are capped at medium and therefore
-    stay informative — they are the same fact as a real entity, not background.
-    """
-    if weight > WEIGHT_WEAK:
-        return False
-    kind, _, _ = token.partition(":")
-    return kind in AMBIENT_KINDS
-
-
-def _phase_rank(observation: Observation) -> int | None:
-    ranks = [_PHASE_ORDER[p] for p in observation.kill_chain if p in _PHASE_ORDER]
-    return min(ranks) if ranks else None
-
-
-def _l2(a: Observation, b: Observation, l1: int) -> int:
-    """Story overlap or kill-chain progression."""
-    if l1 < 2:
-        return 0
-    if set(a.stories) & set(b.stories):
-        return 1
-    rank_a, rank_b = _phase_rank(a), _phase_rank(b)
-    if rank_a is not None and rank_b is not None and rank_a != rank_b:
-        return 1
-    # Distinct techniques on a shared entity is the weakest form of progression:
-    # only counts when MITRE data exists on both sides.
-    if a.techniques and b.techniques and set(a.techniques) != set(b.techniques):
-        return 1
-    return 0
+def _pure_observation(observation: Observation) -> PureObservation:
+    return PureObservation(
+        key=observation.key,
+        alert_ids=tuple(observation.alert_ids),
+        tokens=frozenset(observation.tokens),
+        token_weights={key.token: key.weight for key in observation.keys},
+        role=observation.role,
+        stories=tuple(observation.stories),
+        kill_chain=tuple(observation.kill_chain),
+        techniques=tuple(observation.techniques),
+        time_quality_ok=observation.time_quality_ok,
+        first_seen=observation.first_seen,
+        last_seen=observation.last_seen,
+    )
 
 
 def score_pair(
@@ -221,92 +179,86 @@ def score_pair(
     *,
     graph: TenantGraph | None = None,
     role_overrides: Mapping[str, str] | None = None,
+    resolved_asset_tokens: frozenset[str] = frozenset(),
 ) -> PairScore:
     """Score two observations. ``role_overrides`` is accepted for signature
     stability but roles are already resolved onto each observation."""
     del role_overrides
-    shared_tokens = a.tokens & b.tokens
-    weights = {k.token: k.weight for k in a.keys}
-    weights.update({k.token: k.weight for k in b.keys})
-    # One slot per real value: the strongest alias in the group counts, the
-    # rest bridge rather than add (see ``_alias_group``). A group is ambient only
-    # when *every* token in it is ambient, so an alias twin can never launder a
-    # shared AD domain into evidence.
-    groups: dict[tuple[str, str], int] = {}
-    ambient: dict[tuple[str, str], bool] = {}
-    for token in shared_tokens:
-        weight = weights.get(token, 0)
-        group = _alias_group(token)
-        is_ambient = _is_ambient_token(token, weight)
-        if group not in groups:
-            groups[group] = weight
-            ambient[group] = is_ambient
-            continue
-        groups[group] = max(groups[group], weight)
-        ambient[group] = ambient[group] and is_ambient
-    # Ambient values contribute nothing. Counting them as 1 each let a
-    # tenant-wide domain lift a borderline pair (2) over θ=3, so it still widened
-    # campaigns even when it could not form one: on the 166-notable corpus,
-    # adding one tenant domain to every payload pulled 8 extra alerts into
-    # existing cases. Suppressed entirely, that run is identical to the run
-    # without the domain.
-    l1 = min(sum(weight for group, weight in groups.items() if not ambient[group]), L1_CAP)
-
-    veto: str | None = None
-    vetoed_by: tuple[str, ...] = ()
-    if roles_conflict(a.role, b.role):
-        veto = f"distinct_c2_framework:{a.role}|{b.role}"
-    elif groups and not any(not flag for flag in ambient.values()):
-        # Every shared value is ambient (hub hosts, high-frequency accounts,
-        # well-known or tenant-wide domains). Three of those used to reach θ=3
-        # on their own, which is how unrelated activity on one tenant domain
-        # correlated itself into a case. A pair needs at least one key that is
-        # actually specific to the two actions.
-        # Report the *values* an operator can act on (``domain:corp.local``), not
-        # the alias-group label the grouping uses internally (``host:corp``).
-        # When this veto fires every group is ambient, so every shared token is
-        # ambient too — the two views list the same evidence.
-        vetoed_by = tuple(
-            sorted(
-                token
-                for token in shared_tokens
-                if _is_ambient_token(token, weights.get(token, 0))
-            )
+    if not resolved_asset_tokens:
+        resolved_asset_tokens = frozenset(
+            {
+                *(f"host:{host}" for host in [*a.hosts, *b.hosts]),
+                *(f"domain:{domain}" for domain in [*a.domains, *b.domains]),
+            }
         )
-        veto = "ambient_keys_only:" + ",".join(vetoed_by)
+    pure_graph = None
+    if graph is not None:
+        pure_observations = []
+        for observation_key in graph._tokens:
+            pure_observations.append(
+                PureObservation(
+                    key=observation_key,
+                    tokens=frozenset(graph._tokens[observation_key]),
+                    token_weights=graph._token_weights[observation_key],
+                )
+            )
+        pure_graph = PureTenantGraph(
+            pure_observations,
+            hub_host_absolute=graph.hub_host_absolute,
+            hub_host_ratio=graph.hub_host_ratio,
+            hub_host_min_observations=graph.hub_host_min_observations,
+        )
 
-    # Doc §3.3: an alert whose time came from the alert clock (not the rule's
-    # event time) cannot earn context points — a 2-hour-late notable must not
-    # manufacture a kill-chain progression.
-    time_ok = a.time_quality_ok and b.time_quality_ok
-    l2 = _l2(a, b, l1) if time_ok else 0
-    l3 = 0
-    if time_ok and l1 >= 2 and graph is not None and graph.has_three_hop_path(a.key, b.key):
-        l3 = 1
-
-    return PairScore(
-        left=a.key,
-        right=b.key,
-        l1=l1,
-        l2=l2,
-        l3=l3,
-        shared=tuple(sorted(shared_tokens)),
-        veto=veto,
-        vetoed_by=vetoed_by,
+    core_pair = _core_score_pair(
+        _pure_observation(a),
+        _pure_observation(b),
+        graph=pure_graph,
+        resolved_asset_tokens=resolved_asset_tokens,
     )
+    return PairScore(
+        left=core_pair.left,
+        right=core_pair.right,
+        l1=core_pair.l1,
+        l2=core_pair.l2,
+        l3=core_pair.l3,
+        shared=core_pair.shared,
+        veto=core_pair.veto,
+        vetoed_by=core_pair.vetoed_by,
+    )
+
+
 
 
 def score_matrix(
     observations: Sequence[Observation],
     *,
     graph: TenantGraph | None = None,
+    candidate_pairs: set[tuple[str, str]] | None = None,
+    external_l3_pairs: set[tuple[str, str]] | None = None,
 ) -> list[PairScore]:
-    """Score every unordered pair. O(n²) — callers batch per tenant/window."""
+    """Score candidate pairs that can carry a shared-token L1 contribution."""
     index = graph or TenantGraph(observations)
+    by_key = {observation.key: observation for observation in observations}
+    pairs = index.candidate_pairs() if candidate_pairs is None else candidate_pairs
+    external_pairs = set(external_l3_pairs or ())
     out: list[PairScore] = []
-    for i, a in enumerate(observations):
-        for b in observations[i + 1 :]:
-            out.append(score_pair(a, b, graph=index))
+    for left_key, right_key in sorted(pairs):
+        left = by_key.get(left_key)
+        right = by_key.get(right_key)
+        if left is None or right is None or left_key == right_key:
+            continue
+        pair = score_pair(left, right, graph=index)
+        pair_key = tuple(sorted((left_key, right_key)))
+        if (
+            not pair.veto
+            and pair.l1 >= 2
+            and pair.l3 == 0
+            and pair_key in external_pairs
+            and left.time_quality_ok
+            and right.time_quality_ok
+        ):
+            pair = replace(pair, l3=1)
+        out.append(pair)
     return out
 
 

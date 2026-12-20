@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
-import { GraphEntityPanel, type GraphEntityRow } from './GraphEntityPanel';
+import {
+  EntityDetailCard,
+  fullEntityLabel,
+  GraphEntityPanel,
+  type GraphEntityRow,
+} from './GraphEntityPanel';
 
 const rows: GraphEntityRow[] = [
   {
@@ -51,6 +56,44 @@ const setup = (overrides: Partial<Parameters<typeof GraphEntityPanel>[0]> = {}) 
 };
 
 describe('GraphEntityPanel', () => {
+  it('marks deduplicated alerts in the entity detail timeline', () => {
+    render(
+      <EntityDetailCard
+        detail={{
+          label: 'win-dc-01',
+          kind: 'HOST',
+          timeline: {
+            firstObservation: null,
+            observations: [],
+            events: [
+              {
+                alertId: 'canonical-1',
+                at: '2026-12-02T11:24:00Z',
+                title: 'Canonical alert',
+                severity: 'high',
+                observation: 'credential_access:lsass',
+                deduplicated: false,
+                occurrenceCount: 1,
+              },
+              {
+                alertId: 'witness-1',
+                at: '2026-12-02T11:25:00Z',
+                title: 'Witness alert',
+                severity: 'high',
+                observation: 'credential_access:lsass',
+                deduplicated: true,
+                occurrenceCount: 3,
+              },
+            ],
+          },
+        }}
+      />
+    );
+
+    expect(screen.queryByText('deduplicated ×3')).toBeTruthy();
+    expect(screen.queryByText(/deduplicated ×1/)).toBeNull();
+  });
+
   it('switches to the cluster tab and reports a toggle', async () => {
     const onToggleCluster = vi.fn();
     setup({
@@ -99,6 +142,28 @@ describe('GraphEntityPanel', () => {
     expect(screen.getByText('win-dc-01')).toBeTruthy();
     expect(screen.getByText('9 links · 4 actions · 6 alerts')).toBeTruthy();
     expect(screen.getByText('administrator')).toBeTruthy();
+  });
+
+  it('gives entity labels the full row width outside hover actions', () => {
+    setup();
+
+    const label = screen.getByTestId('entity-row-label-host:win-dc-01');
+    expect(label.getAttribute('title')).toBe('win-dc-01');
+    expect(label.className).toContain('line-clamp-2');
+    expect(label.className).toContain('break-words');
+    expect(label.className).not.toContain('truncate');
+    const actions = screen.getByTestId('entity-hover-actions-host:win-dc-01');
+    expect(actions.className).not.toContain('bg-');
+    expect(actions.className).not.toContain('shadow-');
+    expect(actions).toBeTruthy();
+  });
+
+  it('restores a full entity label from its kind:value token', () => {
+    expect(fullEntityLabel(
+      'administrator@attackr…',
+      'user:administrator@attackrange.local',
+      'user'
+    )).toBe('administrator@attackrange.local');
   });
 
   it('filters by value and by type', async () => {

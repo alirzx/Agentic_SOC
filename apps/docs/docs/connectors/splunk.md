@@ -37,12 +37,30 @@ search index=agentic*
 | sort 0 - _time
 ```
 
-Then click **Sync** once (forces an immediate poll). Within seconds you should see:
+Saving the connector starts one poll at once, so the saved-search catalog and the
+first notables arrive without waiting for the 30-minute tick. Click **Sync** any
+time to force another poll. Within seconds you should see:
 
 - Connector card: `Events ingested` ≥ 3 (your lab has 3 notables in 90d)
 - **`/alerts` → Alerts tab**: one row per notable (not the Entities demo queue)
 
 Ongoing: scheduler re-polls every 30 minutes; only *new* notables become new alerts.
+
+The saved-search catalog (SPL, macro definitions, correlation annotations) is
+re-read from Splunk once every 24 hours, not on every poll. **Sync** forces a
+fresh read at any time.
+
+## Rule browser and persisted context
+
+Each Splunk connector card exposes a **View rules** action. The modal reads
+persisted saved-search context, including enabled/disabled status, schedule,
+dispatch window, SPL, and macros. Opening the modal does not call Splunk REST;
+it is tenant-scoped and backed by migration `108_splunk_rule_context.sql`.
+
+The connector scheduler refreshes stale context when a connector is prepared for
+polling or when **Sync** is used. The durable context is attached to every
+poll row through one batched tenant/connector loader, so rule metadata does not
+trigger a saved-search or macro REST request on the hot poll path.
 
 ## Architecture
 

@@ -19,6 +19,7 @@ if sys.platform == "win32":  # pragma: no cover
 import asyncio
 import contextlib
 import os
+from datetime import UTC, datetime
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -52,6 +53,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     graph = GraphProjector()
     await graph.connect()
     worker = CorrelationWorker(pool, graph=graph)
+    await worker.mark_lifecycle_start()
     task: asyncio.Task | None = None
     if settings.worker_enabled:
         task = asyncio.create_task(worker.run_forever(), name="correlation-worker")
@@ -80,6 +82,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     await task
             except asyncio.CancelledError:
                 pass
+
+        await worker.mark_lifecycle_stop()
         
         # 2. Close Neo4j driver
         try:
@@ -100,7 +104,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             logger.error("service.pool_close_timeout")
             # Force-close by clearing connections
             try:
-                await pool.terminate()
+                pool.terminate()
             except Exception as term_exc:
                 logger.warning("service.pool_terminate_failed", error=str(term_exc)[:100])
         except Exception as exc:
@@ -123,24 +127,98 @@ async def readyz() -> dict[str, object]:
     if pool is None:
         raise HTTPException(status_code=503, detail="database pool not initialised")
     try:
-        # Use a short timeout to fail fast
-        async def check_db():
+        async def check_ready():
             async with pool.acquire() as conn:
                 await conn.fetchval("SELECT 1")
-        
-        await asyncio.wait_for(check_db(), timeout=5.0)
-        tenants = len(await active_tenants(pool)) if pool else 0
+                tenant_count = await conn.fetchval(
+                    """
+                    SELECT count(DISTINCT tenant_id)
+                      FROM alerts
+                     WHERE created_at >= now() - make_interval(hours => $1)
+                    """,
+                    settings.lookback_hours,
+                )
+                heartbeat_rows = await conn.fetch(
+                    """
+                    SELECT status, worker_enabled, last_seen_at, last_success_at,
+                           last_error_at, last_error, cycles_total, cycles_failed
+                      FROM correlation_worker_status
+                     WHERE instance_id = $1
+                    """,
+                    settings.instance_id,
+                )
+                return int(tenant_count or 0), [dict(row) for row in heartbeat_rows]
+
+        tenants, heartbeat_rows = await asyncio.wait_for(check_ready(), timeout=5.0)
     except asyncio.TimeoutError:
         raise HTTPException(status_code=503, detail="database query timeout") from None
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=503, detail=f"database unavailable: {str(exc)[:100]}") from exc
+        detail = str(exc).replace("\r", " ").replace("\n", " ")[:200]
+        raise HTTPException(status_code=503, detail=f"database unavailable: {detail}") from exc
+
+    heartbeat = heartbeat_rows[0] if heartbeat_rows else None
     graph = getattr(app.state, "graph", None)
+
+    if not settings.worker_enabled:
+        return {
+            "status": "disabled",
+            "tenants_in_window": tenants,
+            "neo4j_projection_enabled": bool(graph and graph.enabled),
+            "owner": settings.owner,
+            "theta": settings.theta,
+            "worker_status": "disabled",
+        }
+
+    if heartbeat is None:
+        raise HTTPException(status_code=503, detail="correlation worker heartbeat missing")
+
+    worker_status = str(heartbeat["status"])
+    last_seen_at = heartbeat.get("last_seen_at")
+    if isinstance(last_seen_at, datetime) and last_seen_at.tzinfo is None:
+        last_seen_at = last_seen_at.replace(tzinfo=UTC)
+
+    stale = False
+    if isinstance(last_seen_at, datetime):
+        stale = (
+            datetime.now(UTC) - last_seen_at
+        ).total_seconds() > settings.heartbeat_stale_seconds
+
+    raw_error = heartbeat.get("last_error")
+    last_error = (
+        str(raw_error).replace("\r", " ").replace("\n", " ").strip()[:200]
+        if raw_error is not None
+        else None
+    ) or None
+
+    if worker_status in {"stopped", "degraded", "disabled"}:
+        raise HTTPException(
+            status_code=503,
+            detail=f"correlation worker {worker_status}: {last_error or 'no detail'}",
+        )
+    if stale:
+        raise HTTPException(
+            status_code=503,
+            detail="correlation worker heartbeat stale",
+        )
+    if worker_status not in {"healthy", "started"} or last_seen_at is None:
+        raise HTTPException(
+            status_code=503,
+            detail="correlation worker heartbeat not yet healthy",
+        )
+
     return {
         "status": "ready",
         "tenants_in_window": tenants,
-        "graph_enabled": bool(graph and graph.enabled),
+        "neo4j_projection_enabled": bool(graph and graph.enabled),
         "owner": settings.owner,
         "theta": settings.theta,
+        "worker_status": worker_status,
+        "last_seen_at": last_seen_at.isoformat() if last_seen_at else None,
+        "last_success_at": (
+            heartbeat.get("last_success_at").isoformat()
+            if isinstance(heartbeat.get("last_success_at"), datetime)
+            else None
+        ),
     }
 
 

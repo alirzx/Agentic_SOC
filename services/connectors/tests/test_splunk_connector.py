@@ -11,8 +11,8 @@ import httpx
 import pytest
 import respx
 from app.connectors.splunk import (
-    SplunkConnector,
     _DEFAULT_NOTABLE_SPL,
+    SplunkConnector,
     _is_replaceable_notable_search,
     _should_oneshot,
     mission_control_spl,
@@ -23,6 +23,39 @@ BASE = "https://splunk.test:8089"
 
 def _conn(**kw) -> SplunkConnector:
     return SplunkConnector(base_url=BASE, token="tok", **kw)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_fetch_rule_catalog_entries_fetches_enabled_saved_searches():
+    respx.get(f"{BASE}/servicesNS/-/-/saved/searches").mock(return_value=httpx.Response(
+        200,
+        json={"entry": [
+            {"name": "ESCU - Known Rule - Rule", "content": {
+                "search": "index=main | stats count by dest process_name",
+                "action.correlationsearch.enabled": "1",
+                "action.correlationsearch.annotations": '{"rule_id":"90599d85-dc2a-4d4c-8c59-9485c3665828","security_domain":"endpoint"}',
+            }},
+            {"name": "Custom Tenant Rule", "content": {
+                "search": "index=main | stats count by user src_ip | table user src_ip",
+                "action.correlationsearch.enabled": "1",
+            }},
+            {"name": "Disabled Rule", "content": {
+                "search": "index=main | stats count by dest",
+                "action.correlationsearch.enabled": "0",
+            }},
+        ]},
+    ))
+
+    entries = await _conn().fetch_rule_catalog_entries()
+
+    assert [entry["rule_name"] for entry in entries] == [
+        "ESCU - Known Rule - Rule",
+        "Custom Tenant Rule",
+    ]
+    assert entries[0]["rule_id"] == "90599d85-dc2a-4d4c-8c59-9485c3665828"
+    assert entries[0]["security_domain"] == "endpoint"
+    assert entries[1]["output_fields"] == ["src_ip", "user"]
 
 
 def test_mission_control_spl_tables_extracted_fields():
@@ -191,7 +224,8 @@ def test_order_and_checkpoint_filters_seen_and_advances():
     assert cp is not None
     assert cp["time"] == "2026-08-01T00:00:12Z"
     assert cp["id"] == "E12"
-    assert "E11" in cp["seen"] and "E12" in cp["seen"] and "E10" in cp["seen"]
+    assert cp["seen"] == ["E12"]
+    assert cp["scope"] == c._checkpoint_scope
 
 
 def test_checkpoint_not_advanced_when_nothing_new():
@@ -199,6 +233,41 @@ def test_checkpoint_not_advanced_when_nothing_new():
     c.set_checkpoint({"time": "2026-08-01T00:00:99Z", "id": "Z", "seen": ["Z"]})
     assert c._order_and_checkpoint([{"event_id": "E1", "_time": "2026-08-01T00:00:01Z"}]) == []
     assert c.get_checkpoint() is None
+
+
+def test_checkpoint_scope_mismatch_restarts_from_configured_earliest_time():
+    c = _conn(
+        query_mode="simple",
+        custom_search="search index=notable search_name=RuleA | head 10 | table _time _raw",
+        earliest_time="-30d@d",
+    )
+    c.set_checkpoint(
+        {
+            "time": "2026-12-06T21:10:56+03:30",
+            "id": "old-event",
+            "seen": ["old-event"],
+            "scope": "different-query-scope",
+        }
+    )
+
+    assert c._poll_earliest(1800) == "-30d@d"
+
+
+def test_timed_checkpoint_keeps_only_the_active_watermark_id():
+    c = _conn(query_mode="simple")
+
+    fresh = c._order_and_checkpoint([
+        {"event_id": "E1", "_time": "2026-08-01T00:00:10Z"},
+        {"event_id": "E2", "_time": "2026-08-01T00:00:11Z"},
+        {"event_id": "E3", "_time": "2026-08-01T00:00:12Z"},
+    ])
+
+    assert len(fresh) == 3
+    checkpoint = c.get_checkpoint()
+    assert checkpoint is not None
+    assert checkpoint["id"] == "E3"
+    assert checkpoint["seen"] == ["E3"]
+    assert checkpoint["scope"]
 
 
 def test_same_timestamp_distinct_ids_both_kept():
@@ -257,6 +326,51 @@ async def test_fetch_alerts_dispatches_configured_saved_search():
     assert len(out) == 1
     assert out[0]["external_id"] == "E1"
     assert out[0]["severity"] == "high"
+
+
+@pytest.mark.parametrize("terminal_state", ["FAILED", "PAUSED"])
+@respx.mock
+@pytest.mark.asyncio
+async def test_saved_search_failure_triggers_enabled_simple_fallback(terminal_state):
+    c = _conn(saved_search="My Search", fallback_to_simple_on_failure=True)
+    respx.post(url__regex=r".+/services/saved/searches/My%20Search/dispatch").mock(
+        return_value=httpx.Response(201, json={"sid": "SID-FAILED"})
+    )
+    respx.get(url__regex=r".+/services/search/jobs/SID-FAILED(\?.*)?$").mock(
+        return_value=httpx.Response(
+            200,
+            json={"entry": [{"content": {"dispatchState": terminal_state}}]},
+        )
+    )
+    respx.get(url__regex=r".+/services/search/jobs/SID-FAILED/results").mock(
+        return_value=httpx.Response(200, json={"results": []})
+    )
+    simple_job = respx.post(url__regex=r".+/services/search/jobs$").mock(
+        return_value=httpx.Response(201, json={"sid": "SID-SIMPLE"})
+    )
+    respx.get(url__regex=r".+/services/search/jobs/SID-SIMPLE(\?.*)?$").mock(
+        return_value=_done_status()
+    )
+    respx.get(url__regex=r".+/services/search/jobs/SID-SIMPLE/results").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "_time": "2026-08-01T00:00:00Z",
+                        "notable_id": "E-SIMPLE",
+                        "search_name": "Rule A",
+                    }
+                ]
+            },
+        )
+    )
+
+    out = await c.fetch_alerts(since_seconds=300)
+
+    assert simple_job.called
+    assert out[0]["external_id"] == "E-SIMPLE"
+    assert out[0]["raw_event"]["runbook_provenance"]["reason"] == "pipeline_failed"
 
 
 @respx.mock

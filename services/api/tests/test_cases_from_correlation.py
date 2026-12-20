@@ -9,6 +9,7 @@ scope wiring. The SQL paths are exercised end to end against the dev stack in
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -20,8 +21,8 @@ from app.api.v1.endpoints.cases import (
     ensure_new_case_has_evidence,
     partition_claimable_alerts,
     partition_correlation_alerts,
-    router as cases_router,
 )
+from app.api.v1.endpoints.cases import router as cases_router
 from fastapi import HTTPException
 from pydantic import ValidationError
 
@@ -141,6 +142,59 @@ def test_candidate_without_observations_still_promotes():
     assert candidate_observations({}) == []
 
 
+def test_refresh_case_projection_description_rebuilds_live_counts():
+    from app.api.v1.endpoints.cases import refresh_case_projection_description
+
+    stale = """Graph correlation grouped 30 observation(s) from 46 alert(s) on host:cao01vw121 into one campaign.
+
+Correlation score: 12
+Observations merged: 30
+Roles: impact
+"""
+
+    refreshed = refresh_case_projection_description(
+        stale,
+        observation_count=47,
+        alert_count=46,
+    )
+
+    assert "Graph correlation grouped 47 observation(s) from 46 alert(s)" in refreshed
+    assert "Observations merged: 47" in refreshed
+    assert "Observations merged: 30" not in refreshed
+
+
+def test_campaign_reuse_fallback_source_guard():
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "app"
+        / "api"
+        / "v1"
+        / "endpoints"
+        / "cases.py"
+    ).read_text(encoding="utf-8")
+
+    assert "campaign_prefix=f\"{fallback_prefix}%\"" in source
+    assert "tags->>'campaign_key' LIKE :campaign_prefix" in source
+    assert "description = :description" in source
+    assert "tags = COALESCE(tags, '{}'::jsonb) || CAST(:new_tags AS JSONB)" in source
+
+
+def test_projection_awaits_execute_before_fetchone():
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "app"
+        / "api"
+        / "v1"
+        / "endpoints"
+        / "cases.py"
+    ).read_text(encoding="utf-8")
+
+    assert "projection = (await db.execute(" in source
+    assert ")).fetchone()" in source
+
+
 def test_request_requires_at_least_one_alert():
     with pytest.raises(ValidationError):
         CreateCaseFromCorrelationRequest(
@@ -159,6 +213,19 @@ def test_request_rejects_short_campaign_key():
             normalizer_version="2.0.0",
             related_alert_ids=[uuid.uuid4()],
         )
+
+
+def test_request_accepts_tenant_hint():
+    tenant_id = uuid.uuid4()
+    body = CreateCaseFromCorrelationRequest(
+        campaign_key="credential-access|host:srv1",
+        score=7,
+        normalizer_version="2.0.0",
+        tenant_id_hint=tenant_id,
+        related_alert_ids=[uuid.uuid4()],
+    )
+
+    assert body.tenant_id_hint == tenant_id
 
 
 def test_request_accepts_observation_bundle():
@@ -184,6 +251,52 @@ def test_request_accepts_observation_bundle():
     assert body.observations[0].role == "credential_access:lsass"
 
 
+def test_request_accepts_explicit_target_case_attachment_contract():
+    case_id = uuid.uuid4()
+    body = CreateCaseFromCorrelationRequest(
+        campaign_key="credential-access|host:srv1",
+        score=4,
+        normalizer_version="2.5.0",
+        related_alert_ids=[uuid.uuid4()],
+        target_case_id=case_id,
+        attachment_source="active_case",
+        evidence_fingerprint="a" * 64,
+    )
+
+    assert body.target_case_id == case_id
+    assert body.attachment_source == "active_case"
+    assert body.evidence_fingerprint == "a" * 64
+
+
+@pytest.mark.parametrize(
+    "kind",
+    (
+        "process_name",
+        "url",
+        "file",
+        "registry",
+        "command",
+        "user_agent",
+        "signature",
+        "email_address",
+        "email_subject",
+        "service",
+        "registry_value",
+        "cloud_resource",
+        "certificate",
+    ),
+)
+def test_request_accepts_typed_entity_match_kind(kind):
+    body = CreateCaseFromCorrelationRequest(
+        campaign_key="credential-access|host:srv1",
+        score=3,
+        normalizer_version="2.2.0",
+        related_alert_ids=[uuid.uuid4()],
+        entity_matches=[{"kind": kind, "value": "typed-evidence"}],
+    )
+    assert body.entity_matches[0].kind == kind
+
+
 def test_request_rejects_unknown_entity_kind():
     with pytest.raises(ValidationError):
         CreateCaseFromCorrelationRequest(
@@ -196,13 +309,49 @@ def test_request_rejects_unknown_entity_kind():
 
 
 def test_route_is_registered_before_the_case_id_catch_all():
-    """/cases/{case_id} would shadow /cases/from-correlation if declared first."""
+    """/cases/{case_id} would shadow fixed routes if declared first."""
     paths = [route.path for route in cases_router.routes]
     assert "/cases/from-correlation" in paths
-    # Declared before the catch-all so it is matchable.
+    assert "/cases/correlation-decisions" in paths
     assert paths.index("/cases/from-correlation") < paths.index("/cases/{case_id}")
+    assert paths.index("/cases/correlation-decisions") < paths.index("/cases/{case_id}")
 
 
 def test_dedicated_scope_is_valid_and_accepted():
     assert "cases:write:correlation" in VALID_SCOPES
     assert "cases:write:correlation" in CORRELATION_WRITE_SCOPES
+
+
+def test_list_cases_searches_member_alerts_and_llm_payload():
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "app/api/v1/endpoints/cases.py"
+    ).read_text(encoding="utf-8")
+
+    assert "llm_payload::text ILIKE :search" in source
+    assert "case_observation_members" in source
+
+
+def test_existing_correlation_case_extension_does_not_overwrite_title():
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "app/api/v1/endpoints/cases.py"
+    ).read_text(encoding="utf-8")
+
+    update_start = source.index("UPDATE aisoc_cases", source.index("async def create_case_from_correlation"))
+    update_end = source.index("RETURNING *", update_start)
+    existing_case_update = source[update_start:update_end]
+
+    assert "title = :title" not in existing_case_update
+    assert "title = :description" not in existing_case_update
+
+
+def test_manual_attach_update_is_tenant_scoped():
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "app/api/v1/endpoints/cases.py"
+    ).read_text(encoding="utf-8")
+
+    assert "Alert.id.in_(alert_uuids)" in source
+    assert "Alert.tenant_id == tenant_id" in source
+    assert "or_(Alert.case_id.is_(None), Alert.case_id == case_uuid)" in source

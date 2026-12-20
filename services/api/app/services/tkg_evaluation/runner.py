@@ -36,6 +36,22 @@ logger = logging.getLogger(__name__)
 #: run, which sends only what is still unknown.
 MAX_SEND_PER_RUN = 60
 
+
+def _empty_graph_allows_send(readiness: dict, cfg: object, *, send_missing: bool) -> bool:
+    """A populated graph is not required before the opt-in send escape hatch."""
+    if not send_missing or not bool(getattr(cfg, "allow_send", False)):
+        return False
+    counts = readiness.get("counts") if isinstance(readiness, dict) else {}
+    if not isinstance(counts, dict) or int(counts.get("nodes") or 0) != 0:
+        return False
+    if readiness.get("error"):
+        return False
+    return any(
+        check.get("id") == "graph"
+        and "0 entities" in str(check.get("detail") or "")
+        for check in readiness.get("checks") or []
+    )
+
 #: Alerts one wave re-probes. Re-reading every queued alert on every wave made a
 #: wave slower than the poll interval, so a 60 s window fitted only three waves
 #: and the panel stopped at "3 of 12". Waves now take a rotating slice: 12 waves
@@ -318,8 +334,8 @@ async def _graph_failures(
 
 #: How long one wait pass may hold a run before it scores what it already has.
 #: A queue that never drains must not make the verdict unreachable, and a few
-#: hundred soft-dedup witnesses waiting on the graph must not hide the verdict the
-#: canonical alerts already earned. ``0`` restores the old open-ended wait.
+#: Hidden dedup occurrences must not hold the verdict the canonical winners earned.
+#: ``0`` restores an open-ended wait.
 WAIT_TIMEOUT_DEFAULT_S = 600.0
 
 
@@ -911,7 +927,7 @@ async def run_evaluation(
         # Graph-level readiness only. A single alert that never made it into the
         # graph is a *finding* (low coverage), not a reason to refuse the run.
         readiness = await tkg.readiness()
-        if not readiness.get("ready"):
+        if not readiness.get("ready") and not _empty_graph_allows_send(readiness, cfg, send_missing=send_missing):
             # Keep the distinction the probe already made: a 404 on a KB path
             # (or an id that is not a UUID) is ``tkg_kb_missing`` — a setting the
             # operator can fix in a minute — while a timeout, a 5xx or a
@@ -1027,11 +1043,9 @@ async def run_evaluation(
         live["attribution"] = attribution
         publish_live(force=True)
 
-        # Two passes, canonical first. On a real correlation case most of the set
-        # is soft-dedup witnesses (89 of 98), and a witness the graph has not
-        # projected yet must not hold the verdict the canonical members already
-        # earned: pass 1 resolves, sends, waits and *stores* a verdict, pass 2
-        # pushes the witnesses and re-scores. Ending the wait early — the button,
+        # Canonical winner pass only. Hidden loser occurrences are excluded before
+        # bundle construction, so they cannot hold the verdict or enlarge the graph
+        # payload. Ending the wait early — the button,
         # the timeout or a graph-side failure — never aborts the run: the later
         # stages still run and the row records what was left queued.
         poll_s = float(getattr(settings_obj, "AISOC_TKG_MATERIALISE_POLL_S", 5) or 5)
