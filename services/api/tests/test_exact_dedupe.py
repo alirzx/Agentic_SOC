@@ -382,6 +382,16 @@ def test_migration_134_allows_case_member_dedupe_behind_transaction_flag():
     assert "NEW.funnel_stage = 'deduplicated'" in m134
 
 
+def test_migration_119_opts_in_to_clearing_case_membership():
+    migrations = Path(__file__).resolve().parents[1] / "migrations"
+    m119 = (migrations / "119_correlation_dedup_hardening.sql").read_text(encoding="utf-8")
+    unlink_opt_in = m119.index("SELECT set_config('aisoc.allow_case_unlink', 'on', true);")
+    unlink_update = m119.index("UPDATE alerts\n   SET case_id = NULL")
+    first_commit = m119.index("COMMIT;")
+
+    assert 0 < unlink_opt_in < unlink_update < first_commit
+
+
 def test_witness_migrations_define_table_guards_and_backfill():
     migrations = Path(__file__).resolve().parents[1] / "migrations"
 

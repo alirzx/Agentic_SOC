@@ -162,7 +162,7 @@ async def _apply_one(conn: asyncpg.Connection, name: str, sql: str) -> tuple[str
             name,
         )
         return name, True, None
-    except Exception as exc:  # noqa: BLE001 — we intentionally continue on failure
+    except Exception as exc:  # noqa: BLE001 — return the migration error to the caller
         # Make sure the connection isn't left mid-transaction after a failure
         # (e.g. ``BEGIN`` succeeded but a subsequent statement raised).
         try:
@@ -242,7 +242,6 @@ async def main() -> None:
         pending = [p for p in files if p.name not in already]
         logger.info("%d migrations already applied; %d pending", len(already), len(pending))
 
-        failures: list[tuple[str, str]] = []
         for path in pending:
             sql = path.read_text(encoding="utf-8")
             name, ok, err = await _apply_one(conn, path.name, sql)
@@ -250,15 +249,7 @@ async def main() -> None:
                 logger.info("✓ applied %s", name)
             else:
                 logger.error("✗ failed %s: %s", name, err)
-                failures.append((name, err or ""))
-
-        if failures:
-            logger.warning("%d migrations failed; see logs above", len(failures))
-            # CI strict mode (Phase 3 migrations gate): any failed migration
-            # must fail the job instead of shipping a partially-applied
-            # schema that later boots "successfully" against missing tables.
-            if os.environ.get("AISOC_MIGRATIONS_STRICT", "").strip().lower() in {"1", "true", "yes", "on"}:
-                raise SystemExit(f"{len(failures)} migration(s) failed in strict mode")
+                raise SystemExit(f"Migration {name} failed: {err}")
     finally:
         await conn.close()
 
