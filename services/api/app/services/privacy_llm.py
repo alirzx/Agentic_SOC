@@ -257,6 +257,9 @@ async def safe_chat_post(
                 headers={"content-type": "application/json"},
             )
         except PrivacyEgressError:
+            from app._vendor.engine.audit import emit
+
+            emit("api", "rejected", backend="privacy", error="privacy_boundary")
             raise
         except (httpx.HTTPError, ValueError) as exc:
             raise PrivacyEgressError("provider_or_decode_failed") from exc

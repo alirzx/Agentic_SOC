@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -11,9 +12,11 @@ from uuid import UUID, uuid4
 
 import httpx
 
+from .audit import emit
 from .settings import RuntimeSettings
 from .v2 import PROFILES, VERSION, Attempt, Identity, Message, Observation, Options, Result, Usage
 
+SERVICE = "api" if "._vendor." in __name__ else "agents"
 FIXTURE = "11111111-1111-1111-1111-111111111111"
 NativeFixture = Callable[[Attempt], Awaitable[Result]]
 
@@ -55,7 +58,7 @@ class Run:
         self.client: httpx.AsyncClient | None = None
         self.closed = False
         self.uncertain = False
-        self.deadline = asyncio.get_running_loop().time() + settings.timeout_seconds
+        self.deadline = float("inf")  # Domain owner supplies the workflow deadline.
 
     def lookup(self, run_id: UUID, name: str, arguments: dict) -> Observation:
         """One synthetic evidence lookup, never forwarded to an external tool."""
@@ -107,7 +110,7 @@ class Run:
             raise ExecutionError("output_limit")
         now = asyncio.get_running_loop().time()
         remaining = self.deadline - now
-        limit = int(1000 * min(remaining, timeout if timeout is not None else s.timeout_seconds))
+        limit = int(1000 * min(remaining, s.timeout_seconds, timeout if timeout is not None else s.timeout_seconds))
         if limit < 1:
             raise ExecutionError("timeout")
         identity = Identity(
@@ -131,7 +134,10 @@ class Run:
         self.repairs += int(bool(repair_of))
         self.retries += int(bool(retry_of))
         self.retryable.discard(identity.turn_id)
+        started = time.monotonic()
+        category = None
         if s.telemetry:
+            emit(SERVICE, "started", identity=identity, backend=backend)
             self.events.append(Event(identity, "started"))
         usage = None
         state: Literal["completed", "failed", "cancelled", "unknown"] = "unknown"
@@ -147,29 +153,65 @@ class Run:
             if any(getattr(result, k) != v for k, v in identity):
                 raise ExecutionError("correlation")
             usage = result.usage
+            if asyncio.get_running_loop().time() >= deadline or self.closed or self.uncertain:
+                raise ExecutionError("late", usage)
+            if (
+                usage.output_tokens is not None
+                and request.options.max_tokens is not None
+                and usage.output_tokens > request.options.max_tokens
+            ):
+                raise ExecutionError("invalid_usage", usage)
             if result.error:
                 # A caller may explicitly re-enter privacy only for a known pre-provider failure.
                 if result.error == "provider" and usage.attempts == 0 and usage.tool_calls == usage.auxiliary_calls == 0:
                     self.retryable.add(identity.turn_id)
                 state = "failed"
                 raise ExecutionError(result.error, usage)
-            if asyncio.get_running_loop().time() >= deadline or self.closed or self.uncertain:
-                raise ExecutionError("late", usage)
             state = "completed"
             return result
+        except ExecutionError as exc:
+            category = (
+                exc.code
+                if exc.code
+                in {
+                    "provider",
+                    "denied",
+                    "invalid",
+                    "limit",
+                    "correlation",
+                    "late",
+                    "invalid_usage",
+                    "disabled",
+                    "capability",
+                    "timeout",
+                    "unauthorized",
+                    "duplicate",
+                    "busy",
+                    "invalid_response",
+                    "native_fixture_required",
+                }
+                else "unknown"
+            )
+            raise
         except asyncio.CancelledError:
+            category = "cancelled"
             state = "cancelled"
             raise
         except (TimeoutError, httpx.TimeoutException):
-            raise ExecutionError("timeout", usage) from None
+            category = "timeout"
+            raise ExecutionError(category, usage) from None
         except httpx.HTTPError:
-            raise ExecutionError("unavailable", usage) from None
+            category = "unavailable"
+            raise ExecutionError(category, usage) from None
         except ValueError:
-            raise ExecutionError("invalid_response", usage) from None
+            category = "invalid_response"
+            raise ExecutionError(category, usage) from None
         finally:
             if state in {"unknown", "cancelled"}:
                 self.uncertain = True
             self.events.append(Event(identity, state, usage))
+            if s.telemetry:
+                emit(SERVICE, state, identity=identity, backend=backend, started=started, error=category, usage=usage)
 
     async def _remote(self, request: Attempt, deadline: float) -> Result:
         if not self.client or not self.settings.hermes_enabled:
@@ -230,11 +272,10 @@ async def evaluation(tenant: str, workspace: str, *, native: NativeFixture | Non
     settings = RuntimeSettings()
     run = Run(settings, workspace, native)
     if settings.hermes_enabled:
-        if not settings.key_file:
-            raise ExecutionError("missing_key")
-        key = settings.key_file.read_text().strip()
-        if not key.isascii() or not key.isalnum() or len(key) < 32:
-            raise ExecutionError("invalid_key")
+        try:
+            key = settings.service_key()
+        except (ValueError, OSError):
+            raise ExecutionError("invalid_key") from None
         run.client = httpx.AsyncClient(
             base_url=settings.url,
             headers={"Authorization": "Bearer " + key},

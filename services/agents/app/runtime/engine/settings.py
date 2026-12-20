@@ -12,7 +12,9 @@ Backend = Literal["native", "hermes"]
 
 
 class RuntimeSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="AISOC_RUNTIME_", extra="forbid", frozen=True)
+    model_config = SettingsConfigDict(
+        env_prefix="AISOC_RUNTIME_", extra="forbid", frozen=True, hide_input_in_errors=True, allow_inf_nan=False
+    )
     backend: Backend = "native"
     hermes_enabled: bool = False
     routes: dict[str, Backend] = Field(default_factory=dict)
@@ -45,7 +47,28 @@ class RuntimeSettings(BaseSettings):
             raise ValueError("Hermes requires enablement and key file")
         return self
 
+    def service_key(self) -> str:
+        if not self.key_file or not self.key_file.is_file():
+            raise ValueError("missing key")
+        with self.key_file.open(encoding="ascii") as handle:
+            key = handle.read(258)
+        if not 32 <= len(key.strip()) <= 256 or len(key) >= 258 or not key.strip().isalnum():
+            raise ValueError("invalid key")
+        return key.strip()
+
     def select(self, profile: str) -> Backend:
         if profile not in PROFILES:
             raise ValueError("unknown workload")
         return self.routes.get(profile, self.backend)
+
+
+def startup_check() -> None:
+    """Check deployment configuration without granting access to any execution path."""
+    from pydantic_settings import SettingsError
+
+    try:
+        config = RuntimeSettings()
+        if config.hermes_enabled:
+            config.service_key()
+    except (SettingsError, ValueError, OSError):
+        raise RuntimeError("invalid or unreadable AISOC_RUNTIME configuration") from None

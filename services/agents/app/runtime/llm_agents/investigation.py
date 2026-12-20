@@ -149,7 +149,7 @@ async def run_llm_investigation(
         except InvestigationStructuredOutputError:
             raise
         except Exception as exc:  # noqa: BLE001
-            last_error = str(exc)
+            last_error = type(exc).__name__
             logger.warning("llm_investigation_step_failed", error=last_error)
             break
         if step.action == "conclude" and step.output is not None:
@@ -157,7 +157,6 @@ async def run_llm_investigation(
             output = validate_investigation_output(step.output, available_evidence_ids=available_ids)
             break
         if step.action == "tool" and step.tool:
-            tool_call_count += 1
             result, evidence = await execute_registry_tool(
                 registry,
                 context,
@@ -168,6 +167,7 @@ async def run_llm_investigation(
                 tool_call_count=tool_call_count,
                 reason=step.reason,
             )
+            tool_call_count += 1
             unavailable = _tool_unavailable_reason(result)
             evidence_items = evidence if isinstance(evidence, list) else ([evidence] if evidence else [])
             splunk_status = result.get("status") if isinstance(result, dict) else None
@@ -217,7 +217,12 @@ async def run_llm_investigation(
             status="INSUFFICIENT_EVIDENCE",
             uncertainties=[last_error or "investigation limits reached"],
         )
-    claims = output.claims
+    # Only grounded claims can become public findings or affect confidence.
+    claims = [claim for claim in output.claims if claim.status == "supported"]
+    if len(claims) < len(output.claims):
+        output.uncertainties.append("unsupported evidence references excluded")
+        if not claims:
+            output.status = "INSUFFICIENT_EVIDENCE"
     state.claims = claims
     state.uncertainties = list(output.uncertainties)
     state.open_questions = list(output.open_questions)
