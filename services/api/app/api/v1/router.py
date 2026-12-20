@@ -21,6 +21,7 @@ from app.api.v1.endpoints import (
     case_graph_views,
     case_merge,
     case_tkg_evaluation,
+    tkg_graph,
     tkg_knowledge,
     cases,
     community,
@@ -362,3 +363,4 @@ api_router.include_router(kpi.router)
 # Read-only toward the TKG and advisory toward the case.
 api_router.include_router(case_tkg_evaluation.router)
 api_router.include_router(tkg_knowledge.router)
+api_router.include_router(tkg_graph.router)

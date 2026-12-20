@@ -19,6 +19,7 @@ from app.api.v1.endpoints.auth import get_current_user
 from app.db.database import get_db
 from app.models.report import ReportArtefact, ReportTemplate
 from app.models.tenant import User
+from app.services.copilot_digest_context import build_report_digest
 from app.services.digest_html import render_digest_html
 from app.services.digest_pdf import WeasyPrintUnavailableError, render_digest_pdf
 from app.services.executive_digest import ExecutiveDigest, build_weekly_digest
@@ -200,8 +201,67 @@ async def get_artefact(
 
 
 # ---------------------------------------------------------------------------
-# Executive weekly digest (WS-G2)
+# Executive digests (WS-G2) — weekly + daily
 # ---------------------------------------------------------------------------
+
+
+def _render_digest(
+    digest: ExecutiveDigest,
+    fmt: str,
+    *,
+    filename_prefix: str,
+) -> ExecutiveDigest | HTMLResponse | Response:
+    if fmt == "html":
+        return HTMLResponse(content=render_digest_html(digest))
+
+    if fmt == "pdf":
+        try:
+            pdf_bytes = render_digest_pdf(digest)
+        except WeasyPrintUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+        filename = f"{filename_prefix}-{digest.period.start.date()}.pdf"
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    return digest
+
+
+@router.get(
+    "/digest/daily",
+    summary="SOC daily digest (JSON, print-ready HTML, or PDF)",
+    response_model=None,
+)
+async def daily_digest(
+    fmt: str = Query("json", alias="format", pattern="^(json|html|pdf)$"),
+    period_start: datetime | None = Query(None, description="ISO timestamp; defaults to now-24h"),
+    period_end: datetime | None = Query(None, description="ISO timestamp; defaults to now"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ExecutiveDigest | HTMLResponse | Response:
+    """Build a deterministic last-24h digest for the caller's tenant."""
+    if period_start and period_end and period_start >= period_end:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="period_start must be earlier than period_end",
+        )
+
+    if period_start is not None or period_end is not None:
+        digest = await build_weekly_digest(
+            db,
+            current_user.tenant_id,
+            period_start=period_start,
+            period_end=period_end,
+        )
+    else:
+        digest = await build_report_digest(db, current_user.tenant_id, "daily")
+
+    return _render_digest(digest, fmt, filename_prefix="aisoc-daily-digest")
 
 
 @router.get(
@@ -242,22 +302,4 @@ async def weekly_digest(
         period_end=period_end,
     )
 
-    if fmt == "html":
-        return HTMLResponse(content=render_digest_html(digest))
-
-    if fmt == "pdf":
-        try:
-            pdf_bytes = render_digest_pdf(digest)
-        except WeasyPrintUnavailableError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=str(exc),
-            ) from exc
-        filename = f"aisoc-digest-{digest.period.start.date()}.pdf"
-        return Response(
-            content=pdf_bytes,
-            media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-        )
-
-    return digest
+    return _render_digest(digest, fmt, filename_prefix="aisoc-digest")

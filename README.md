@@ -15,7 +15,7 @@ Self-hostable AI Security Operations Center from [Soorin Security](https://soori
 
 ## Run it locally
 
-This is **your** fork. Demo images are **built from this repo** (not upstream GHCR), so playbooks, agents, and other local changes are in the containers.
+The local demo builds application images from this checkout. Its seeded data and configuration are for local evaluation. Server 55 uses a separately qualified production revision and operator-managed configuration.
 
 ```bash
 git clone https://github.com/SoorinSecurity/Agentic_SOC.git
@@ -81,19 +81,113 @@ The orchestrator lives in [`services/agents/`](services/agents/). Soorin runtime
 
 ## Architecture
 
-Connectors → ingest (OCSF) → Kafka → fusion / detection / agents → Postgres + console.
+The Server 55 SOC stores alerts, cases, investigations, workspace bindings and delivery receipts in PostgreSQL. ClickHouse and Neo4j support optional adapters in other deployment profiles. Server 55 uses its existing PostgreSQL, Redis, Kafka and ZooKeeper services.
 
-Apps: `apps/web` (Next.js), `apps/docs`. Backend under `services/` (api, agents, fusion, connectors, ingest, …). Local compose: [`infra/compose/`](infra/compose/).
+| Component | Responsibility |
+|---|---|
+| Connectors, Go Ingest, Kafka | Collect, normalize and transport source events. |
+| Fusion and PostgreSQL | Correlate alerts and commit eligible alerts with their TKG outbox records. |
+| API and Web | Enforce workspace access and present cases, evidence, and investigation status. |
+| Agents and privacy gateway | Run the four Investigator stages and protect model-bound data. |
+| Redis and Realtime | Maintain the active run poll view and stream updates to the console. |
+| TKG Sync and Reconcile | Submit frozen records and track materialization receipts. These workers share the API image. |
+
+### Platform
+
+```mermaid
+flowchart LR
+  Connectors --> Ingest --> Kafka --> Fusion --> Postgres
+  Postgres --> API --> Console
+  Agents --> Postgres
+  Agents --> Realtime --> Console
+```
+
+### Splunk to knowledge
+
+```mermaid
+flowchart LR
+  Splunk --> Connector --> GoIngest[Go ingest] --> Kafka --> Fusion --> PG[SOC PostgreSQL]
+  PG --> Outbox --> Sync[TKG Sync] --> TKG[Soorin TKG] --> Reconcile
+  Reconcile --> PG
+```
+
+### Workspace bindings
+
+```mermaid
+flowchart LR
+  Workspace --> Binding[Authorized workspace binding]
+  Connector --> Binding
+  Binding --> Source[TKG source] --> KB[Knowledge base]
+  Binding --> Roles[Scoped reader, ingest and diagnostics credentials]
+```
+
+### Investigation
+
+```mermaid
+flowchart LR
+  Resource[Alert or Case] --> Recon --> Forensic --> Responder --> ReportWriter --> Ledger
+  Recon --> Tools[Bounded, read-only TKG tools]
+```
+
+### Protected model calls
+
+```mermaid
+flowchart LR
+  Context[Workspace-scoped prompt] --> Encode[DLP encode] --> Budget[Protected-request admission]
+  Budget --> Provider --> Decode[DLP decode] --> Result[Local validated output]
+```
+
+### Delivery lifecycle
+
+```mermaid
+flowchart LR
+  Pending[Not submitted] --> Submitting
+  Submitting --> Receipt[Pending materialization] --> Bound
+  Submitting --> Retry[Retry scheduled] --> Submitting
+  Submitting --> Quarantined
+  Receipt -->|Recoverable| Receipt
+  Receipt -->|Terminal failure| Quarantined
+```
+
+### Runtime budgets
+
+```mermaid
+flowchart LR
+  Env[Operator environment] --> Compose --> Settings[Validated service settings]
+  Profile[Recon profile defaults] --> Settings
+  Settings --> Planner[Planner admission]
+  Settings --> Reserve[Final assessment reservation]
+  Planner --> Provider[Model provider]
+  Reserve --> Planner
+  Provider --> Reconcile[Reported usage reconciles admission estimates]
+  Reconcile --> Ledger[Run ledger and estimated USD costs]
+```
+
+### State synchronization
+
+```mermaid
+flowchart LR
+  Runner[Investigation runner] --> Ledger[PostgreSQL ledger]
+  Runner --> Redis[Redis poll store]
+  Runner --> Realtime[Realtime step notifications]
+  Ledger --> Poll[Authorized run status API]
+  Redis --> Poll --> Console
+  Realtime --> Console
+```
+
+[Runtime configuration](docs/deployment/SOC_INVESTIGATION_CONFIGURATION.md) · [Source qualification](docs/deployment/SOC_RUNTIME_HARDENING.md) · [Server 55 release and acceptance](docs/deployment/SERVER55_SOC_BUILD.md)
+
+Displayed USD costs are usage-based estimates. Provider invoices are reconciled separately.
 
 ---
 
 ## What's in the box
 
 - **83 click-and-connect data connectors** (EDR/XDR, SIEM, NDR, cloud, CNAPP, identity, SaaS, VCS, K8s audit, network) with schema-driven config, live `Test connection`, and vault-encrypted secrets. Federated search across Splunk SPL / Sentinel KQL / Elastic ES|QL / QRadar AQL. Walkthrough: [`apps/docs/docs/connectors/index.md`](apps/docs/docs/connectors/index.md).
-- End-to-end SIEM spine: connector ingest → ClickHouse lake → detection corpus → fused alert.
+- Connector ingest → Kafka → fused alerts in PostgreSQL, with an optional TKG outbox.
 - Autonomous triage with copilot / dry-run response by default (human approval for real actions).
 - Investigation Rail + replayable Investigation Ledger.
-- Optional workspace-scoped TKG delivery coverage and run-specific historical evidence in the Case TKG tab. [Integration and operator guide](docs/deployment/SERVER55_TKG_QUALIFICATION.md) · [Sprint 4 qualification](docs/deployment/TKG_SPRINT4_FINAL_QUALIFICATION.md)
+- Optional workspace-scoped TKG delivery coverage and run-specific historical evidence in the Case TKG tab. [Integration and operator guide](docs/deployment/SERVER55_TKG_QUALIFICATION.md) · [Sprint 4 qualification](docs/deployment/TKG_SPRINT4_FINAL_QUALIFICATION.md) · [Derived decisions and Case membership](docs/deployment/SOC_DERIVED_KNOWLEDGE_V1.md)
 - Hunt-as-Code and `/hunt` workbench.
 - Soorin golden playbooks and technique mapping under `playbooks/doc/` and `services/agents/app/runtime/playbooks/`.
 
@@ -114,12 +208,12 @@ Apps: `apps/web` (Next.js), `apps/docs`. Backend under `services/` (api, agents,
 - Email: [info@soorinsec.ir](mailto:info@soorinsec.ir)
 - LinkedIn: [soorinsec](https://www.linkedin.com/company/soorinsec)
 
-Internal env vars and Docker service names still use the `AISOC_*` prefix so the runtime does not break. That is expected.
+Runtime environment variables use the existing `AISOC_*` prefix.
 
 ---
 
 ## License
 
-[MIT](LICENSE) — original upstream contributors; this fork is maintained by Soorin Security.
+[MIT](LICENSE). Maintained by Soorin Security and the contributor community.
 
 [Report a bug](https://github.com/SoorinSecurity/Agentic_SOC/issues) · [Docs](apps/docs/)

@@ -9,7 +9,6 @@ corroborated-AI priors and never auto-closes a prior true-positive.
 from __future__ import annotations
 
 import pytest
-from app.core.cost_governor import get_governor
 from app.memory import institutional
 from app.memory.outcomes import (
     AI,
@@ -19,7 +18,7 @@ from app.memory.outcomes import (
     should_auto_suppress,
 )
 from app.workers import fused_alert_consumer as worker_mod
-from app.workers.fused_alert_consumer import FusedAlertTriageWorker, build_state
+from app.workers.fused_alert_consumer import FusedAlertTriageWorker, build_state, evidence_signature
 
 pytestmark = pytest.mark.asyncio
 
@@ -63,6 +62,8 @@ def _isolate(monkeypatch):
     monkeypatch.setattr(worker_mod.ledger_module, "record_suppression", _rec_supp)
     monkeypatch.setenv("AISOC_DETERMINISTIC", "1")
     monkeypatch.setenv("AISOC_AGENT_ESCALATE_TO_GRAPH", "0")
+    monkeypatch.setenv("AISOC_AGENT_MEMORY_SUPPRESSION", "1")
+    monkeypatch.setenv("AISOC_AGENT_MEMORY_WRITEBACK", "1")
     monkeypatch.setattr(worker_mod, "resolve_llm_config", _fake_cfg)
     yield
     institutional._FALLBACK.clear()
@@ -81,7 +82,7 @@ async def _fake_cfg(_tenant):  # noqa: ANN001
 def _signature(message: dict) -> str:
     state = build_state(message)
     assert state is not None
-    return get_governor().evidence_fingerprint(str(state.tenant_id), state.raw_alert)
+    return evidence_signature(state)
 
 
 # ── unit: trust gate ─────────────────────────────────────────────────────────

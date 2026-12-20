@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -54,6 +56,10 @@ class Settings(BaseSettings):
     legacy_fusion_correlator_enabled: bool = Field(
         default=False,
         alias="AISOC_LEGACY_FUSION_CORRELATOR",
+    )
+
+    alert_content_dedup_mode: Literal["off", "shadow", "enforce"] = Field(
+        default="off", alias="AISOC_ALERT_CONTENT_DEDUP_MODE",
     )
 
     # Phase A1 — archive every normalized OCSF event into the ClickHouse event

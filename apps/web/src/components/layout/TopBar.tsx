@@ -3,7 +3,6 @@
 import { useEffect, useState } from 'react';
 import { usePathname } from 'next/navigation';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
-import { TimeWindowSelector } from './TimeWindowSelector';
 import { TenantSwitcher } from './TenantSwitcher';
 import { RoleBadge } from './RoleBadge';
 import { useTenant } from './TenantProvider';
@@ -25,6 +24,7 @@ const routeLabels: Record<string, { title: string; description: string }> = {
   '/hunt': { title: 'Threat Hunting', description: 'Proactive threat hunts and queries' },
   '/detection': { title: 'Detection Rules', description: 'SIEM detection rules and tuning' },
   '/threat-intel': { title: 'Threat Intelligence', description: 'IOC lookup and threat feeds' },
+  '/graph-explorer': { title: 'Graph Explorer', description: 'Explore entities, relationships and evidence' },
   '/graph': { title: 'Attack Graph', description: 'Visualize relationships across alerts and assets' },
   '/copilot': { title: 'AI Copilot', description: 'AI-assisted investigation and triage' },
   '/playbooks': { title: 'Playbooks', description: 'Automated response and SOAR workflows' },
@@ -169,17 +169,8 @@ export function TopBar({ demoOffset = false }: TopBarProps) {
         </button>
       </div>
 
-      {/* Right: time window, tenant, role badge, clock, theme toggle, notifications, user */}
+      {/* Right: tenant, role badge, clock, theme toggle, notifications, user */}
       <div className="flex items-center gap-3">
-        {/*
-          v1.5 W4: Global time-window selector. Lives next to the tenant
-          switcher in the TopBar so every page reads from the same context.
-          Hidden on small screens to keep the bar from wrapping.
-        */}
-        <div className="hidden md:block">
-          <TimeWindowSelector />
-        </div>
-
         {/*
           v1.5 W5: Tenant switcher. For MSSP parents this is a dropdown of
           tenants they can pivot into; for standalone tenants this collapses

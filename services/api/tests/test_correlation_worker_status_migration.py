@@ -4,7 +4,7 @@ from pathlib import Path
 MIGRATION = (
     Path(__file__).resolve().parents[1]
     / "migrations"
-    / "102_correlation_worker_status.sql"
+    / "121_correlation_worker_status.sql"
 )
 
 

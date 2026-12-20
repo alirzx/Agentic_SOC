@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import uuid
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any
 
@@ -47,6 +48,7 @@ class LedgerPersistError(RuntimeError):
 
 
 _POOL: asyncpg.Pool | None = None
+_COORDINATOR_POOL: asyncpg.Pool | None = None
 _KAFKA_PRODUCER: Any | None = None
 
 
@@ -80,8 +82,40 @@ async def get_pool() -> asyncpg.Pool | None:
         return None
 
 
+async def open_coordinator_pool():
+    """Called once during startup, before any worker. Never fall back after a connection error."""
+    global _COORDINATOR_POOL
+    dsn = os.getenv("AISOC_INVESTIGATION_DATABASE_URL", "").strip()
+    if not dsn or _COORDINATOR_POOL is not None:
+        return await coordinator_pool()
+    default = await get_pool()
+    if default is None:
+        raise ValueError("Missing Agents database")
+    pool = await asyncpg.create_pool(dsn=_normalise_dsn(dsn), min_size=1, max_size=4, command_timeout=10)
+    try:
+        identity = "SELECT current_database(),inet_server_addr(),inet_server_port()"
+        if await pool.fetchrow(identity) != await default.fetchrow(identity):
+            raise ValueError("Investigation database must match the Agents database")
+    except BaseException:
+        await pool.close()
+        raise
+    _COORDINATOR_POOL = pool
+    return pool
+
+
+async def coordinator_pool():
+    if _COORDINATOR_POOL is not None:
+        return _COORDINATOR_POOL
+    if os.getenv("AISOC_INVESTIGATION_DATABASE_URL", "").strip():
+        raise LedgerPersistError("Restricted database has not been initialized")
+    return await get_pool()
+
+
 async def close_pool() -> None:
-    global _POOL
+    global _POOL, _COORDINATOR_POOL
+    if _COORDINATOR_POOL is not None:
+        await _COORDINATOR_POOL.close()
+        _COORDINATOR_POOL = None
     if _POOL is not None:
         await _POOL.close()
         _POOL = None
@@ -122,7 +156,8 @@ async def resolve_tenant(tenant_ref: str) -> uuid.UUID | None:
 async def _set_rls_context(conn: asyncpg.Connection, tenant_id: uuid.UUID) -> None:
     """Match the API service's set_rls_context — required so the audit-log
     immutability trigger and tenant policies allow our INSERTs."""
-    await conn.execute("SELECT set_config('app.tenant_id', $1, true)", str(tenant_id))
+    from app.coordinator.intents import scope
+    await scope(conn, tenant_id)
 
 
 async def start_run(
@@ -142,7 +177,7 @@ async def start_run(
         return None
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             tenant_id = await _resolve_tenant_id(conn, tenant_ref)
             if tenant_id is None:
                 # Loud, not debug (issue #601): the Investigation Ledger is a
@@ -210,7 +245,7 @@ async def record_event(
     ts = timestamp or datetime.utcnow()
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             await _set_rls_context(conn, tenant_id)
             await conn.execute(
                 """
@@ -257,7 +292,7 @@ async def find_event_id_by_seq(
     if pool is None:
         return None
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             await _set_rls_context(conn, tenant_id)
             row = await conn.fetchrow(
                 """
@@ -302,7 +337,7 @@ async def record_artifact(
     size = len(content.encode("utf-8"))
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             await _set_rls_context(conn, tenant_id)
             await conn.execute(
                 """
@@ -339,27 +374,29 @@ async def complete_run(
     status: str,
     error: str | None = None,
     iterations: int = 0,
-    total_tokens: int = 0,
-    total_cost_usd: float = 0.0,
+    total_tokens: int | None = None,
+    total_cost_usd: float | None = None,
+    model_used: str | None = None,
 ) -> None:
-    """Finalise the run. Status should be 'completed' or 'failed'."""
+    """Transition a running row to a terminal state once."""
     pool = await get_pool()
     if pool is None:
         return
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             await _set_rls_context(conn, tenant_id)
-            await conn.execute(
+            outcome = await conn.execute(
                 """
                 UPDATE investigation_runs
                    SET status = $2,
                        error = $3,
                        iterations = $4,
-                       total_tokens = $5,
-                       total_cost_usd = $6,
+                       total_tokens = COALESCE($5::integer, total_tokens),
+                       total_cost_usd = COALESCE($6::numeric, total_cost_usd),
+                       model_used = COALESCE($7, model_used),
                        completed_at = now()
-                 WHERE id = $1
+                 WHERE id = $1 AND tenant_id = $8 AND status = 'running'
                 """,
                 run_id,
                 status,
@@ -367,7 +404,11 @@ async def complete_run(
                 iterations,
                 total_tokens,
                 total_cost_usd,
+                model_used,
+                tenant_id,
             )
+            if outcome != "UPDATE 1":
+                return
             logger.info(
                 "ledger.run_completed",
                 run_id=str(run_id),
@@ -378,11 +419,11 @@ async def complete_run(
         logger.warning(
             "ledger.complete_run_failed",
             run_id=str(run_id),
-            error=str(exc),
+            error_type=type(exc).__name__,
         )
 
 
-async def fetch_run(run_id: uuid.UUID) -> dict[str, Any] | None:
+async def fetch_run(run_id: uuid.UUID, tenant=None) -> dict[str, Any] | None:
     """Load one ``investigation_runs`` row (+ latest report_md artifact).
 
     Used by poll endpoints when the Redis/in-memory run store misses after an
@@ -392,10 +433,13 @@ async def fetch_run(run_id: uuid.UUID) -> dict[str, Any] | None:
     if pool is None:
         return None
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
+            if tenant:
+                await _set_rls_context(conn, uuid.UUID(str(tenant)))
             row = await conn.fetchrow(
                 """
                 SELECT id, tenant_id, case_id, alert_summary, model_used,
+                       COALESCE(raw_alert->>'id', raw_alert->>'alert_id') AS source_alert_id,
                        status, error, started_at, completed_at
                   FROM investigation_runs
                  WHERE id = $1
@@ -417,6 +461,18 @@ async def fetch_run(run_id: uuid.UUID) -> dict[str, Any] | None:
             )
             if isinstance(report, str) and report.strip():
                 data["report_md"] = report
+            report_fa = await conn.fetchval(
+                """
+                SELECT content
+                  FROM investigation_artifacts
+                 WHERE run_id = $1 AND kind = 'report_md_fa'
+                 ORDER BY created_at DESC
+                 LIMIT 1
+                """,
+                run_id,
+            )
+            if isinstance(report_fa, str) and report_fa.strip():
+                data["report_md_fa"] = report_fa
             return data
     except Exception as exc:  # noqa: BLE001
         logger.warning("ledger.fetch_run_failed", run_id=str(run_id), error=str(exc))
@@ -430,6 +486,53 @@ def _coerce_uuid(value: Any) -> uuid.UUID | None:
         return None
 
 
+# Task-local fencing token. Never trust a token from the Kafka payload.
+triage_owner: ContextVar[uuid.UUID | None] = ContextVar("triage_owner", default=None)
+
+
+async def claim_triage(conn, tenant_id, alert_id, owner):
+    claimed = await conn.fetchval(
+        """UPDATE alerts SET triage_lease_owner=$3,
+                  triage_lease_until=clock_timestamp()+interval '5 minutes',
+                  triage_ambiguous_reclaims=triage_ambiguous_reclaims+
+                      CASE WHEN triage_lease_owner IS NULL THEN 0 ELSE 1 END
+           WHERE tenant_id=$1 AND id=$2 AND canonical_content_version='splunk-content-v1'
+             AND (triage_lease_until IS NULL OR triage_lease_until<=clock_timestamp())
+           RETURNING id""", tenant_id, alert_id, owner,
+    )
+    if not claimed:
+        raise LedgerPersistError("canonical_triage_busy")
+
+
+async def finish_triage_claim(conn, tenant_id, alert_id, owner):
+    # This update holds the row until the verdict transaction commits.
+    finished = await conn.fetchval(
+        """UPDATE alerts SET triage_lease_owner=NULL,triage_lease_until=NULL
+           WHERE tenant_id=$1 AND id=$2 AND triage_lease_owner=$3
+             AND triage_lease_until>clock_timestamp() RETURNING id""",
+        tenant_id, alert_id, owner,
+    )
+    if not finished:
+        raise LedgerPersistError("canonical_triage_ownership_lost")
+
+
+async def lock_canonical_triage(conn, tenant_id: uuid.UUID, alert_id: uuid.UUID, run_id: uuid.UUID) -> bool:
+    """Verify ownership and check the verdict under the same run-local lock."""
+    await _set_rls_context(conn, tenant_id)
+    if not await conn.fetchval(
+        """SELECT EXISTS(SELECT 1 FROM alerts WHERE id=$1 AND tenant_id=$2
+           AND canonical_content_version='splunk-content-v1')""", alert_id, tenant_id,
+    ):
+        raise LedgerPersistError("canonical_alert_unavailable")
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"triage:{tenant_id}:{run_id}")
+    return await conn.fetchval(
+        """SELECT EXISTS(SELECT 1 FROM investigation_runs r JOIN investigation_events e
+           ON (e.run_id,e.tenant_id)=(r.id,r.tenant_id)
+           WHERE r.id=$1 AND r.tenant_id=$2 AND r.status='completed' AND e.kind='triage_verdict')""",
+        run_id, tenant_id,
+    )
+
+
 async def persist_auto_triage(
     *,
     run_id: uuid.UUID,
@@ -438,6 +541,7 @@ async def persist_auto_triage(
     alert_summary: str,
     raw_alert: dict[str, Any] | None,
     tier: str,
+    coordinate: bool = False,
     verdict: str,
     confidence: float,
     rationale: str,
@@ -447,6 +551,7 @@ async def persist_auto_triage(
     iterations: int = 0,
     tokens: int = 0,
     cost_usd: float = 0.0,
+    model_version: str | None = None,
 ) -> bool:
     """Durably record an auto-triage outcome (issue #571) in ONE transaction:
 
@@ -465,11 +570,14 @@ async def persist_auto_triage(
     :class:`LedgerPersistError` on a real DB error so the caller can retry /
     dead-letter. A completed run therefore always carries a non-null verdict.
     """
-    pool = await get_pool()
+    pool = await coordinator_pool() if coordinate else await get_pool()
     if pool is None:
         return False
 
     verdict = (verdict or "").strip() or "needs_review"
+    from app.agents.dispositions import normalize_disposition
+
+    canonical_verdict = normalize_disposition(verdict, default="")
     recommendations = proposed_actions or []
     alert_uuid = _coerce_uuid(alert_id)
 
@@ -479,8 +587,19 @@ async def persist_auto_triage(
             if tenant_id is None:
                 logger.debug("ledger.auto_triage_skip", reason="unknown_tenant", tenant_ref=tenant_ref)
                 return False
-            await _set_rls_context(conn, tenant_id)
             async with conn.transaction():
+                if coordinate:
+                    from app.coordinator.intents import scope
+                    await scope(conn, tenant_id)
+                else:
+                    await _set_rls_context(conn, tenant_id)
+                owner = triage_owner.get()
+                if owner is not None:
+                    # Use the same lock order as replay so verdict lookup
+                    # cannot race lease release and reacquisition.
+                    if await lock_canonical_triage(conn, tenant_id, alert_uuid, run_id):
+                        raise LedgerPersistError("canonical_triage_already_completed")
+                    await finish_triage_claim(conn, tenant_id, alert_uuid, owner)
                 await conn.execute(
                     """
                     INSERT INTO investigation_runs
@@ -498,7 +617,7 @@ async def persist_auto_triage(
                     json.dumps(raw_alert or {}),
                     f"kafka:auto_triage:{tier}",
                 )
-                await conn.execute(
+                event_insert = await conn.execute(
                     """
                     INSERT INTO investigation_events
                       (id, run_id, tenant_id, seq, ts, kind, agent, summary,
@@ -515,7 +634,10 @@ async def persist_auto_triage(
                     json.dumps(
                         {
                             "verdict": verdict,
+                            "canonical_verdict": canonical_verdict or None,
                             "confidence": confidence,
+                            "decision_source": tier,
+                            "model_version": model_version,
                             "rationale": rationale,
                             "findings": findings or [],
                             "proposed_actions": recommendations,
@@ -523,17 +645,22 @@ async def persist_auto_triage(
                         }
                     ),
                 )
+                # A replay retains the original authoritative event, summary and
+                # outbox revision. It does not reapply a newly generated verdict.
+                if event_insert == "INSERT 0 0":
+                    return True
                 await conn.execute(
                     """
                     UPDATE investigation_runs
                        SET status = 'completed', iterations = $2,
                            total_tokens = $3, total_cost_usd = $4, completed_at = now()
-                     WHERE id = $1
+                     WHERE id = $1 AND tenant_id = $5
                     """,
                     run_id,
                     iterations,
                     tokens,
                     cost_usd,
+                    tenant_id,
                 )
                 if alert_uuid is not None:
                     # Surface the automated verdict on the alert row. Status is
@@ -573,6 +700,10 @@ async def persist_auto_triage(
                         auto_closed,
                         funnel_stage,
                     )
+                if coordinate and alert_uuid is not None:
+                    from app.coordinator.intents import Policy, from_verdict
+
+                    await from_verdict(conn, tenant_id, run_id, alert_uuid, Policy())
         logger.info(
             "ledger.auto_triage_persisted",
             run_id=str(run_id),
@@ -601,15 +732,16 @@ async def record_suppression(
     if pool is None:
         return False
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             tenant_id = await _resolve_tenant_id(conn, tenant_ref)
             if tenant_id is None:
                 return False
+            await _set_rls_context(conn, tenant_id)
             await conn.execute(
                 """
                 INSERT INTO aisoc_outcome_suppressions
                     (id, tenant_id, signature, alert_id, disposition, prior_author, created_at)
-                VALUES (uuid_generate_v4(), $1, $2, $3, $4, $5, now())
+                VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, now())
                 """,
                 tenant_id,
                 signature,
@@ -649,18 +781,19 @@ async def create_task_for_needs_review(
         return False
 
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             tenant_id = await _resolve_tenant_id(conn, tenant_ref)
             if tenant_id is None:
                 return False
 
+            await _set_rls_context(conn, tenant_id)
             task_id = await conn.fetchval(
                 """
                 INSERT INTO runbook_tasks
                   (id, tenant_id, alert_id, task_type, title, description, status,
                    created_by, created_at, signature)
                 VALUES
-                  (uuid_generate_v4(), $1, $2, 'manual_review',
+                  (gen_random_uuid(), $1, $2, 'manual_review',
                    'Verify Alert Triage (Low AI Confidence)',
                    $3,
                    'pending', 'system', now(), $4)

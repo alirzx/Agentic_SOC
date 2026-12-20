@@ -206,12 +206,19 @@ class Settings(BaseSettings):
     attack_chain_ingest_window_seconds: int = Field(
         default=300, alias="AISOC_CORRELATION_ATTACK_CHAIN_INGEST_WINDOW_SECONDS"
     )
+    #: When true, web/network-style detections may seed a case even if every
+    #: member only has ``alert_time_fallback`` time quality. Splunk notables
+    #: for WAF / web-attack rules often lack ``firstTime`` while still carrying
+    #: real attacker IPs; refusing them produced silent "no case" for SOC-
+    #: confirmed waves. L2/L3 scoring still forfeits context points on
+    #: fallback — only the case-seed gate is relaxed.
+    allow_alert_time_seed_for_web_network: bool = Field(
+        default=False,
+        alias="AISOC_CORRELATION_ALLOW_ALERT_TIME_SEED_WEB",
+    )
     # Version stamped on observations and evidence decisions. Bumping it schedules
     # bounded reindex/reassessment and must be coordinated with extractor changes.
     normalizer_version: str = Field(default="2.4.3", alias="AISOC_CORRELATION_NORMALIZER_VERSION")
-
-    # Search-window metadata is always persisted as provenance and currently does
-    # not alter score/Case decisions; therefore it intentionally has no mode flag.
 
     # Recoverable `deferred` decisions use exponential backoff. These do not
     # control terminal Case membership or tenant-wide unlimited eligibility.

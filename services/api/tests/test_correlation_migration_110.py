@@ -3,11 +3,11 @@ from pathlib import Path
 MIGRATION = (
     Path(__file__).resolve().parents[1]
     / "migrations"
-    / "110_correlation_streaming_reassessment.sql"
+    / "126_correlation_streaming_reassessment.sql"
 )
 
 
-def test_migration_110_creates_streaming_state_contract():
+def test_migration_126_creates_streaming_state_contract():
     sql = MIGRATION.read_text(encoding="utf-8")
 
     assert "CREATE TABLE IF NOT EXISTS correlation_observation_token_index" in sql

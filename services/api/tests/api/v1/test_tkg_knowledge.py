@@ -30,14 +30,16 @@ async def test_coverage_requires_workspace_before_touching_database():
 @pytest.mark.asyncio
 async def test_coverage_checks_workspace_ownership_and_keeps_delivery_states_distinct():
     owner, resource = user(), uuid4()
+    bound_update = datetime.now(UTC)
     mapping = dict(alerts=2, eligible_alerts=2, configured_bindings=1, enabled_bindings=1,
                    covered_bindings=1, accepted_receipts=2, recoverable_receipts=0,
-                   delivery_counts={"pending_materialization": 1, "bound": 1}, last_updated=None)
+                   delivery_counts={"pending_materialization": 1, "bound": 1}, last_updated=None, last_materialized=bound_update)
     rows = Mock(mappings=Mock(return_value=Mock(one=Mock(return_value=mapping))))
     db = SimpleNamespace(execute=AsyncMock(side_effect=[response(1), rows]))
     result = await tkg_knowledge.case_coverage(resource, db, owner)
     assert result.delivery_counts == {"pending_materialization": 1, "bound": 1}
     assert result.accepted_receipts == 2
+    assert result.model_dump()["last_bound_delivery_updated_at"] == result.last_materialized == bound_update
     owner.require_permission.assert_called_once_with("cases:read")
     for call in db.execute.await_args_list:
         assert call.args[1] == {"id": resource, "tenant": owner.tenant_id}
@@ -79,3 +81,40 @@ async def test_legacy_case_proxy_refuses_a_run_from_another_case(monkeypatch):
         await cases.case_investigation_run(str(case_id), str(run_id), owner, db)
     assert denied.value.status_code == 404
     proxy.assert_awaited_once_with("GET", f"/api/v1/investigations/{run_id}", tenant_id=owner.tenant_id)
+
+
+@pytest.mark.asyncio
+async def test_invalid_scoped_history_is_unavailable(monkeypatch):
+    owner, case, run_id = user(), uuid4(), uuid4()
+    monkeypatch.setattr(tkg_knowledge, "_fetch_run", AsyncMock(return_value=SimpleNamespace(
+        id=run_id, case_id=case, started_at=datetime.now(UTC), status="completed",
+    )))
+    entry = {"resource_kind": "case", "resource_id": str(case), "history": {"profile": "invalid"}}
+    db = SimpleNamespace(execute=AsyncMock(side_effect=[response(1), response(entry)]))
+    result = await tkg_knowledge.run_history(run_id, case, "case", db, owner)
+    assert result.history_state == "unavailable" and result.history is None
+
+
+@pytest.mark.asyncio
+async def test_alert_pivot_run_has_pending_history_before_projection(monkeypatch):
+    owner, alert, case, run_id = user(), uuid4(), uuid4(), uuid4()
+    monkeypatch.setattr(tkg_knowledge, "_fetch_run", AsyncMock(return_value=SimpleNamespace(
+        id=run_id, case_id=case, raw_alert={"id": str(alert)}, started_at=datetime.now(UTC), status="running",
+    )))
+    db = SimpleNamespace(execute=AsyncMock(side_effect=[response(1), response(None)]))
+    current = await tkg_knowledge.run_history(run_id, alert, "alert", db, owner)
+    assert current.history_state == "pending"
+    db.execute.side_effect = [response(1), response(None)]
+    with pytest.raises(HTTPException) as denied:
+        await tkg_knowledge.run_history(run_id, uuid4(), "alert", db, owner)
+    assert denied.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_polling_settings_are_scoped_and_bounded(monkeypatch):
+    monkeypatch.setenv("AISOC_INVESTIGATION_POLL_INTERVAL_MS", "10000")
+    monkeypatch.setenv("AISOC_INVESTIGATION_POLL_SLOW_INTERVAL_MS", "5000")
+    assert (await tkg_knowledge.investigation_polling_settings(user()))["slow_interval_ms"] == 10000
+    with pytest.raises(HTTPException) as denied:
+        await tkg_knowledge.investigation_polling_settings(user(explicit=False))
+    assert denied.value.status_code == 403

@@ -192,6 +192,12 @@ Source: [`services/agents/app/`](https://github.com/SoorinSecurity/Agentic_SOC/t
 | `AGENTIC_SOC_AUTO_RESPONSE` | `false` | Ignored while shadow mode is on (tool layer still dry-runs). Do not enable in production. |
 | `AGENTIC_SOC_MAX_CONCURRENT_RUNS` | `10` | Semaphore + queue for in-flight shadow investigations. Excess work waits; it is never silently dropped. |
 | `AGENTIC_SOC_TIMEOUT_SECONDS` | `120` | Wall-clock timeout around `SocOrchestrator.run`. Expiry stores status `timeout`. |
+| `AISOC_SPLUNK_INVENTORY_CRON` | `15 3 * * 0` | Weekly cron (UTC) for Splunk SIEM structure discovery (`tstats` / `fieldsummary` / `sai_asset_lookup`). |
+| `AISOC_SPLUNK_INVENTORY_DISABLE` | off | Set `1` to skip the inventory scheduler. |
+| `AISOC_SIEM_MAX_SPL_PER_RUN` | `3` | Max LLM-proposed Splunk searches per Case Investigate. |
+| `AISOC_INVESTIGATION_SIEM_SECONDS` | `300` | Stage timeout for the `siem_investigate` graph node. |
+| `SPLUNK_MAX_QUERY_WINDOW_MINUTES` | `1440` | Max relative `earliest` window for live `splunk_search` (24h). |
+| `SPLUNK_ENABLED` | `false` | Enable env-credential Splunk client used by runtime `splunk_search` (Case path prefers connector vault creds via inventory / evidence tooling). |
 
 ---
 
@@ -301,6 +307,24 @@ Source: [`services/ingest/internal/config/config.go`](https://github.com/SoorinS
 | `VULN_CORREL_ENABLED` | `false` | Toggle CVE correlation against ingested events |
 | `VULN_KAFKA_TOPIC` | `security.vulnerabilities` | Topic for emitted vulnerability findings |
 | `NVD_API_KEY` | — | NVD API key (raises NVD rate limits when set) |
+
+---
+
+## Threat Intelligence service (`services/threatintel`)
+
+Source: [`services/threatintel/app/config.py`](https://github.com/SoorinSecurity/Agentic_SOC/blob/main/services/threatintel/app/config.py)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SOORIN_TIP_URL` | `http://192.168.0.62:8888/api/license/feed/indicator/` | Soorin TIP license indicator feed URL |
+| `SOORIN_TIP_API_KEY` | _(empty)_ | **Required to enable the feed.** Sent as `X-Api-Key`. Store only in the deployment secret / `.env` — never commit the key |
+| `SOORIN_TIP_POLL_INTERVAL` | `86400` | Poll cadence in seconds (24h) |
+| `SOORIN_TIP_BACKFILL_DAYS` | `90` | On first run (no Redis cursor), skip indicators older than this window then ingest forward |
+| `SOORIN_TIP_MAX_PAGES_PER_RUN` | `10000` | Safety cap per poll cycle (~10 IOCs/page upstream) |
+| `OTX_API_KEY` / `MISP_URL` / `TAXII_*` | _(empty)_ | Optional community feeds |
+| `AISOC_AIRGAPPED` | `false` | When `true`, public feeds refuse to register; RFC1918 Soorin TIP stays allowed |
+
+Cursor state is stored in Redis under `threatintel:soorin_tip:cursor`. Case Recon matches alert IOCs via `POST /api/v1/iocs/match` on this service (`AISOC_THREATINTEL_URL`, default `http://threatintel:8005`).
 
 ---
 

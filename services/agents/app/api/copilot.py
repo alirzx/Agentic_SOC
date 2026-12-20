@@ -25,7 +25,7 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 logger = structlog.get_logger()
 
@@ -42,6 +42,14 @@ class CopilotMessage(BaseModel):
     role: str  # "user" | "assistant"
     content: str
     timestamp: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    # Web CopilotView reads createdAt; keep both for back-compat with stored rows.
+    createdAt: str | None = None
+
+    @model_validator(mode="after")
+    def _sync_created_at(self) -> CopilotMessage:
+        if not self.createdAt:
+            self.createdAt = self.timestamp
+        return self
 
 
 class CopilotChatRequest(BaseModel):
@@ -133,10 +141,52 @@ def _owned_conversation(conversation_id: str, owner: str) -> dict[str, Any] | No
     return conversation
 
 
+def _system_prompt(context: dict[str, Any] | None) -> str:
+    base = (
+        "You are AiSOC Copilot — the operator assistant for the whole Agentic SOC. "
+        "You can reason across alerts, cases, investigation ledger, automation/funnel, "
+        "hunt, threat intel, and executive digests. Draft daily / weekly / monthly / "
+        "management reports from live tenant metrics. Reply in the user's language. "
+        "Be concrete and actionable. Never invent counts when live JSON is provided; "
+        "never claim 'no data' when digest/funnel JSON is present — write the full "
+        "report from those numbers. Report sections: Headline, Key metrics, Agentic "
+        "SOC funnel (ingest→triage→case→response), Notable incidents, MITRE trends, "
+        "Automation outcomes, Recommendations, Next actions. Mention console paths "
+        "from the digest.ui object when useful (e.g. /reports/digest, /soc-funnel)."
+    )
+    if not context:
+        return base
+    bits: list[str] = [base]
+    page = context.get("page")
+    if isinstance(page, str) and page.strip():
+        bits.append(f"The analyst is currently viewing page `{page.strip()[:120]}`.")
+    kind = context.get("report_kind")
+    if isinstance(kind, str) and kind.strip():
+        bits.append(
+            f"This turn is a `{kind.strip()}` reporting request. Ground every metric "
+            "in the live JSON below. Produce a complete report now; do not ask the "
+            "user to paste dashboards unless the JSON is empty."
+        )
+    digest = context.get("digest")
+    if isinstance(digest, dict) and digest:
+        bits.append(
+            "Live executive digest JSON (tenant-scoped, deterministic):\n"
+            + json.dumps(digest, ensure_ascii=False, default=str)[:12_000]
+        )
+    funnel = context.get("funnel")
+    if isinstance(funnel, dict) and funnel:
+        bits.append(
+            "Live Agentic SOC funnel snapshot:\n"
+            + json.dumps(funnel, ensure_ascii=False, default=str)[:6_000]
+        )
+    return "\n\n".join(bits)
+
+
 async def _get_openai_reply(
     conversation: dict[str, Any],
     user_message: str,
     tenant_id: str | None = None,
+    context: dict[str, Any] | None = None,
 ) -> str:
     api_key = os.getenv("OPENAI_API_KEY", "")
     if not api_key:
@@ -148,17 +198,17 @@ async def _get_openai_reply(
         from app.privacy.tenant import resolve_tenant_for_llm
 
         canonical_tenant = await resolve_tenant_for_llm(tenant_id)
+        reporting = bool(context and (context.get("digest") or context.get("funnel")))
+        kind = (context or {}).get("report_kind") if context else None
+        if reporting and kind == "monthly":
+            max_tokens = 2200
+        elif reporting:
+            max_tokens = 1800
+        else:
+            max_tokens = 700
 
         messages: list[dict[str, str]] = [
-            {
-                "role": "system",
-                "content": (
-                    "You are AiSOC Copilot, an AI assistant for security operations. "
-                    "Help analysts investigate alerts, correlate events, and respond to threats. "
-                    "Be concise, technical, and actionable. Reference MITRE ATT&CK techniques "
-                    "when relevant. Format recommendations as numbered steps when appropriate."
-                ),
-            }
+            {"role": "system", "content": _system_prompt(context)},
         ]
         for m in conversation.get("messages", [])[-10:]:  # last 10 for context
             messages.append({"role": m["role"], "content": m["content"]})
@@ -172,7 +222,7 @@ async def _get_openai_reply(
                 model=resolve_model_alias("copilot"),
                 messages=messages,
                 url=chat_completions_url(),
-                max_tokens=512,
+                max_tokens=max_tokens,
             )
         return body["choices"][0]["message"]["content"]
     except Exception as exc:
@@ -214,10 +264,20 @@ async def get_conversation(conversation_id: str, request: Request) -> dict[str, 
         if conversation_id in _CONVERSATIONS:
             raise HTTPException(status_code=404, detail="Conversation not found")
         return {"id": conversation_id, "title": "Not found", "messages": []}
+    # Normalize timestamp → createdAt so the web CopilotView can hydrate
+    # Recent chats without a separate client-side field shim forever.
+    messages: list[dict[str, Any]] = []
+    for raw in conv.get("messages") or []:
+        if not isinstance(raw, dict):
+            continue
+        msg = dict(raw)
+        if "createdAt" not in msg and isinstance(msg.get("timestamp"), str):
+            msg["createdAt"] = msg["timestamp"]
+        messages.append(msg)
     return {
         "id": conv["id"],
         "title": conv["title"],
-        "messages": conv["messages"],
+        "messages": messages,
     }
 
 
@@ -248,7 +308,9 @@ async def chat(req: CopilotChatRequest, request: Request) -> CopilotChatResponse
     }
     conv["messages"].append(user_msg)
 
-    reply_text = await _get_openai_reply(conv, req.message, tenant_id)
+    reply_text = await _get_openai_reply(
+        conv, req.message, tenant_id, context=req.context
+    )
 
     assistant_msg: dict[str, Any] = {
         "id": str(uuid.uuid4()),
@@ -293,7 +355,9 @@ async def chat_stream(req: CopilotChatRequest, request: Request) -> StreamingRes
     }
     conv["messages"].append(user_msg)
 
-    reply_text = await _get_openai_reply(conv, req.message, tenant_id)
+    reply_text = await _get_openai_reply(
+        conv, req.message, tenant_id, context=req.context
+    )
     msg_id = str(uuid.uuid4())
 
     async def _stream() -> AsyncIterator[bytes]:

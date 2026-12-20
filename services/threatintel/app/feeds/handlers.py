@@ -17,6 +17,7 @@ import structlog
 from app.clients.cisa_kev import CisaKevClient
 from app.clients.misp import MispClient
 from app.clients.otx import OtxClient
+from app.clients.soorin_tip import SoorinTipClient
 from app.clients.taxii import TaxiiClient
 from app.parsers.stix import StixParser
 
@@ -143,3 +144,48 @@ async def handle_cisa_kev_feed(
 
     except Exception as exc:
         logger.error("CISA KEV feed handler failed", error=str(exc))
+
+
+# ─── Soorin TIP Feed Handler ──────────────────────────────────────────────────
+
+
+async def handle_soorin_tip_feed(
+    client: SoorinTipClient,
+    pipeline: ThreatIntelPipeline,
+    *,
+    max_pages: int = 10_000,
+    backfill_days: int = 90,
+    window_hours: int = 24,
+) -> None:
+    """
+    Poll the Soorin TIP license indicator feed and ingest new IOCs.
+
+    First run walks up to ``backfill_days`` of history (cursor persisted in
+    Redis). Subsequent 24h polls resume the cursor and page through **every**
+    TIP page in the rolling ``window_hours`` window (~100 IOCs/page upstream).
+    Bloom-filter dedup in the pipeline covers overlaps.
+    """
+    cursor = await client.load_cursor()
+    backfill_done = bool(cursor and cursor.get("backfill_complete") == "True")
+    use_window = backfill_done or cursor is not None
+    logger.info(
+        "Polling Soorin TIP feed",
+        max_pages=max_pages,
+        backfill_days=None if use_window else backfill_days,
+        window_hours=window_hours if use_window else None,
+    )
+
+    try:
+        iocs, fetch_stats = await client.iter_indicators(
+            max_pages=max_pages,
+            backfill_days=None if use_window else backfill_days,
+            window_hours=window_hours if use_window else None,
+            resume=True,
+        )
+        if iocs:
+            stats = await pipeline.ingest_iocs(iocs, source="soorin-tip")
+            logger.info("Soorin TIP IOCs ingested", **stats, **fetch_stats)
+        else:
+            logger.info("Soorin TIP feed produced no new IOCs", **fetch_stats)
+    except Exception as exc:
+        logger.error("Soorin TIP feed handler failed", error=str(exc))

@@ -425,7 +425,8 @@ _COST_QUERY = text(
            c.call_count              AS call_count,
            r.started_at              AS started_at
     FROM aisoc_run_costs c
-    JOIN investigation_runs r ON r.id::text = c.run_id
+    JOIN investigation_runs r ON CAST(r.id AS TEXT) = c.run_id
+          AND CAST(r.tenant_id AS TEXT) = c.tenant_id
     WHERE r.tenant_id = :tenant_id
       AND r.started_at >= :start_at
       AND r.started_at < :end_at

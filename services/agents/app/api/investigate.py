@@ -15,12 +15,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
 import structlog
+
+from app.core.investigation_settings import investigation_settings
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel
@@ -36,7 +38,7 @@ router = APIRouter(prefix="/api/v1", tags=["investigations"])
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-_REALTIME_URL = os.environ.get("REALTIME_URL", "http://realtime:8086")
+_REALTIME_URL = os.environ.get("REALTIME_URL", "http://realtime:4000")
 _INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "")
 
 # ---------------------------------------------------------------------------
@@ -138,10 +140,11 @@ async def _emit_event(run_id: str, tenant_id: str, event: dict[str, Any]) -> Non
         "data": event.get("data"),
     }
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            await client.post(url, json=payload, headers=headers)
+        async with httpx.AsyncClient(timeout=investigation_settings().realtime_timeout_seconds) as client:
+            response = await client.post(url, json=payload, headers=headers)
+            response.raise_for_status()
     except Exception as exc:  # noqa: BLE001
-        logger.debug("realtime_emit_skipped", error_category=type(exc).__name__)
+        logger.warning("realtime_emit_skipped", error_category=type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +236,9 @@ async def _run_and_store(run_id: str, case_id: str, req: InvestigateRequest) -> 
                     },
                 )
 
+    except asyncio.CancelledError:
+        await run_store.mutate_run(run_id, status="cancelled")
+        raise
     except Exception as exc:  # noqa: BLE001
         err_msg = _safe_error_message(exc) or "Investigation failed"
         logger.error(
@@ -269,17 +275,33 @@ async def launch_investigation(
     """Launch a Pillar-1 autonomous investigation for a case."""
     trusted_tenant = trusted_workflow_tenant(request, body.tenant_id)
     tenant_owner = await resolve_tenant_for_llm(trusted_tenant, allow_default=True)
+    from app.coordinator import manual
+
+    winner = await manual.launch(request, tenant_owner, "case", case_id)
+    if winner:
+        stored = await manual.get(request, winner)
+        return InvestigateResponse(run_id=winner, case_id=case_id, status=stored["status"], message="Investigation accepted")
     run_id = str(uuid4())
-    await run_store.put_run(
-        run_id,
-        {
-            "run_id": run_id,
-            "case_id": case_id,
-            "_tenant_owner": tenant_owner,
-            "status": "running",
-            "started_at": datetime.utcnow().isoformat(),
-        },
-    )
+    document = {
+        "run_id": run_id,
+        "case_id": case_id,
+        "_tenant_owner": tenant_owner,
+        "status": "running",
+        "started_at": datetime.now(UTC).isoformat(),
+    }
+    try:
+        raw_nonce = request.headers.get("X-Idempotency-Key")
+        nonce = UUID(raw_nonce) if raw_nonce else None
+        winner = await run_store.claim_launch(run_id, document, f"case/{case_id}", nonce)
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid investigation idempotency key") from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, "Investigation launch unavailable") from exc
+    if winner != run_id:
+        existing = await _load_run_or_404(winner)
+        await require_run_owner(request, existing.get("_tenant_owner"))
+        return InvestigateResponse(run_id=winner, case_id=case_id,
+                                  status=existing["status"], message="Investigation already launched.")
     trusted_body = body.model_copy(update={"tenant_id": tenant_owner})
     from app.integrations.tkg.recon import verify_grant
 
@@ -297,17 +319,35 @@ async def launch_investigation(
     )
 
 
-async def _load_run_or_404(run_id: str) -> dict[str, Any]:
+@router.post("/investigations/{run_id}/cancel")
+async def cancel_investigation(run_id: str, request: Request):
+    from app.coordinator.manual import cancel_requested
+
+    return await cancel_requested(request, run_id)
+
+
+async def _load_run_or_404(run_id: str, request=None) -> dict[str, Any]:
+    if request is not None:
+        from app.coordinator import manual
+
+        durable = await manual.get(request, run_id)
+        if durable:
+            return durable
     run = await run_store.get_run(run_id)
-    if run:
+    if run and run.get("status") in run_store.TERMINAL_STATES:
         return run
-    # Ledger fallback after Redis eviction / cold start mid-poll.
+    # A running cache entry may outlive a missed terminal write.
     try:
         from app.investigator import ledger
 
-        row = await ledger.fetch_run(UUID(run_id))
+        row = await ledger.fetch_run(UUID(run_id), resolve_request_tenant(request) if request else None)
     except (ValueError, TypeError, ImportError):
         row = None
+    if run and (
+        not row or str(row.get("tenant_id")) != run.get("_tenant_owner")
+        or row.get("status") not in run_store.TERMINAL_STATES
+    ):
+        return run
     if not row:
         raise HTTPException(status_code=404, detail="Investigation run not found")
     started = row.get("started_at")
@@ -323,17 +363,17 @@ async def _load_run_or_404(run_id: str) -> dict[str, Any]:
         ),
         "error": row.get("error"),
         "report_md": row.get("report_md") or "",
+        "report_md_fa": row.get("report_md_fa") or "",
         "report_html": "",
         "audit_log": [],
     }
-    await run_store.put_run(run_id, hydrated)
-    return hydrated
+    return {**(run or {}), **hydrated, "audit_log": (run or {}).get("audit_log", [])}
 
 
 @router.get("/investigations/{run_id}")
 async def get_investigation(run_id: str, request: Request):
     """Poll investigation status and results."""
-    run = await _load_run_or_404(run_id)
+    run = await _load_run_or_404(run_id, request)
     await require_run_owner(request, run.get("_tenant_owner"))
     slim = {k: v for k, v in run.items() if k not in ("report_md", "report_html", "_tenant_owner")}
     if isinstance(slim.get("recon"), dict):
@@ -342,19 +382,116 @@ async def get_investigation(run_id: str, request: Request):
 
 
 @router.get("/investigations/{run_id}/report.md", response_class=PlainTextResponse)
-async def get_report_md(run_id: str, request: Request):
-    """Download the Markdown incident report."""
-    run = await _load_run_or_404(run_id)
+async def get_report_md(run_id: str, request: Request, lang: str = "en"):
+    """Download the Markdown incident report (``lang=en|fa|both``)."""
+    run = await _load_run_or_404(run_id, request)
     await require_run_owner(request, run.get("_tenant_owner"))
     if run["status"] != "completed":
         raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
-    return run.get("report_md", "")
+    en = (run.get("report_md") or "").strip()
+    fa = (run.get("report_md_fa") or "").strip()
+    choice = (lang or "en").strip().lower()
+    if choice in {"fa", "fa-ir", "persian", "farsi"}:
+        if not fa:
+            raise HTTPException(status_code=404, detail="Persian report not yet generated")
+        return fa
+    if choice in {"both", "bilingual", "en+fa"}:
+        parts = []
+        if en:
+            parts.append("# English\n\n" + en)
+        if fa:
+            parts.append("# فارسی\n\n" + fa)
+        return "\n\n---\n\n".join(parts) if parts else ""
+    return en
+
+
+@router.post("/investigations/{run_id}/report.fa")
+async def generate_report_fa(run_id: str, request: Request):
+    """Generate (or refresh) the Persian SOC report from the English artifact."""
+    from uuid import UUID as _UUID
+
+    from app.investigator import ledger as ledger_mod
+    from app.investigator.persian_report import write_persian_soc_report
+    from app.privacy.context import PrivacyConfigurationError, async_privacy_context
+
+    run = await _load_run_or_404(run_id, request)
+    await require_run_owner(request, run.get("_tenant_owner"))
+    if run["status"] != "completed":
+        raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
+    english = (run.get("report_md") or "").strip()
+    if not english:
+        raise HTTPException(status_code=404, detail="English report missing")
+    case_id = str(run.get("case_id") or run_id)
+    tenant_owner = run.get("_tenant_owner")
+    try:
+        run_uuid = _UUID(str(run_id))
+        tenant_uuid = _UUID(str(tenant_owner)) if tenant_owner else None
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="invalid run or tenant id") from exc
+
+    # Privacy-required deployments need a bound tenant session before any LLM call.
+    privacy_tenant: str | None = None
+    try:
+        privacy_tenant = await resolve_tenant_for_llm(
+            str(tenant_owner or ""),
+            allow_default=False,
+        )
+    except PrivacyConfigurationError:
+        try:
+            authenticated = resolve_request_tenant(request)
+            if authenticated:
+                privacy_tenant = await resolve_tenant_for_llm(
+                    authenticated,
+                    allow_default=False,
+                )
+        except PrivacyConfigurationError as exc:
+            logger.warning(
+                "report_fa.privacy_tenant_unresolved",
+                run_id=run_id,
+                error=str(exc),
+            )
+
+    async def _generate() -> str:
+        return await write_persian_soc_report(
+            case_id=case_id,
+            english_md=english,
+            context=str(run.get("alert_summary") or "")[:4000],
+        )
+
+    if privacy_tenant:
+        async with async_privacy_context(privacy_tenant):
+            persian = await _generate()
+    else:
+        persian = await _generate()
+
+    if tenant_uuid is not None and persian.strip():
+        await ledger_mod.record_artifact(
+            run_id=run_uuid,
+            tenant_id=tenant_uuid,
+            kind="report_md_fa",
+            content=persian,
+        )
+    # Keep in-memory run store fresh for subsequent GETs.
+    try:
+        stored = await run_store.get_run(run_id)
+        if isinstance(stored, dict):
+            stored["report_md_fa"] = persian
+            await run_store.put_run(run_id, stored)
+    except Exception:  # noqa: BLE001
+        logger.debug("report_fa.run_store_update_skipped", run_id=run_id)
+    return {
+        "run_id": run_id,
+        "case_id": case_id,
+        "chars": len(persian),
+        "report_md_fa": persian,
+        "privacy_bound": bool(privacy_tenant),
+    }
 
 
 @router.get("/investigations/{run_id}/report.html", response_class=HTMLResponse)
 async def get_report_html(run_id: str, request: Request):
     """Download the HTML incident report."""
-    run = await _load_run_or_404(run_id)
+    run = await _load_run_or_404(run_id, request)
     await require_run_owner(request, run.get("_tenant_owner"))
     if run["status"] != "completed":
         raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
@@ -366,7 +503,7 @@ async def get_report_pdf(run_id: str, request: Request):
     """Download the PDF incident report (rendered from HTML via weasyprint)."""
     from fastapi.responses import Response as FastAPIResponse
 
-    run = await _load_run_or_404(run_id)
+    run = await _load_run_or_404(run_id, request)
     await require_run_owner(request, run.get("_tenant_owner"))
     if run["status"] != "completed":
         raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
@@ -410,7 +547,9 @@ async def stream_investigation(ws: WebSocket, run_id: str):
         await ws.close(code=1008)
         return
     owner = await resolve_tenant_for_llm(authenticated, allow_default=True)
-    run = await run_store.get_run(run_id)
+    from app.coordinator import manual
+
+    run = await manual.get(ws, run_id) or await run_store.get_run(run_id)
     if run is not None:
         if run.get("_tenant_owner") != owner:
             await ws.close(code=1008)
@@ -428,14 +567,14 @@ async def stream_investigation(ws: WebSocket, run_id: str):
         if run is not None:
             seen = 0
             while True:
-                current = await run_store.get_run(run_id) or {}
+                current = await manual.get(ws, run_id) or await run_store.get_run(run_id) or {}
                 audit = current.get("audit_log", [])
                 for entry in audit[seen:]:
                     await ws.send_text(json.dumps({"type": "step", **entry}))
                 seen = len(audit)
 
                 status = current.get("status", "running")
-                if status in ("completed", "failed"):
+                if status in ("completed", "failed", "cancelled"):
                     await ws.send_text(
                         json.dumps(
                             {

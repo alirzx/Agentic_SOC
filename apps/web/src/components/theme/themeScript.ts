@@ -13,7 +13,7 @@
  *      (scrollbars, native form controls) matches.
  *
  * Intentionally tiny + dependency-free + try/catch-wrapped: localStorage
- * can throw on iOS private browsing, and we'd rather render dark than
+ * can throw on iOS private browsing, and we'd rather render light than
  * crash the page.
  */
 export const THEME_STORAGE_KEY = 'aisoc-theme';
@@ -37,6 +37,7 @@ export const themeBootstrapScript = `
     root.style.colorScheme = resolved;
   } catch (_) {
     document.documentElement.setAttribute('data-theme', 'light');
+    document.documentElement.setAttribute('data-theme-preference', 'light');
     document.documentElement.style.colorScheme = 'light';
   }
 })();

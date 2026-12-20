@@ -1,0 +1,98 @@
+.hero {
+  height: 100dvh;
+  background: #fff;
+  color: #121724;
+}
+
+.darkBackground,
+.darkCta {
+  display: none;
+}
+
+.foreground {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 125dvh;
+  width: 125%;
+  transform: scale(0.8);
+}
+
+:global([data-theme='dark']) .hero {
+  background: #121724;
+  color: #fff;
+}
+
+:global([data-theme='dark']) .lightBackground,
+:global([data-theme='dark']) .lightCta {
+  display: none;
+}
+
+:global([data-theme='dark']) .darkBackground,
+:global([data-theme='dark']) .darkCta {
+  display: block;
+}
+
+:global([data-theme='dark']) .brand {
+  box-shadow: inset 0 0 0 1px #374151;
+}
+
+:global([data-theme='dark']) .login {
+  color: #121724;
+}
+
+:global([data-theme='dark']) .headline,
+:global([data-theme='dark']) .subcopy {
+  color: #fff;
+}
+
+:global([data-theme='dark']) .emphasis {
+  color: #6af8e7;
+}
+
+:global([data-theme='dark']) .cta {
+  outline-color: #6af8e7;
+}
+
+@media (min-width: 1024px) {
+  .content {
+    transform: translateY(-48px);
+  }
+
+  .headline {
+    font-size: 76px;
+  }
+
+  .subcopy {
+    margin-top: 28px;
+    font-size: 21px;
+  }
+}
+
+@media (max-height: 600px) {
+  .header {
+    height: 80px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+
+  .content {
+    padding-bottom: 20px;
+    transform: none;
+  }
+
+  .hero .headline {
+    font-size: clamp(32px, 6dvh, 52px);
+  }
+
+  .hero .subcopy {
+    margin-top: 12px;
+    font-size: 16px;
+    line-height: 1.45;
+  }
+
+  .hero .cta {
+    height: 50px;
+    margin-top: 20px;
+  }
+}

@@ -109,3 +109,33 @@ def test_build_inventory_filters_similarity_floor():
     assert inventory.similar_top_score == 0.4
     assert inventory.uac_context is True
     assert inventory.case_model == "incident"
+
+
+def test_history_availability_is_not_reported_as_a_measured_zero():
+    from types import SimpleNamespace
+
+    from app.investigator.claim_validation import report_writer_guardrails
+
+    state = SimpleNamespace(context_bundle={"historical_retrieval_state": "unavailable"},
+                            recon=SimpleNamespace(history={"historical_status": "partial"}))
+    inventory = build_evidence_inventory(state)
+    guardrails = report_writer_guardrails(inventory)
+    assert "Institutional memory state=unavailable" in guardrails
+    assert "Soorin TKG history state=partial" in guardrails
+    assert "top_sim=0.00" not in guardrails
+
+
+def test_model_cannot_supply_the_validated_confidence_appendix():
+    from types import SimpleNamespace
+
+    body = """# Fixture
+## Evidence-to-Claim Validation
+| Attribution confidence | certain |
+## Evidence notes
+Retain this section.
+"""
+    result = validate_and_repair_report(body, SimpleNamespace())
+    assert "certain" not in result.report_md
+    assert "| Attribution confidence | unverified |" in result.report_md
+    assert result.report_md.count("## Evidence-to-Claim Validation") == 1
+    assert "Retain this section." in result.report_md

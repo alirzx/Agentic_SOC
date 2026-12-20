@@ -17,6 +17,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { investigationPollDelay, investigationRetryKey, useInvestigationPolling } from '@/lib/investigationPolling';
+import { useTenant } from '@/components/layout/TenantProvider';
 import { useSearchParams } from 'next/navigation';
 import useSWR from 'swr';
 import { clsx } from 'clsx';
@@ -46,6 +48,8 @@ import { InvestigationLedger } from './InvestigationLedger';
 import { CaseSummary } from './CaseSummary';
 import { CaseInvestigationBriefPanel } from './CaseInvestigationBriefPanel';
 import { CaseCorrelationModal } from './CaseCorrelationModal';
+import { InvestigationActivity } from '@/components/InvestigationActivity';
+import type { InvestigationProgress } from '@/lib/api';
 import { CaseTkgKnowledgePanel, TkgRunHistory } from './TkgKnowledgePanel';
 import { MergeTab } from './MergeTab';
 import { SplitDialog } from './SplitDialog';
@@ -238,6 +242,11 @@ function TaskRow({ task, onChangeStatus }: TaskRowProps) {
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 export function CaseWorkspace({ caseId }: { caseId: string }) {
+  const workspace = useTenant().current?.id;
+  return <ScopedCaseWorkspace key={workspace + '/' + caseId} caseId={caseId} workspace={workspace} />;
+}
+
+function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?: string }) {
   // Honor `?tab=…` so the hosted demo deeplink
   // (`/cases/INC-RT-001?tab=ledger`) lands visitors directly on the live
   // agent decision feed for the LockBit 3.0 ransomware showcase. Falls back
@@ -249,7 +258,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
   }, [searchParams]);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialTab);
   const { data, error, isLoading, mutate } = useSWR<Case>(
-    ['case', caseId],
+    ['case', workspace, caseId],
     () => casesApi.get(caseId),
     { revalidateOnFocus: false, shouldRetryOnError: false },
   );
@@ -260,7 +269,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
   // transitions, comments, tasks and linked alerts. The case payload carries no
   // timeline of its own, so the timeline remains tenant-scoped and live.
   const { data: timelineData, mutate: mutateTimeline } = useSWR<{ events: CaseTimelineEvent[] }>(
-    caseRecord ? ['case-timeline', caseRecord.id || caseId] : null,
+    caseRecord ? ['case-timeline', workspace, caseRecord.id || caseId] : null,
     () => casesApi.getTimeline(caseRecord?.id || caseId),
     { revalidateOnFocus: false, shouldRetryOnError: false },
   );
@@ -268,7 +277,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
   // Linked alerts with title / severity / verdict / time. Same tenant-scoped
   // source the header's linked-alert count comes from.
   const { data: caseAlertsData } = useSWR<CaseAlertItem[]>(
-    caseRecord ? ['case-alerts', caseRecord.id || caseId] : null,
+    caseRecord ? ['case-alerts', workspace, caseRecord.id || caseId] : null,
     () => casesApi.getAlerts(caseRecord?.id || caseId),
     { revalidateOnFocus: false, shouldRetryOnError: false },
   );
@@ -321,18 +330,24 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
   const [operationBusy, setOperationBusy] = useState(false);
 
   // ─── Investigation state ───────────────────────────────────────────────────
+  const retryKey = useRef<string | undefined>(undefined);
+  const polling = useInvestigationPolling(workspace);
   const [investigating, setInvestigating] = useState(false);
   const [investigationRunId, setInvestigationRunId] = useState<string | null>(null);
   const [investigationStatus, setInvestigationStatus] = useState<string>('idle');
   const [investigationData, setInvestigationData] = useState<Record<string, unknown> | null>(null);
   const [reportMd, setReportMd] = useState<string>('');
   const [liveSteps, setLiveSteps] = useState<Array<{ kind: string; agent: string; summary: string; ts: string }>>([]);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const storageKey = workspace ? `aisoc.case.invRun:${workspace}/${caseId}` : null;
+  const attempt = useRef<number | null>(null);
+  const tracking = useRef(0);
+  const activeRun = useRef<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   const stopPolling = useCallback(() => {
     if (pollRef.current) {
-      clearInterval(pollRef.current);
+      clearTimeout(pollRef.current);
       pollRef.current = null;
     }
   }, []);
@@ -344,10 +359,10 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
     }
   }, []);
 
-  useEffect(() => () => { stopPolling(); closeWs(); }, [stopPolling, closeWs]);
+  useEffect(() => () => { tracking.current++; activeRun.current = null; stopPolling(); closeWs(); }, [stopPolling, closeWs]);
 
   /** Connect to the realtime service WebSocket for this run_id */
-  const connectWs = useCallback((runId: string) => {
+  const connectWs = useCallback((runId: string, epoch: number) => {
     closeWs();
     // Mint a short-lived ticket and attach it as `?token=` before opening the
     // socket (Issue #239). The realtime service rejects tokenless upgrades and
@@ -362,6 +377,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
         // Could not authenticate — polling fallback covers live updates.
         return;
       }
+      if (tracking.current !== epoch || activeRun.current !== runId) return;
       const wsProto = window.location.protocol === 'https:' ? 'wss' : 'ws';
       // The Next.js dev server proxies /ws → realtime service on :8086.
       // In production, nginx handles the proxy.
@@ -374,102 +390,144 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
           const msg = JSON.parse(evt.data as string) as Record<string, unknown>;
           const msgRunId = msg.run_id as string | undefined;
           // Only process events for this run
-          if (msgRunId && msgRunId !== runId) return;
-
-          if (msg.type === 'agent.event') {
-            const kind = (msg.kind ?? '') as string;
-            const agent = (msg.agent ?? '') as string;
-            const summary = (msg.summary ?? '') as string;
-            const ts = (msg.timestamp ?? new Date().toISOString()) as string;
-
-            setLiveSteps((prev) => [...prev, { kind, agent, summary, ts }]);
-
-            if (kind === 'completed') {
-              setInvestigationStatus('completed');
-              setInvestigating(false);
-              toast.success('Investigation complete — report ready');
-              casesApi
-                .getInvestigationReportMarkdown(caseId, runId)
-                .then((md) => {
-                  if (md) setReportMd(md);
-                })
-                .catch(() => {
-                  /* fall back to auto case report.md in ReportPanel */
-                });
-              casesApi.getInvestigation(caseId, runId)
-                .then((inv) => setInvestigationData(inv as Record<string, unknown>))
-                .catch(() => { /* best-effort */ });
-              closeWs();
-            } else if (kind === 'error') {
-              setInvestigationStatus('failed');
-              setInvestigating(false);
-              toast.error(`Investigation failed: ${summary}`);
-              closeWs();
-            }
-          }
+          if (tracking.current !== epoch || ws !== wsRef.current || activeRun.current !== runId ||
+              msgRunId !== runId || msg.type !== 'agent.event' ||
+              (attempt.current != null && msg.generation !== attempt.current)) return;
+          const kind = String(msg.kind);
+          if (!['recon', 'siem_investigate', 'forensic', 'responder', 'report', 'completed', 'failed', 'cancelled'].includes(kind)) return;
+          const ts = String(msg.timestamp);
+          if (!Number.isFinite(Date.parse(ts))) return;
+          // Polling is authoritative. Never render provider or event payloads.
+          setLiveSteps(prev => prev.length && Date.parse(prev[prev.length - 1].ts) >= Date.parse(ts)
+            ? prev : [...prev.slice(-63), { kind, agent: 'Investigator', summary: kind.replaceAll('_', ' '), ts }]);
         } catch { /* ignore parse errors */ }
       };
       ws.onerror = () => {
         // Fall back to polling if WebSocket fails
         ws.close();
-        wsRef.current = null;
+        if (wsRef.current === ws) wsRef.current = null;
       };
       } catch {
         // WebSocket not available — polling fallback is already running
       }
     })();
-  }, [caseId, closeWs]);
+  }, [closeWs]);
 
-  const startInvestigation = useCallback(async () => {
-    if (!caseRecord || investigating) return;
+  const startInvestigation = useCallback(async (saved?: string) => {
+    if (!caseRecord || investigating || activeRun.current === 'starting') return;
+    const epoch = ++tracking.current;
+    activeRun.current = 'starting';
+    attempt.current = null;
+    stopPolling();
+    closeWs();
+    setInvestigationRunId(null);
+    setInvestigationData(null);
+    setReportMd('');
     setInvestigating(true);
     setInvestigationStatus('starting');
     setLiveSteps([]);
-    setActiveTab('investigation');
+    if (!saved) setActiveTab('investigation');
     try {
-      const result = await casesApi.investigate(caseId, caseRecord.description ?? caseRecord.title);
+      let result: { run_id: string };
+      if (saved) {
+        result = { run_id: saved };
+      } else {
+        retryKey.current ??= investigationRetryKey();
+        const headers: Record<string, string> = { 'X-Idempotency-Key': retryKey.current };
+        if (workspace) headers['X-Tenant-Id'] = workspace;
+        result = await casesApi.investigate(caseId, caseRecord.description ?? caseRecord.title, headers);
+        retryKey.current = undefined;
+      }
+      if (tracking.current !== epoch || activeRun.current !== 'starting') return;
+      if (!result.run_id) throw new Error('Missing investigation run');
+      try { if (storageKey) sessionStorage.setItem(storageKey, result.run_id); } catch { /* optional */ }
+      activeRun.current = result.run_id;
       setInvestigationRunId(result.run_id);
       setInvestigationStatus('running');
-      toast.success('Agent investigation started');
+      if (!saved) toast.success('Agent investigation started');
 
       // Connect via WebSocket for live updates (falls back to polling on error)
-      connectWs(result.run_id);
+      if (!saved) connectWs(result.run_id, epoch);
 
       // Polling as a reliable fallback / data sync
-      pollRef.current = setInterval(async () => {
+      const launchedAt = Date.now();
+      const poll = async () => {
+        if (epoch !== tracking.current || activeRun.current !== result.run_id) return;
+        let terminal = false;
         try {
-          const inv = await casesApi.getInvestigation(caseId, result.run_id);
-          setInvestigationData(inv as Record<string, unknown>);
+          const inv = await casesApi.getInvestigation(caseId, result.run_id, {
+            headers: workspace ? { 'X-Tenant-Id': workspace } : undefined,
+            signal: AbortSignal.timeout(10000),
+          });
+          if (epoch !== tracking.current || activeRun.current !== result.run_id) return;
+          if (inv.run_id !== result.run_id || inv.case_id !== (caseRecord.id || caseId)) {
+            throw Object.assign(new Error('Investigation unavailable'), { status: 404 });
+          }
+          if ((inv.generation ?? 0) < (attempt.current ?? 0)) return;
+          if (inv.generation != null && inv.generation !== attempt.current) {
+            attempt.current = inv.generation;
+            setLiveSteps([]);
+          }
+          setInvestigationData({ ...inv });
           setInvestigationStatus(inv.status);
-          if (inv.status === 'completed' || inv.status === 'failed') {
+          if (['completed', 'failed', 'cancelled'].includes(inv.status)) {
+            terminal = true;
+            closeWs();
             stopPolling();
             setInvestigating(false);
             if (inv.status === 'completed') {
-              toast.success('Investigation complete — report ready');
+              if (!saved) toast.success('Investigation complete — report ready');
               try {
                 const md = await casesApi.getInvestigationReportMarkdown(
                   caseId,
                   result.run_id,
                 );
-                if (md) setReportMd(md);
+                if (epoch === tracking.current && activeRun.current === result.run_id && md) setReportMd(md);
               } catch {
                 /* fall back to auto case report.md in ReportPanel */
               }
-            } else {
+            } else if (inv.status === 'failed') {
               toast.error(`Investigation failed: ${inv.error ?? 'unknown error'}`);
             }
           }
-        } catch {
-          // swallow transient errors
+        } catch (error) {
+          const status = (error as { status?: number })?.status;
+          if (epoch === tracking.current && activeRun.current === result.run_id && (status === 401 || status === 403 || status === 404)) {
+            terminal = true;
+            closeWs();
+            try { if (storageKey) sessionStorage.removeItem(storageKey); } catch { /* optional */ }
+            setInvestigationData(null);
+            setInvestigationStatus('unavailable');
+            setInvestigating(false);
+          }
+        } finally {
+          if (!terminal && epoch === tracking.current && activeRun.current === result.run_id) {
+            pollRef.current = setTimeout(() => void poll(), investigationPollDelay(Date.now() - launchedAt, polling));
+          }
         }
-      }, 5000);
+      };
+      void poll();
     } catch (e: unknown) {
       const message = e instanceof Error ? e.message : 'Backend offline';
+      if (activeRun.current !== 'starting') return;
+      activeRun.current = null;
       toast.error(`Investigation unavailable (${message})`);
       setInvestigationStatus('failed');
       setInvestigating(false);
     }
-  }, [caseRecord, caseId, investigating, stopPolling, connectWs]);
+  }, [caseRecord, caseId, investigating, stopPolling, closeWs, connectWs, polling, workspace, storageKey]);
+
+  useEffect(() => {
+    if (!caseRecord || !storageKey || activeRun.current) return;
+    try {
+      const saved = sessionStorage.getItem(storageKey);
+      if (!saved) return;
+      const timer = window.setTimeout(() => {
+        if (!activeRun.current) void startInvestigation(saved);
+      }, 0);
+      return () => window.clearTimeout(timer);
+    } catch { /* storage is optional */ }
+  }, [caseRecord, storageKey, startInvestigation]);
 
   // ─── Local mutations (optimistic) ──────────────────────────────────────────
 
@@ -909,12 +967,16 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
 
       {/* Investigation tab */}
       {activeTab === 'investigation' && (
+        <>
+        {investigationData && <InvestigationActivity run={investigationData as InvestigationProgress}
+          running={investigating} onOpen={id => void startInvestigation(id)} />}
         <InvestigationPanel
           status={investigationStatus}
           data={investigationData}
           liveSteps={liveSteps}
           onViewReport={() => setActiveTab('report')}
         />
+        </>
       )}
 
       {/* Attack path tab — reconstructed graph for this case.
@@ -1008,7 +1070,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
                   return (
                     <li key={alert.id}>
                       <Link
-                        href={`/alerts?focus=${encodeURIComponent(alert.id)}`}
+                        href={`/alerts/${encodeURIComponent(alert.id)}`}
                         title={[alert.title, alert.summary, alert.id]
                           .filter(Boolean)
                           .join('\n')}
@@ -1264,13 +1326,14 @@ function InvestigationPanel({
       <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-700/60 bg-slate-900/30 py-16 text-center">
         <p className="text-sm font-medium text-slate-300">Agent investigation</p>
         <p className="mt-1 max-w-md text-xs text-slate-500">
-          Use &ldquo;Investigate with agent&rdquo; in the header to run the recon, forensic, and responder agents on this case.
+          Use &ldquo;Investigate with agent&rdquo; in the header to run recon, SIEM SPL investigate, forensic, and responder agents on this case.
         </p>
       </div>
     );
   }
 
-  if (status === 'running') {
+  if (status === 'cancelled' || status === 'unavailable') return <p>Investigation {status}</p>;
+  if (status === 'running' || status === 'pending') {
     return (
       <div className="rounded-xl border border-slate-800/70 bg-slate-900/30 p-5 space-y-4">
         <div className="flex items-center gap-3">

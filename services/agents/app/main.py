@@ -18,10 +18,12 @@ from app.api.investigate import router as investigate_router
 from app.api.outcomes import router as outcomes_router
 from app.api.playbooks import router as playbook_router
 from app.api.router import router
+from app.api.siem_inventory import router as siem_inventory_router
 from app.api.triage import router as triage_router
 from app.core.telemetry import instrument_app
 from app.hunt import scheduler as hunt_scheduler
 from app.hunt import store as hunt_store
+from app.integrations.splunk import inventory_scheduler as siem_inventory_scheduler
 from app.investigator import ledger as investigation_ledger
 from app.llm.factory import preflight_llm
 from app.playbook import PlaybookStore
@@ -42,7 +44,24 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Privacy is a provider-egress security boundary. An explicitly enabled
     # but incomplete remote configuration must stop startup, never degrade to
     # an unprotected provider call.
+    from app.integrations.tkg.tools import validate_recon_configuration
+
     validate_privacy_configuration()
+    from pydantic import ValidationError
+
+    from app.core.investigation_settings import chat_transport_settings, investigation_settings
+
+    try:
+        runtime = investigation_settings()
+        transport = chat_transport_settings()
+    except ValidationError as exc:
+        locations = sorted({'.'.join(map(str, item["loc"])) or "run_ttl_seconds" for item in exc.errors(include_input=False)})
+        raise ValueError("Invalid investigation or LLM configuration fields: " + ", ".join(locations)) from None
+    recon = validate_recon_configuration()
+    if recon and recon.timeout_seconds >= min(runtime.recon_seconds, runtime.deadline_seconds):
+        raise ValueError("Investigator Recon stage and workflow must outlast the TKG Recon deadline")
+    logger.info("investigation.effective_config", runtime=runtime.model_dump(), transport=transport.model_dump(),
+                recon=recon.model_dump() if recon else {"enabled": False})
     # Seed playbook store with default templates
     try:
         store = PlaybookStore.default()
@@ -92,6 +111,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception as exc:  # noqa: BLE001
             logger.warning("hunt.scheduler.start_failed", error=str(exc))
 
+    # Weekly Splunk SIEM structure catalogue (indexes / assets / datamodels) so
+    # Case Investigate can propose grounded SPL. Best-effort; never blocks boot.
+    try:
+        await siem_inventory_scheduler.start_inventory_scheduler()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("siem_inventory.scheduler.start_failed", error=str(exc))
+
+    from app.coordinator import runtime as coordinator
+
+    coordinator_tasks = await coordinator.start()
+
     # Phase B1 — auto-triage every fused alert off the Kafka stream (copilot:
     # read-only triage, no response dispatch). Off unless KAFKA_BOOTSTRAP_SERVERS
     # is set; degrades to deterministic triage without an LLM key.
@@ -132,7 +162,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Phase 2.6 — flip /readyz to 200 once startup work is done.
     app.state.mark_ready()
 
-    yield
+    try:
+        yield
+    finally:
+        for task in coordinator_tasks:
+            task.cancel()
+        await asyncio.gather(*coordinator_tasks, return_exceptions=True)
 
     # Phase 2.6 — flip /readyz to 503 the moment we start draining.
     app.state.mark_not_ready()
@@ -153,6 +188,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 app.state.shadow_worker_task.cancel()
         except Exception as exc:  # noqa: BLE001
             logger.warning("agentic.shadow.worker.stop_failed", error=str(exc))
+
+    try:
+        await siem_inventory_scheduler.stop_inventory_scheduler()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("siem_inventory.scheduler.stop_failed", error=str(exc))
 
     # Stop the hunt scheduler before draining DB pools so in-flight runs
     # can flush their writes.
@@ -215,6 +255,7 @@ app.include_router(hunt_search_router)  # prefix: /api/v1/hunt  (search + saved)
 app.include_router(copilot_router)  # prefix: /api/v1/copilot
 app.include_router(explain_router)  # prefix: /api/v1  (POST /explain — NDJSON stream)
 app.include_router(outcomes_router)  # prefix: /api/v1/outcomes  (Runbook analyst feedback)
+app.include_router(siem_inventory_router, prefix="/api/v1")  # Splunk SIEM catalogue
 
 
 @app.get("/health")

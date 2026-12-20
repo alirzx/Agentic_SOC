@@ -287,6 +287,7 @@ export async function request<T>(path: string, options: FetchOptions = {}): Prom
 // ─── Auth ────────────────────────────────────────────────────────────────────
 
 export const AUTH_TOKEN_KEY = 'aisoc.responder.accessToken';
+export const AUTH_SESSION_EVENT = 'aisoc:auth-session-changed';
 export const AUTH_REFRESH_KEY = 'aisoc.responder.refreshToken';
 export const AUTH_USER_KEY = 'aisoc.responder.user';
 export const SESSION_COOKIE = 'aisoc.session';
@@ -408,6 +409,7 @@ function persistAuth(tokens: TokenResponse, user: AuthUser): void {
   } catch {
     /* localStorage unavailable; ignore */
   }
+  window.dispatchEvent(new Event(AUTH_SESSION_EVENT));
 }
 
 export const authApi = {
@@ -476,6 +478,7 @@ export const authApi = {
     } catch {
       /* ignore */
     }
+    window.dispatchEvent(new Event(AUTH_SESSION_EVENT));
   },
 
   hasSelectedWorkspace(): boolean {
@@ -1396,8 +1399,10 @@ export const alertsApi = {
   saveInvestigationReport: (
     alertId: string,
     payload: { markdown: string; investigation_id?: string | null },
+    options?: Pick<FetchOptions, 'headers' | 'signal'>,
   ) =>
     request<unknown>(`/api/v1/alerts/${alertId}/investigation-report`, {
+      ...options,
       method: 'POST',
       body: JSON.stringify({
         markdown: payload.markdown,
@@ -2595,17 +2600,18 @@ export const casesApi = {
       body: JSON.stringify(task),
     }),
 
-  investigate: (caseId: string, alertSummary?: string) =>
+  investigate: (caseId: string, alertSummary?: string, headers?: Record<string, string>) =>
     request<{ run_id: string; case_id: string; status: string; message: string }>(
       `/api/v1/cases/${caseId}/investigate`,
       {
         method: 'POST',
+        headers,
         body: JSON.stringify({ alert_summary: alertSummary ?? '' }),
       },
     ),
 
-  getInvestigation: (caseId: string, runId: string) =>
-    request<{
+  getInvestigation: (caseId: string, runId: string, options?: FetchOptions) =>
+    request<InvestigationProgress & {
       run_id: string;
       case_id: string;
       status: string;
@@ -2614,7 +2620,7 @@ export const casesApi = {
       forensic?: Record<string, unknown>;
       responder?: Record<string, unknown>;
       error?: string;
-    }>(`/api/v1/cases/${caseId}/investigations/${runId}`),
+    }>(`/api/v1/cases/${caseId}/investigations/${runId}`, options),
 
   /**
    * Attack-chain timeline visualization (T3.3 — v8.0).
@@ -2695,6 +2701,7 @@ export const casesApi = {
   getInvestigationReportMarkdown: async (
     caseId: string,
     runId: string,
+    lang: 'en' | 'fa' | 'both' = 'en',
   ): Promise<string> => {
     const headers: Record<string, string> = {
       Accept: 'text/markdown, text/plain;q=0.9, */*;q=0.8',
@@ -2708,8 +2715,9 @@ export const casesApi = {
         /* localStorage unavailable; ignore */
       }
     }
+    const qs = lang && lang !== 'en' ? `?lang=${encodeURIComponent(lang)}` : '';
     const resp = await fetch(
-      `${API_BASE}/api/v1/cases/${encodeURIComponent(caseId)}/investigations/${encodeURIComponent(runId)}/report.md`,
+      `${API_BASE}/api/v1/cases/${encodeURIComponent(caseId)}/investigations/${encodeURIComponent(runId)}/report.md${qs}`,
       { headers, cache: 'no-store' },
     );
     if (!resp.ok) {
@@ -2721,6 +2729,17 @@ export const casesApi = {
       );
     }
     return resp.text();
+  },
+
+  /** Generate / refresh Persian SOC report for a completed investigation run. */
+  generateInvestigationReportFa: async (
+    caseId: string,
+    runId: string,
+  ): Promise<{ report_md_fa: string; chars: number }> => {
+    return request<{ report_md_fa: string; chars: number }>(
+      `/api/v1/cases/${encodeURIComponent(caseId)}/investigations/${encodeURIComponent(runId)}/report.fa`,
+      { method: 'POST' },
+    );
   },
 
   // WS-D2 — auto-summary at investigation close.
@@ -4104,19 +4123,37 @@ export const threatIntelApi = {
       body: JSON.stringify({ iocs }),
     }),
 
-  list: (filters: { type?: IndicatorType; tag?: string; q?: string } = {}) =>
+  list: (filters: { type?: IndicatorType; tag?: string; q?: string; limit?: number } = {}) =>
     request<{ indicators: ThreatIndicator[]; total: number }>(
       '/api/v1/threat-intel/indicators',
-      { params: filters as Record<string, string> },
+      {
+        params: {
+          ...(filters as Record<string, string | number | undefined>),
+          // Console inbox — pull the max page so workspace fan-out feeds are visible.
+          limit: filters.limit ?? 500,
+        },
+      },
     ),
 };
 
 // ─── AI Agents ────────────────────────────────────────────────────────────────
 
-export interface AgentInvestigation {
+export interface InvestigationProgress {
+  generation?: number | null;
+  knowledge?: string | null;
+  stage?: string | null;
+  reassessment_id?: string | null;
+  reassessment_status?: string | null;
+  parent_id?: string | null;
+  activity?: Array<{ schema_version: 1; sequence: number; timestamp: string; stage: string;
+    event_type: string; operation?: string | null; duration_ms?: number | null;
+    iteration?: number | null; result_count?: number | null; outcome?: string | null }>;
+}
+
+export interface AgentInvestigation extends InvestigationProgress {
   id: string;
   alertId: string;
-  status: 'pending' | 'running' | 'completed' | 'failed';
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'closed';
   findings?: string;
   recommendations?: string[];
   actions?: Array<{ type: string; target: string; status: string }>;
@@ -4134,17 +4171,21 @@ export interface AgentInvestigation {
     case_id?: string | null;
     notes?: string[];
   };
+  /** Live pipeline stage from agents poll (queued|recon|forensic|responder|report|done). */
+  stage?: string | null;
 }
 
 export const agentsApi = {
-  investigate: (alertId: string) =>
+  investigate: (alertId: string, headers?: Record<string, string>, signal?: AbortSignal) =>
     request<AgentInvestigation>('/api/v1/agents/investigate', {
       method: 'POST',
+      headers,
+      signal,
       body: JSON.stringify({ alertId }),
     }),
 
-  getInvestigation: (id: string) =>
-    request<AgentInvestigation>(`/api/v1/agents/investigations/${id}`),
+  getInvestigation: (id: string, options?: FetchOptions) =>
+    request<AgentInvestigation>(`/api/v1/agents/investigations/${id}`, options),
 
   /**
    * Stream an investigation as Server-Sent Events / NDJSON. Returns the

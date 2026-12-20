@@ -59,7 +59,7 @@ def test_search_window_merge_unions_alert_provenance():
 
 def test_migration_creates_projection_tables_and_indexes():
     root = Path(__file__).resolve().parents[3]
-    migration = (root / "services/api/migrations/105_case_entity_projection.sql").read_text(encoding="utf-8")
+    migration = (root / "services/api/migrations/124_case_entity_projection.sql").read_text(encoding="utf-8")
     assert "CREATE TABLE IF NOT EXISTS case_entities" in migration
     assert "CREATE TABLE IF NOT EXISTS case_entity_alerts" in migration
     assert "CREATE TABLE IF NOT EXISTS case_entity_observations" in migration

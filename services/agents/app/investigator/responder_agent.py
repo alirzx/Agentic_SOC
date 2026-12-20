@@ -18,6 +18,7 @@ import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.cost_telemetry import last_llm_call_record
+from app.core.investigation_settings import investigation_settings
 from app.llm import safe_ainvoke
 from app.llm.factory import make_chat_model, resolve_model_alias
 from app.prompt_serialization import summarize_structure_for_llm
@@ -64,7 +65,7 @@ Respond ONLY with a JSON object:
 
 async def _llm_responder(state: InvestigatorState) -> dict[str, Any]:
     model = resolve_model_alias("investigation")
-    llm = make_chat_model("investigation", temperature=0)
+    llm = make_chat_model("investigation", temperature=0, max_tokens=investigation_settings().responder_output_tokens)
 
     # Defence-in-depth: every field surfaced here originated in attacker-
     # influenced data (alert payloads, banners, dark-web excerpts, LLM
@@ -205,13 +206,17 @@ async def run_responder(state_dict: dict[str, Any]) -> dict[str, Any]:
     )
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
+    responder_in = state.forensic.model_dump()
+    responder_out = state.responder.model_dump()
     state.log(
         StepKind.RESPONDER,
         "ResponderAgent",
         f"Generated {len(state.responder.recommended_actions)} recommended actions (risk={state.responder.risk_level}, dry_run=True)",
         duration_ms=elapsed_ms,
-        input_hash=sha256_of(state.forensic.model_dump()),
-        output_hash=sha256_of(state.responder.model_dump()),
+        input=responder_in,
+        output=responder_out,
+        input_hash=sha256_of(responder_in),
+        output_hash=sha256_of(responder_out),
     )
     state.iteration += 1
     logger.info("responder_agent.done", case_id=state.case_id, ms=elapsed_ms)

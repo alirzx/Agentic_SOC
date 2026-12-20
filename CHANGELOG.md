@@ -7,6 +7,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Arvan AI Gateway cutover.** Direct-provider docs and `.env.example` now use
+  the unified gateway (`OPENAI_BASE_URL=https://<gateway-host>/v1` + Bearer
+  `sk-gw-…` key) instead of the retired per-model URL path token. Default
+  demo/direct pin example is `GPT-6-Luna`.
+- **Copilot as SOC reporting assistant.** Copilot drafts daily / weekly /
+  management briefs. Report intents are grounded with a live tenant digest
+  before the LLM call. Dock and `/copilot` suggested prompts updated.
+- **Decision Timeline readable I/O.** Stage steps now persist `input` /
+  `output` alongside hashes. Non-prod can set `AISOC_LEDGER_STORE_LLM_CONTENT=1`
+  so LLM prompt/response plaintext appears in the ledger UI (production still
+  hash-only).
+- **Copilot Recent chat hydrate.** Clicking a conversation in `/copilot`
+  Recent loads its messages via `GET /conversations/{id}` instead of only
+  switching the selected id.
+- **Copilot monthly SOC reports + RTL.** Persian/Arabic bubbles render RTL.
+  Report intents recognize `ریپورت` / `ماه گذشته` and ground on a 30-day
+  digest + agentic funnel so Copilot writes a real performance report.
+
+### Added
+
+- **`GET /api/v1/reports/digest/daily`.** Last-24h executive digest in
+  JSON/HTML/PDF (same renderer as weekly).
+- **`AISOC_LEDGER_STORE_LLM_CONTENT`.** Opt-in readable LLM audit for Decision
+  Timeline on non-production deployments.
+- **Case auto-close worker.** Opt-in `AISOC_CASE_AUTO_CLOSE_*` ages idle
+  open cases past N days (default 7) into `closed` with a system comment.
+  Analysts/responders still own active status changes.
+- **Bilingual investigation reports (EN + FA).** ReportWriterAgent writes a
+  structured Persian SOC report (`report_md_fa` artifact) alongside English.
+  Decision Timeline has an EN / فارسی toggle; existing runs can
+  `POST …/report.fa` without re-investigating.
+
+
+- **Soorin TIP feed → Threat Intel + Case Recon IOC match.** The threatintel
+  service polls `SOORIN_TIP_URL` every 24h (`X-Api-Key` via `SOORIN_TIP_API_KEY`,
+  never committed), cursor-paginates into OpenSearch/Qdrant/Neo4j, and on first
+  run backfills ~90 days. `GET /api/v1/threat-intel/indicators` surfaces live
+  feed IOCs in the console (mock fallback removed). Case Recon `enrich_ioc`
+  calls `POST /api/v1/iocs/match` so known feed hits raise `ti_match`.
+- **SIEM-aware SPL in Case Investigate + Ledger AUDIT.** Weekly Splunk
+  inventory (`tstats` / `fieldsummary` / `sai_asset_lookup` / datamodel rest)
+  lands in `splunk_siem_inventory`. Case Investigate graph is now
+  `recon → siem_investigate → forensic → …`: the LLM proposes grounded SPL,
+  `splunk_search` executes it, and each call is a Ledger `tool_call` (query,
+  status, event count) on the case **Ledger** tab. Manual refresh:
+  `POST /api/v1/connectors/{id}/siem-inventory/refresh`.
+- **Attack-path step numbers on the correlation graph.** Observation nodes are
+  ordered by time → kill-chain and labelled `① ② ③…` with amber rings and
+  directed `1→2` walk edges. Toggle: **Attack path** in the graph toolbar.
+  The API stamps `path_step` on graph observation nodes for the same order.
+
+### Fixed
+
+- **SiemInvestigateAgent AttributeError on every SPL proposal.** After a
+  successful LLM call the agent treated ``CallRecord`` as a dict
+  (``.get("total_tokens")``), raised ``AttributeError``, discarded the SPL
+  JSON, and logged a false ERROR step. Now reads dataclass fields.
+- **Case Investigate sent empty ``raw_alert`` so SIEM never pivoted.** The API
+  now hydrates linked alert ``alert_fields`` / correlation entity matches into
+  the investigation payload; SiemInvestigateAgent also harvests
+  ``llm_payload.alert_fields`` and ``host:`` / ``user:`` cues from the summary.
+- **Correlation pair-link inspector hid the “why”.** Selecting a CORRELATION
+  edge only showed `general:intrusion` + L1/L2/L3 numbers. The inspector now
+  explains the catch-all role, prints a Why-linked narrative, attack-path
+  step order, MITRE / kill-chain on each side, and sample alert titles.
+  Web/edge MITRE ids (T1133 / T1190 / T1505.003 …) map to real roles instead
+  of always falling through to `general:intrusion`.
+- **Threat Intel empty under non-demo workspaces.** Soorin TIP poller only
+  upserted into the demo tenant, so CAO (and any switched workspace) saw
+  `0` IOCs while demo had 1200+. Poller now fans out to every active tenant;
+  `/threat-intel/indicators` returns an accurate Postgres `total`, and the
+  console requests `limit=500` with a computed “Added Today” count.
+- **Soorin TIP daily poll stopped at one page (~100 IOCs).** After the initial
+  backfill, each 24h tick now walks **every** TIP page inside
+  `SOORIN_TIP_WINDOW_HOURS` (default 24) until the feed is drained — TIP
+  commonly returns ~100 indicators per page.
+- **Dashboard MTTR showed negative minutes.** The tile averaged
+  `resolved_at - created_at` including inverted clocks (seed/re-ingest), and
+  labelled **hours** as `m`. Queries now require `resolved_at >= created_at`,
+  clamp the mean at 0, and the UI formats hours as `m` / `h` / `d`.
+- **Attack Chain empty for Splunk web notables.** The timeline BFS only read
+  `affected_*` JSONB columns, which stay `[]` when attacker IPs live under
+  `llm_payload.src_ip` / `alert_fields.src`. The loader now harvests those
+  surfaces for the seed frontier and candidate SQL, so case Attack Chain
+  tabs populate for shared-IP campaigns.
+- **Web/network alerts can seed cases without `firstTime`.** Splunk notables
+  for WAF / web-attack rules often omit `firstTime` while still carrying
+  attacker `src`/`dest` IPs. Correlation now allows those families to seed a
+  case on `alert_time_fallback` (`AISOC_CORRELATION_ALLOW_ALERT_TIME_SEED_WEB`,
+  default on). The connector and API enrichment promote nested
+  `alert_fields` IPs to top-level `src_ip`/`dest_ip`, stamp
+  `event_time_source=first_event` when network entities are present, and
+  Tier-2 walks `alert_fields`. Analyst TP/escalate on a soft-dedup occurrence
+  propagates to the canonical winner and clears its `no_case` lock.
+
 ### Added
 
 - **Safe case-member Remove duplicates with a witness ledger.** Remove duplicates

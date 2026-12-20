@@ -176,6 +176,24 @@ class Settings(BaseSettings):
     # exposed on the host. Empty disables proxying entirely (catalog and
     # test endpoints will return 503).
     CONNECTORS_SERVICE_URL: str = "http://connectors:8003"
+    # Threat-intel feed service (OpenSearch IOC store + Soorin TIP poller).
+    THREATINTEL_SERVICE_URL: str = Field(
+        default="http://threatintel:8005",
+        validation_alias=AliasChoices("THREATINTEL_SERVICE_URL", "AISOC_THREATINTEL_URL"),
+    )
+
+    # Soorin TIP license feed — also polled in-process by the API on the slim
+    # demo profile (no dedicated threatintel/OpenSearch containers).
+    SOORIN_TIP_URL: str = "http://192.168.0.62:8888/api/license/feed/indicator/"
+    SOORIN_TIP_API_KEY: str = ""
+    SOORIN_TIP_POLL_INTERVAL: int = 86400
+    SOORIN_TIP_BACKFILL_DAYS: int = 90
+    # After the initial backfill, each poll pulls every IOC created in this
+    # rolling window (default 24h), paging until the feed is exhausted — not
+    # a single page (TIP often returns ~100 indicators per page).
+    SOORIN_TIP_WINDOW_HOURS: int = 24
+    SOORIN_TIP_MAX_PAGES_PER_RUN: int = 10_000
+    SOORIN_TIP_WORKER_ENABLED: bool = True
     # Catalog / schemas stay snappy; live ``test_connection`` (esp. Splunk)
     # can take up to ~90s on the connectors side, so the test proxy uses
     # CONNECTORS_TEST_TIMEOUT_SECONDS instead of this value.
@@ -243,6 +261,43 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
     WEEKLY_DIGEST_WORKER_ENABLED: bool = True
     WEEKLY_DIGEST_POLL_INTERVAL_SECONDS: int = 3600
+
+    # ------------------------------------------------------------------
+    # Case auto-close — age idle open cases so graph campaigns do not stay
+    # ``new``/Open forever. Analysts/responders still own active status
+    # changes; this worker only closes stale work.
+    # ------------------------------------------------------------------
+    CASE_AUTO_CLOSE_ENABLED: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "AISOC_CASE_AUTO_CLOSE_ENABLED", "CASE_AUTO_CLOSE_ENABLED"
+        ),
+    )
+    CASE_AUTO_CLOSE_DRY_RUN: bool = Field(
+        default=True,
+        validation_alias=AliasChoices(
+            "AISOC_CASE_AUTO_CLOSE_DRY_RUN", "CASE_AUTO_CLOSE_DRY_RUN"
+        ),
+    )
+    CASE_AUTO_CLOSE_DAYS: int = Field(
+        default=7, ge=1,
+        validation_alias=AliasChoices(
+            "AISOC_CASE_AUTO_CLOSE_DAYS", "CASE_AUTO_CLOSE_DAYS"
+        ),
+    )
+    CASE_AUTO_CLOSE_INTERVAL_SECONDS: int = Field(
+        default=3600, ge=1,
+        validation_alias=AliasChoices(
+            "AISOC_CASE_AUTO_CLOSE_INTERVAL_SECONDS",
+            "CASE_AUTO_CLOSE_INTERVAL_SECONDS",
+        ),
+    )
+    CASE_AUTO_CLOSE_BATCH_SIZE: int = Field(
+        default=100, ge=1,
+        validation_alias=AliasChoices(
+            "AISOC_CASE_AUTO_CLOSE_BATCH_SIZE", "CASE_AUTO_CLOSE_BATCH_SIZE"
+        ),
+    )
 
     # ------------------------------------------------------------------
     # T3.4 — Saved-hunt scheduler. The worker scans ``aisoc_saved_hunts``

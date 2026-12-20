@@ -334,29 +334,34 @@ With neither the gateway nor pin overrides configured, AiSOC uses its
 deterministic offline path. (`OPENAI_MODEL` still applies to the separate
 "explain this alert" / BYOK path.)
 
-## Direct provider (no LiteLLM) — Arvan / DeepSeek
+## Direct provider (no LiteLLM) — Arvan AI Gateway
 
-For an OpenAI-compatible gateway such as Arvan Cloud AI DeepSeek-V4-Flash,
-skip LiteLLM and point AiSOC straight at the provider. This is what drives
-**AI Investigation** (`POST /api/v1/agents/investigate`) and **Copilot**:
+For an OpenAI-compatible Arvan Cloud **AI Gateway**, skip LiteLLM and point
+AiSOC straight at the gateway. One domain serves every attached model; auth is
+a Bearer gateway key (not a per-model path token). This drives **AI
+Investigation** (`POST /api/v1/agents/investigate`) and **Copilot**:
 
 ```bash
-OPENAI_BASE_URL=https://arvancloudai.ir/gateway/models/DeepSeek-V4-Flash/<gateway-token>/v1
-OPENAI_API_KEY=<your-api-key>
-AISOC_MODEL_PIN_TRIAGE=DeepSeek-V4-Flash
-AISOC_MODEL_PIN_RECON=DeepSeek-V4-Flash
-AISOC_MODEL_PIN_INVESTIGATION=DeepSeek-V4-Flash
-AISOC_MODEL_PIN_COPILOT=DeepSeek-V4-Flash
-AISOC_MODEL_PIN_SUMMARY=DeepSeek-V4-Flash
-AISOC_MODEL_PIN_REPORT=DeepSeek-V4-Flash
-AISOC_MODEL_PIN_NL=DeepSeek-V4-Flash
+OPENAI_BASE_URL=https://ai.example.com/v1
+OPENAI_API_KEY=sk-gw-<your-gateway-key>
+OPENAI_MODEL=GPT-6-Luna
+AISOC_MODEL_PIN_TRIAGE=GPT-6-Luna
+AISOC_MODEL_PIN_RECON=GPT-6-Luna
+AISOC_MODEL_PIN_INVESTIGATION=GPT-6-Luna
+AISOC_MODEL_PIN_COPILOT=GPT-6-Luna
+AISOC_MODEL_PIN_SUMMARY=GPT-6-Luna
+AISOC_MODEL_PIN_REPORT=GPT-6-Luna
+AISOC_MODEL_PIN_NL=GPT-6-Luna
 AISOC_DETERMINISTIC=0
 ```
 
-Never commit the API key or gateway token — keep them in `.env` / Fly secrets.
+Create the key under the gateway’s **Keys** panel (legacy
+`…/gateway/models/<Model>/<token>/v1` endpoints are retired). Never commit the
+API key — keep it in `.env` / Fly secrets. Set `model` / pins to any model id
+listed on that gateway (for example `GPT-6-Luna` or `DeepSeek-V4-Flash`).
 
-DeepSeek / Arvan gateways are **chat-only**. MITRE→Qdrant embedding is skipped
-automatically when `OPENAI_BASE_URL` points at Arvan/DeepSeek unless you set a
+Arvan gateways are **chat-only**. MITRE→Qdrant embedding is skipped
+automatically when `OPENAI_BASE_URL` points at Arvan unless you set a
 separate embeddings provider:
 
 ```bash

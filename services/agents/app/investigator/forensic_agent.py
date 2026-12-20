@@ -19,6 +19,7 @@ import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.cost_telemetry import last_llm_call_record
+from app.core.investigation_settings import investigation_settings
 from app.llm import safe_ainvoke
 from app.llm.factory import make_chat_model, resolve_model_alias
 from app.prompt_serialization import summarize_structure_for_llm
@@ -61,7 +62,7 @@ Respond ONLY with a JSON object:
 
 async def _llm_forensic(state: InvestigatorState) -> dict[str, Any]:
     model = resolve_model_alias("investigation")
-    llm = make_chat_model("investigation", temperature=0)
+    llm = make_chat_model("investigation", temperature=0, max_tokens=investigation_settings().forensic_output_tokens)
 
     # Defence-in-depth: alert_summary, recon.summary, and the enrichment cache
     # can all carry attacker-controlled strings (banners, dark-web excerpts,
@@ -195,13 +196,17 @@ async def run_forensic(state_dict: dict[str, Any]) -> dict[str, Any]:
         )
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
+    forensic_in = state.recon.model_dump()
+    forensic_out = state.forensic.model_dump()
     state.log(
         StepKind.FORENSIC,
         "ForensicAgent",
         f"Timeline: {len(state.forensic.timeline)} events, confidence {state.forensic.confidence:.0%}",
         duration_ms=elapsed_ms,
-        input_hash=sha256_of(state.recon.model_dump()),
-        output_hash=sha256_of(state.forensic.model_dump()),
+        input=forensic_in,
+        output=forensic_out,
+        input_hash=sha256_of(forensic_in),
+        output_hash=sha256_of(forensic_out),
     )
     state.iteration += 1
     logger.info("forensic_agent.done", case_id=state.case_id, ms=elapsed_ms)

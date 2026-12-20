@@ -32,7 +32,7 @@ import os
 import re
 import time
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import structlog
@@ -280,6 +280,7 @@ class ContextBundle(BaseModel):
 
     # Memory (institutional tier) recall.
     historical_similar_cases: list[HistoricalCase] = Field(default_factory=list)
+    historical_retrieval_state: Literal["not_executed", "unavailable", "empty", "results"] = "not_executed"
 
     # Provenance / health.
     build_started_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -529,6 +530,9 @@ class ContextBundleBuilder:
             bundle.entity_neighborhoods = neigh_result
         if isinstance(history_result, list):
             bundle.historical_similar_cases = history_result
+            bundle.historical_retrieval_state = "results" if history_result else "empty"
+        else:
+            bundle.historical_retrieval_state = "unavailable"
         if isinstance(ueba_result, dict):
             bundle.peer_baselines = ueba_result
         if isinstance(ti_result, dict):

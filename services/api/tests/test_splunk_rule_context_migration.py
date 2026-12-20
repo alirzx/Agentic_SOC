@@ -1,11 +1,11 @@
 from pathlib import Path
 
 
-MIGRATION = Path(__file__).resolve().parents[1] / "migrations" / "108_splunk_rule_context.sql"
-DELETE_HARDENING_MIGRATION = Path(__file__).resolve().parents[1] / "migrations" / "109_connector_delete_hardening.sql"
+MIGRATION = Path(__file__).resolve().parents[1] / "migrations" / "125_splunk_rule_context.sql"
+DELETE_HARDENING_MIGRATION = Path(__file__).resolve().parents[1] / "migrations" / "127_connector_delete_hardening.sql"
 
 
-def test_migration_108_persists_complete_splunk_rule_context():
+def test_migration_125_persists_complete_splunk_rule_context():
     sql = MIGRATION.read_text(encoding="utf-8")
     normalized = " ".join(sql.split())
 
@@ -40,7 +40,7 @@ def test_migration_108_persists_complete_splunk_rule_context():
         assert column not in normalized
 
 
-def test_migration_109_hardens_connector_deletion():
+def test_migration_127_hardens_connector_deletion():
     sql = DELETE_HARDENING_MIGRATION.read_text(encoding="utf-8")
     normalized = " ".join(sql.split())
 

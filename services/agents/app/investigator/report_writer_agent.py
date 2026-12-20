@@ -17,6 +17,7 @@ import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.cost_telemetry import last_llm_call_record
+from app.core.investigation_settings import investigation_settings
 from app.llm import safe_ainvoke
 from app.llm.factory import make_chat_model, resolve_model_alias
 from app.prompt_serialization import summarize_structure_for_llm
@@ -27,11 +28,12 @@ from .claim_validation import (
     report_writer_guardrails,
     validate_and_repair_report,
 )
+from .persian_report import combine_bilingual_html, write_persian_soc_report
 from .prompt_sanitizer import (
     sanitize_iterable_of_strings,
     sanitize_text,
 )
-from .state import AuditEntry, InvestigatorState, StepKind
+from .state import AuditEntry, InvestigatorState, StepKind, _may_store_plaintext_llm_audit
 from .tools import sha256_of
 
 logger = structlog.get_logger()
@@ -176,9 +178,12 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
     logger.info("report_writer.start", case_id=state.case_id)
 
     model = resolve_model_alias("report")
-    llm = make_chat_model("report", temperature=0)
+
+    from app.coordinator.intents import partial_history
 
     context = _build_context(state)
+    if partial_history.get():
+        context += "\nHistorical coverage is incomplete. Do not infer absence from missing history."
     from app.integrations.tkg.recon import history_prompt
 
     context += history_prompt(state)
@@ -205,11 +210,20 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
 
     t_llm = time.monotonic()
     try:
+        llm = make_chat_model("report", temperature=0, max_tokens=investigation_settings().report_output_tokens)
         response = await safe_ainvoke(llm, messages)
-        state.report_md = response.content
+        if (getattr(response, "response_metadata", None) or {}).get("finish_reason") in {"length", "max_tokens"}:
+            state.log(StepKind.ERROR, "ReportWriterAgent", "report_completion_limit")
+            state.report_md = _fallback_report(state)
+        else:
+            state.report_md = response.content if isinstance(response.content, str) else str(response.content)
+        if not state.report_md.strip():
+            state.log(StepKind.ERROR, "ReportWriterAgent", "report_empty")
+            state.report_md = _fallback_report(state)
+
         latency_ms = int((time.monotonic() - t_llm) * 1000)
         tokens = 0
-        if hasattr(response, "response_metadata"):
+        if getattr(response, "response_metadata", None):
             tokens = response.response_metadata.get("token_usage", {}).get("total_tokens", 0) or 0
         # The shared safe LLM boundary records the provider call exactly once.
         call_record = last_llm_call_record()
@@ -224,38 +238,82 @@ async def run_report_writer(state_dict: dict[str, Any]) -> dict[str, Any]:
             cost_usd=cost_usd,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("report_writer llm failed", error=str(exc))
+        logger.warning("report_writer llm failed", error_type=type(exc).__name__)
         state.log(
             StepKind.ERROR,
             "ReportWriterAgent",
-            f"LLM call failed, using fallback report: {exc}",
+            "Model report unavailable. Generated report from saved investigation evidence.",
         )
         state.report_md = _fallback_report(state)
 
     # Deterministic evidence gate between investigation agents and final report.
     validation = validate_and_repair_report(state.report_md or "", state)
     state.report_md = validation.report_md
-    state.report_html = _md_to_html(state.report_md, state.case_id)
+
+    # Second pass: structured Persian SOC report (same evidence, FA layout).
+    try:
+        state.report_md_fa = await write_persian_soc_report(
+            case_id=state.case_id,
+            english_md=state.report_md,
+            context=context,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "report_writer.persian_failed",
+            case_id=state.case_id,
+            error_type=type(exc).__name__,
+        )
+        state.report_md_fa = ""
+
+    if not (state.report_md_fa or "").strip():
+        from .persian_report import _fallback_persian
+
+        state.report_md_fa = _fallback_persian(state.case_id, state.report_md)
+    # Apply the same citation filter and deterministic confidence matrix after translation.
+    state.report_md_fa = validate_and_repair_report(state.report_md_fa, state).report_md
+
+    if partial_history.get():
+        state.report_md += "\n\nHistorical coverage is incomplete. Missing context is not negative evidence."
+        state.report_md_fa += "\n\nپوشش تاریخی ناقص است. نبود داده به معنای نبود رخداد نیست."
+
+    state.report_html = combine_bilingual_html(
+        case_id=state.case_id,
+        english_md=state.report_md,
+        persian_md=state.report_md_fa,
+        md_to_html=_md_to_html,
+    )
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     report_hash = sha256_of(state.report_md)
+    report_hash_fa = sha256_of(state.report_md_fa) if state.report_md_fa else ""
     # Keep a short readable preview in the ledger payload so the UI does not
     # show only an opaque hash. Full markdown lives in the report_md artifact
     # (and investigation run report endpoint); report_hash verifies integrity.
     preview = (state.report_md or "").strip()
     if len(preview) > 4000:
         preview = preview[:4000] + "\n\n…(truncated; open full report artifact)…"
+    preview_fa = (state.report_md_fa or "").strip()
+    if len(preview_fa) > 4000:
+        preview_fa = preview_fa[:4000] + "\n\n…(truncated; open full report artifact)…"
     state.log_entry(
         AuditEntry(
             kind=StepKind.REPORT,
             agent="ReportWriterAgent",
-            summary=f"Report written ({len(state.report_md)} chars, hash={report_hash[:12]})",
+            summary=(
+                f"Report written ({len(state.report_md)} chars EN"
+                + (f", {len(state.report_md_fa)} chars FA" if state.report_md_fa else "")
+                + f", hash={report_hash[:12]})"
+            ),
             metadata={
                 "duration_ms": elapsed_ms,
                 "report_hash": report_hash,
+                "report_hash_fa": report_hash_fa or None,
                 "report_chars": len(state.report_md or ""),
-                "report_preview": preview,
+                "report_chars_fa": len(state.report_md_fa or ""),
+                **({"report_preview": preview, "report_preview_fa": preview_fa or None}
+                   if _may_store_plaintext_llm_audit() else {}),
                 "report_format": "markdown",
+                "report_languages": ["en", "fa"] if state.report_md_fa else ["en"],
                 "claim_validation": {
                     "case_model": validation.inventory.case_model,
                     "linked_alert_count": validation.inventory.linked_alert_count,

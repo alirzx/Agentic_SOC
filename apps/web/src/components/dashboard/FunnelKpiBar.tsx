@@ -9,7 +9,7 @@
  *   1. Events of Interest          (24h delta)
  *   2. Correlation Instances       (24h delta)
  *   3. Alerts Generated            (24h delta)
- *   4. Signal / Noise              (24h delta — higher is better)
+ *   4. Signal / Noise              (24h delta)
  *   5. MTTD                        (24h delta — lower is better)
  *   6. Analyst Queue Depth         (24h delta — lower is better)
  *   7. Triage Automation           (no delta — dedup share of triaged alerts)
@@ -40,11 +40,7 @@ interface TileProps {
   label: string;
   value: string;
   delta: number | null;
-  /**
-   * When `true`, a *negative* delta is rendered green (good) and positive is red
-   * (worse). When `false`, positive is green. Mirrors the reference console's
-   * coloring for MTTD / Queue (lower-is-better) vs Events / Alerts.
-   */
+  /** Lower latency and queue depth are favorable. Other changes are neutral. */
   lowerIsBetter?: boolean;
   /** Tiny note under the value (e.g. "events", "alerts/sec"). */
   unit?: string;
@@ -71,31 +67,27 @@ function formatDurationSeconds(sec: number): string {
 }
 
 function formatPercent(ratio: number): string {
-  if (!Number.isFinite(ratio)) return '—';
+  if (!Number.isFinite(ratio) || ratio < 0 || ratio > 1) return '—';
   return `${(ratio * 100).toFixed(1).replace(/\.0$/, '')}%`;
 }
 
 function formatDelta(delta: number | null): string {
   if (delta === null || !Number.isFinite(delta)) return '—';
   const pct = delta * 100;
+  if (!Number.isFinite(pct)) return '—';
   const rounded = Math.abs(pct) >= 10 ? Math.round(pct) : pct.toFixed(1);
   const sign = pct > 0 ? '+' : pct < 0 ? '−' : '';
   return `${sign}${Math.abs(Number(rounded))}%`;
 }
 
 function Tile({ label, value, delta, lowerIsBetter = false, unit, accent, icon = BELL }: TileProps) {
-  const isGood =
-    delta === null || delta === 0
-      ? null
-      : lowerIsBetter
-        ? delta < 0
-        : delta > 0;
+  const isGood = lowerIsBetter && delta !== null && Number.isFinite(delta) && delta !== 0 ? delta < 0 : null;
   const deltaColor =
     isGood === null
       ? 'text-fg-muted'
       : isGood
-        ? 'text-teal-20'
-        : 'text-[#FD4E4E]';
+        ? 'text-[color:var(--dash-healthy)]'
+        : 'text-[color:var(--dash-critical)]';
   const DeltaArrow = delta !== null && delta < 0 ? ArrowDown : delta !== null && delta > 0 ? ArrowUp : null;
 
   return (
@@ -104,15 +96,15 @@ function Tile({ label, value, delta, lowerIsBetter = false, unit, accent, icon =
       <p className="mt-4 text-sm leading-tight text-fg-muted">
         {label}
       </p>
-      <p className="text-xl font-gilroy-semibold text-fg-primary mt-3 tabular-nums truncate">
+      <p className="text-2xl font-gilroy-semibold text-fg-primary mt-3 tabular-nums">
         {value}
       </p>
-      <div className={clsx('flex items-center gap-1 mt-2', deltaColor)}>
+      <div className={clsx('flex flex-wrap items-center gap-1 mt-2', deltaColor)}>
         {DeltaArrow && <DeltaArrow className="h-3 w-3 shrink-0" aria-hidden />}
         <span className="text-xs tabular-nums">
           {formatDelta(delta)}
         </span>
-        {unit && <span className="text-xs truncate">{unit}</span>}
+        {unit && <span className="text-xs">{unit}</span>}
       </div>
     </div>
   );
@@ -141,7 +133,7 @@ const TILE_LABELS = [
   'Triage Automation',
 ] as const;
 
-const TILE_GRID = 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-7 gap-4';
+const TILE_GRID = 'grid grid-cols-1 min-[440px]:grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-7 gap-4';
 
 export function FunnelKpiBar({
   period = '24h',
@@ -177,11 +169,11 @@ export function FunnelKpiBar({
           action={<Pill>Last {period}</Pill>}
           className="mb-5"
         />
-        <div className="rounded-xl border border-red-900/60 bg-red-950/40 px-4 py-3 text-sm text-red-200">
+        <div className="rounded-xl border border-red-900/60 bg-surface-card px-4 py-3 text-sm text-fg-primary">
           <p className="font-semibold">Funnel metrics unavailable</p>
-          <p className="mt-1 text-xs text-red-300/80">{errorMessage}</p>
-          <p className="mt-1 text-xs text-red-300/60">
-            SWR will keep retrying every 4s; refresh the page if it persists.
+          <p className="mt-1 text-xs text-fg-secondary">{errorMessage}</p>
+          <p className="mt-1 text-xs text-fg-secondary">
+            Refresh the page if the problem persists.
           </p>
         </div>
       </Card>
@@ -223,35 +215,35 @@ export function FunnelKpiBar({
         <Tile
           label="Events of Interest"
           value={formatNumber(data.events_of_interest)}
-          delta={deltas.events_of_interest}
+          delta={deltas?.events_of_interest}
           unit="events"
           accent="blue"
         />
         <Tile
           label="Correlation Instances"
           value={formatNumber(data.correlation_instances)}
-          delta={deltas.correlation_instances}
+          delta={deltas?.correlation_instances}
           unit="groups"
           accent="purple"
         />
         <Tile
           label="Alerts Generated"
           value={formatNumber(data.alerts_generated)}
-          delta={deltas.alerts_generated}
+          delta={deltas?.alerts_generated}
           unit="alerts"
           accent="green"
         />
         <Tile
           label="Signal / Noise"
           value={formatPercent(data.signal_to_noise)}
-          delta={deltas.signal_to_noise}
+          delta={deltas?.signal_to_noise}
           unit="of dispositioned"
           accent="yellow"
         />
         <Tile
           label="MTTD"
           value={formatDurationSeconds(data.mttd_seconds)}
-          delta={deltas.mttd_seconds}
+          delta={deltas?.mttd_seconds}
           lowerIsBetter
           unit="to first-seen"
           accent="teal"
@@ -260,7 +252,7 @@ export function FunnelKpiBar({
         <Tile
           label="Analyst Queue"
           value={formatNumber(data.analyst_queue_depth)}
-          delta={deltas.analyst_queue_depth}
+          delta={deltas?.analyst_queue_depth}
           lowerIsBetter
           unit="open"
           accent="violet"
@@ -268,12 +260,12 @@ export function FunnelKpiBar({
         />
         <Tile
           label="Triage Automation"
-          value={triageTotal > 0 ? formatPercent(triage?.dedup_rate ?? 0) : '—'}
+          value={triage && triageTotal > 0 ? formatPercent(triage.dedup_rate) : '—'}
           delta={null}
           unit={
             triageTotal > 0
               ? `${formatNumber(triageReused)}/${formatNumber(triageTotal)} from cache`
-              : 'no triage runs'
+              : triage?.total === 0 ? 'no triage runs' : 'unavailable'
           }
           accent="teal"
           icon={<RefreshCw className="h-4 w-4" strokeWidth={1.75} />}

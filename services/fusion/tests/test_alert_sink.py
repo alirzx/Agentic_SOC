@@ -201,7 +201,7 @@ async def test_new_alert_is_inserted_with_canonical_id_and_provenance():
     sql, args = next(call for call in pool.conn.calls if "INSERT INTO alerts" in call[0])
     assert "INSERT INTO alerts" in sql
     assert "WHERE NOT EXISTS" in sql  # content dedup guard
-    assert "ON CONFLICT (id) DO NOTHING" in sql  # exact-replay idempotency
+    assert "ON CONFLICT DO NOTHING" in sql  # both unique indexes can arbitrate an exact replay
     # Positional args follow the _INSERT_SQL column order.
     assert args[0] == fused.id  # explicit canonical id
     assert args[1] == TENANT

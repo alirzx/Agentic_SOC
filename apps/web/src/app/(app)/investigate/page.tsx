@@ -9,7 +9,7 @@
  * bookmarked URLs from before the rebrand keep working.
  *
  * Server-side redirect (Next 13+ ``redirect()``) so we never render the
- * old chat UI even for a flash; the browser sees a 307 and lands on
+ * old chat UI even for a flash; the browser sees a 308 and lands on
  * /hunt with the URL bar updated.
  */
 
@@ -20,7 +20,7 @@ export const metadata = {
 };
 
 interface InvestigatePageProps {
-  searchParams?: Record<string, string | string[] | undefined>;
+  searchParams?: Promise<Record<string, string | string[] | undefined>>;
 }
 
 function buildHuntUrl(
@@ -42,11 +42,11 @@ function buildHuntUrl(
   return qs ? `/hunt?${qs}` : "/hunt";
 }
 
-export default function InvestigateRedirect({
+export default async function InvestigateRedirect({
   searchParams,
 }: InvestigatePageProps) {
   // ``permanentRedirect`` emits a 308 so analytics + browser caches treat
   // /hunt as the canonical address. Use ``redirect`` (307) instead if we
   // ever need to flip the canonical route back.
-  permanentRedirect(buildHuntUrl(searchParams));
+  permanentRedirect(buildHuntUrl(await searchParams));
 }

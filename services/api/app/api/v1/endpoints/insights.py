@@ -183,10 +183,13 @@ async def _mean_hours(
         Alert.created_at < end,
         start_col.isnot(None),
         end_col.isnot(None),
+        # Drop inverted clocks (resolved/first_seen before created) so means
+        # cannot go negative and poison the dashboard tile.
+        end_col >= start_col,
     ]
     filters.extend(extra_filters)
     result = await db.scalar(select(func.avg(func.extract("epoch", end_col - start_col) / 3600)).where(and_(*filters)))
-    return round(float(result or 0.0), 2)
+    return round(max(0.0, float(result or 0.0)), 2)
 
 
 async def _count(db, model, tenant_id: uuid.UUID, start: datetime, end: datetime, *extra) -> int:
@@ -307,7 +310,8 @@ async def _llm_cost_aggregate(
         SELECT COALESCE(SUM(c.total_cost_usd), 0.0) AS cost,
                COUNT(DISTINCT c.run_id)             AS runs
         FROM aisoc_run_costs c
-        JOIN investigation_runs r ON r.id::text = c.run_id
+        JOIN investigation_runs r ON CAST(r.id AS TEXT) = c.run_id
+          AND CAST(r.tenant_id AS TEXT) = c.tenant_id
         WHERE r.tenant_id = :tenant_id
           AND r.started_at >= :start_at
           AND r.started_at < :end_at
@@ -348,7 +352,8 @@ async def _llm_cost_sparkline(
         SELECT r.started_at AS started_at,
                c.total_cost_usd AS cost
         FROM aisoc_run_costs c
-        JOIN investigation_runs r ON r.id::text = c.run_id
+        JOIN investigation_runs r ON CAST(r.id AS TEXT) = c.run_id
+          AND CAST(r.tenant_id AS TEXT) = c.tenant_id
         WHERE r.tenant_id = :tenant_id
           AND r.started_at >= :start_at
           AND r.started_at < :end_at

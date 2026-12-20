@@ -3,13 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MIGRATION = ROOT / "migrations" / "103_case_merge_split.sql"
+MIGRATION = ROOT / "migrations" / "122_case_merge_split.sql"
 SERVICE_DIR = ROOT / "app" / "services" / "case_merge"
 
 
 def test_migration_defines_reversible_tenant_scoped_case_operations():
     sql = MIGRATION.read_text(encoding="utf-8")
-    assert sql.startswith("-- 103_case_merge_split.sql")
+    assert sql.startswith("-- 122_case_merge_split.sql")
     assert "BEGIN;" in sql and "COMMIT;" in sql
     for table in ("case_merges", "case_splits", "case_merge_dismissals", "case_merge_evidence"):
         assert f"CREATE TABLE IF NOT EXISTS {table}" in sql

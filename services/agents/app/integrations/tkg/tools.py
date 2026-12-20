@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -14,7 +15,7 @@ from uuid import UUID
 
 import httpx
 import structlog
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.runtime.tools import SOCTool, ToolContext, ToolPermissionDenied
@@ -35,12 +36,15 @@ class Limits(BaseSettings):
     preflight_enabled: bool = True
     preflight_seeds: int = Field(2, ge=0, le=3)
     loop_enabled: bool = False
+    derived_context_enabled: bool = False
     profile: Literal["standard", "deep_case"] = "standard"
     max_iterations: int = Field(8, ge=1, le=20)
     max_llm_calls: int = Field(9, ge=1, le=21)
     max_output_tokens: int = Field(2048, ge=128, le=4096)
-    max_planner_output_tokens: int = Field(512, ge=128, le=1024)
+    max_planner_output_tokens: int = Field(1024, ge=128, le=2048)
     max_assessment_output_tokens: int | None = Field(None, ge=128, le=4096)
+    assessment_input_overhead_tokens: int = Field(5000, ge=1000, le=16000)
+    planner_repair_attempts: int = Field(1, ge=0, le=2)
     max_model_tokens: int = Field(100000, ge=4096, le=500000)
     max_cost_usd: float = Field(0.05, gt=0, le=1)
     unknown_input_usd_per_1k: float | None = Field(None, gt=0, le=1)
@@ -69,7 +73,7 @@ class Limits(BaseSettings):
         if values.get("profile") == "deep_case":
             values = {
                 "max_iterations": 11, "max_llm_calls": 12, "max_tool_calls": 15,
-                "max_transport_requests": 48, "max_planner_output_tokens": 768,
+                "max_transport_requests": 48,
                 "max_output_tokens": 3072, "max_hops": 4, "max_entities": 64,
                 "max_results": 8, "timeout_seconds": 240, "context_bytes": 262144,
                 "max_case_seeds": 10, "history_context_tokens": 16000,
@@ -83,10 +87,34 @@ class Limits(BaseSettings):
     def assessment_tokens(self):
         return self.max_assessment_output_tokens or self.max_output_tokens
 
+    @property
+    def assessment_reserved_input(self):
+        return self.history_context_tokens + self.assessment_input_overhead_tokens
+
     def tool_deadline(self, name):
         return {"resolve_entity": self.resolve_timeout_seconds, "search_history": self.search_timeout_seconds}.get(
             name, self.tool_timeout_seconds,
         )
+
+
+def validate_recon_configuration():
+    flag = os.getenv("AISOC_TKG_RECON_ENABLED", "").strip().lower()
+    if flag in {"", "false", "off", "no", "0", "f", "n"}:
+        return
+    try:
+        limits = Limits()
+    except ValidationError as exc:
+        fields = sorted({str(error["loc"][0]) for error in exc.errors(include_input=False) if error["loc"]})
+        raise ValueError("Invalid AISOC_TKG_RECON settings: " + ", ".join(fields)) from None
+    if (limits.unknown_input_usd_per_1k is None) != (limits.unknown_output_usd_per_1k is None):
+        raise ValueError("Configure both AISOC_TKG_RECON_UNKNOWN pricing rates")
+    if limits.loop_enabled:
+        if limits.max_llm_calls < 2 or limits.timeout_seconds <= limits.assessment_timeout_seconds:
+            raise ValueError("Recon loop needs planner and assessment call and time capacity")
+        minimum = limits.max_planner_output_tokens + limits.assessment_reserved_input + limits.assessment_tokens
+        if limits.max_model_tokens <= minimum:
+            raise ValueError("Recon model token limit cannot accommodate the assessment reservation")
+    return limits
 
 
 class Args(BaseModel):
@@ -98,10 +126,11 @@ class Resolve(Args):
 
     seed_id: Annotated[str, StringConstraints(pattern=r"^seed-[1-9][0-9]?$")] | None = None
     candidate_id: Annotated[str, StringConstraints(pattern=r"^candidate-[1-9][0-9]{0,3}$")] | None = None
+    case_root: bool = False
 
     @model_validator(mode="after")
     def single_target(self):
-        if self.seed_id and self.candidate_id:
+        if sum(bool(value) for value in (self.seed_id, self.candidate_id, self.case_root)) > 1:
             raise ValueError("choose one resolve target")
         return self
 
@@ -213,11 +242,17 @@ class ReconInvestigationMemory:
 
 class Session:
     def __init__(self, pool, http, workspace, alert_id, connector, bindings, limits, *, seeds=None, case_total=None,
-                 case_eligible=None, seed_metadata=None, omitted_bindings=0, investigation_id=None):
+                 case_eligible=None, seed_metadata=None, omitted_bindings=0, investigation_id=None,
+                 case_identity=None, case_bindings=(), case_revision_counts=None, pending_anchor=None, scoped=False):
+        self.scoped = scoped
+        self.pending_anchor = pending_anchor
         self.pool, self.http = pool, http
         self.workspace, self.alert_id, self.connector = workspace, alert_id, connector
         self.bindings, self.limits = bindings, limits
         self.seeds = seeds if seeds is not None else {"seed-1": (alert_id, connector)}
+        self.case_identity = case_identity
+        self.case_bindings = frozenset(case_bindings)
+        self.case_revision_counts = case_revision_counts
         self.case_total = case_total
         self.case_eligible = case_eligible if case_eligible is not None else len(self.seeds)
         self.seed_metadata = seed_metadata or {}
@@ -227,6 +262,7 @@ class Session:
         self.examined = self.memory.examined
         self.candidates = self.memory.candidates
         self.objectives = self.memory.objectives
+        self.exploration_deadline: float | None = None
         self.model_budget = ModelBudget(limits)
         self.calls = self.requests = self.used_bytes = 0
         self.depth = self.memory.depth
@@ -285,13 +321,27 @@ class Session:
             if "candidate_id" in args:
                 await self.require_enabled(b)
                 return self.verify_candidate(b, args["candidate_id"])
+            case_root = args.get("case_root") is True
+            if case_root and (self.case_identity is None or b.id not in self.case_bindings):
+                raise ReadError("unauthorized_seed")
+            if case_root and self.case_revision_counts is not None:
+                async with self.pool.acquire() as conn, conn.transaction():
+                    await conn.execute("SELECT set_config('app.current_tenant_id', $1, true)", str(self.workspace))
+                    query = "SELECT state='complete_bound_revision' FROM investigation_case_coverage($1,$2) WHERE binding_id=$3"
+                    complete = await conn.fetchval(
+                        query if self.scoped else
+                        """SELECT state='complete_bound_revision' FROM tkg_case_delivery_coverage($1,$2)
+                        WHERE binding_id=$3""", self.workspace, self.case_identity, b.id,
+                    )
+                if not complete:
+                    raise ReadError("case_revision_incomplete")
             body = dict(
                 tenant_id=b.tkg_tenant,
                 source_system=b.source_system,
                 source_instance=b.source_instance,
-                entity_type="SecurityAlert",
-                authority_name="soc_alert_row_id",
-                source_identifier=str(self.seeds[args.get("seed_id", "seed-1")][0]),
+                entity_type="SOCCase" if case_root else "SecurityAlert",
+                authority_name="soc_case_id" if case_root else "soc_alert_row_id",
+                source_identifier=str(self.case_identity if case_root else self.seeds[args.get("seed_id", "seed-1")][0]),
             )
             doc = await self.post(b, "knowledge/resolve", body)
             if (
@@ -426,16 +476,24 @@ class Session:
         if self.calls >= self.limits.max_tool_calls:
             return [{"tool": "tkg." + name, "status": "call_budget"}]
         self.calls += 1
+        if self.pending_anchor is not None and (
+            self.calls != 1 or name != "search_history" or args.get("q") != self.pending_anchor
+            or args.get("as_of") is not None
+        ):
+            return [{"tool": "tkg." + name, "status": "unauthorized_seed"}]
         deadline = time.monotonic() + self.limits.tool_deadline(name)
         results = []
         seed_id = args.get("seed_id", "seed-1")
         candidate_id = args.get("candidate_id") if name == "resolve_entity" else None
         candidate = self.candidates.get(candidate_id)
-        seed = self.seeds.get(seed_id) if name == "resolve_entity" and not candidate_id else None
-        if name == "resolve_entity" and seed is None and candidate is None:
+        case_root = name == "resolve_entity" and args.get("case_root") is True
+        seed = self.seeds.get(seed_id) if name == "resolve_entity" and not candidate_id and not case_root else None
+        if name == "resolve_entity" and seed is None and candidate is None and not (case_root and self.case_bindings):
             return [{"tool": "tkg.resolve_entity", "status": "unauthorized_seed"}]
         for b in self.bindings:
             entity = args.get("entity")
+            if case_root and b.id not in self.case_bindings:
+                continue
             if candidate is not None and candidate.binding_id != b.id:
                 continue
             if seed is not None and (b.connector_id != seed[1] or b.source_system != "splunk"):

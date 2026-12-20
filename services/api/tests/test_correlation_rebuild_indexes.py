@@ -3,7 +3,7 @@ from pathlib import Path
 
 MIGRATION = (
     Path(__file__).resolve().parents[1]
-    / "migrations/114_correlation_rebuild_indexes.sql"
+    / "migrations/129_correlation_rebuild_indexes.sql"
 )
 
 

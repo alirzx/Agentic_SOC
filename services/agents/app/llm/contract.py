@@ -540,10 +540,11 @@ async def safe_ainvoke(llm: Any, messages: Iterable[Any], *, admit_provider_call
             )
             return local_result
 
-    if admit_provider_call is not None:
-        admit_provider_call(model, provider_messages)
+    reconcile_usage = admit_provider_call(model, provider_messages) if admit_provider_call else None
     t0 = time.monotonic()
     result = await llm.ainvoke(provider_messages, **provider_kwargs)
+    if callable(reconcile_usage):
+        reconcile_usage(result)
     latency_ms = (time.monotonic() - t0) * 1000.0
     _trace(PROVIDER_RESPONSE, result, gateway=gateway, model=model, path="ainvoke", provider_called=True)
     # Record token/cost against the active CostTracker (no-op if none bound), so

@@ -36,6 +36,8 @@ from uuid import UUID, uuid4
 
 import httpx
 import structlog
+
+from app.core.investigation_settings import investigation_settings
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -50,7 +52,7 @@ router = APIRouter(prefix="/api/v1", tags=["triage"])
 # Config
 # ---------------------------------------------------------------------------
 
-_REALTIME_URL = os.environ.get("REALTIME_URL", "http://realtime:8086")
+_REALTIME_URL = os.environ.get("REALTIME_URL", "http://realtime:4000")
 _INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "")
 
 # Stable namespace for deriving deterministic tenant/incident UUIDs from
@@ -155,10 +157,11 @@ async def _emit_event(run_id: str, tenant_id: str, event: dict[str, Any]) -> Non
         "data": event.get("data"),
     }
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            await client.post(url, json=payload, headers=headers)
+        async with httpx.AsyncClient(timeout=investigation_settings().realtime_timeout_seconds) as client:
+            response = await client.post(url, json=payload, headers=headers)
+            response.raise_for_status()
     except Exception as exc:  # noqa: BLE001
-        logger.debug("realtime_emit_skipped", error_category=type(exc).__name__)
+        logger.warning("realtime_emit_skipped", error_category=type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------

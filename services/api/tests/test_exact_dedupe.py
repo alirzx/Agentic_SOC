@@ -36,12 +36,12 @@ def test_exact_dedupe_loser_ids_are_deduplicated_before_chunking():
     assert "loser_ids = list(dict.fromkeys" in source
 
 
-def test_migration_105_owns_final_case_observation_trigger_guards():
+def test_migration_124_owns_final_case_observation_trigger_guards():
     migrations = Path(__file__).resolve().parents[1] / "migrations"
-    migration_105 = migrations / "105_case_entity_projection.sql"
+    migration_124 = migrations / "124_case_entity_projection.sql"
 
-    assert migration_105.exists()
-    sql = migration_105.read_text(encoding="utf-8")
+    assert migration_124.exists()
+    sql = migration_124.read_text(encoding="utf-8")
     assert "JOIN aisoc_cases c" in sql
     assert "DELETE FROM case_observation_members" in sql
     assert "SELECT DISTINCT" in sql
@@ -372,31 +372,31 @@ async def test_cased_dedupe_keeps_case_id_and_writes_witness_rows():
     assert "case_id = :case_id" not in joined
 
 
-def test_migration_119_allows_case_member_dedupe_behind_transaction_flag():
+def test_migration_134_allows_case_member_dedupe_behind_transaction_flag():
     migrations = Path(__file__).resolve().parents[1] / "migrations"
-    m119 = (migrations / "119_case_member_dedupe_guard.sql").read_text(encoding="utf-8")
-    assert "enforce_alerts_case_membership_guard" in m119
-    assert "aisoc.allow_case_dedupe" in m119
-    assert "aisoc.allow_case_unlink" in m119
+    m134 = (migrations / "134_case_member_dedupe_guard.sql").read_text(encoding="utf-8")
+    assert "enforce_alerts_case_membership_guard" in m134
+    assert "aisoc.allow_case_dedupe" in m134
+    assert "aisoc.allow_case_unlink" in m134
 
 
 def test_witness_migrations_define_table_guards_and_backfill():
     migrations = Path(__file__).resolve().parents[1] / "migrations"
 
-    m116 = (migrations / "116_case_dedup_witnesses.sql").read_text(encoding="utf-8")
-    assert "CREATE TABLE IF NOT EXISTS case_dedup_witnesses" in m116
-    assert "trg_case_dedup_witness_guard" in m116
-    assert "NEW.funnel_stage" not in m116
-    assert "trg_alerts_case_membership_guard" not in m116
-    assert "trg_cases_delete_guard" not in m116
+    m131 = (migrations / "131_case_dedup_witnesses.sql").read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS case_dedup_witnesses" in m131
+    assert "trg_case_dedup_witness_guard" in m131
+    assert "NEW.funnel_stage" not in m131
+    assert "trg_alerts_case_membership_guard" not in m131
+    assert "trg_cases_delete_guard" not in m131
 
-    m117 = (migrations / "117_dedup_witness_backfill.sql").read_text(encoding="utf-8")
-    assert "INSERT INTO case_dedup_witnesses" in m117
-    assert "UPDATE alerts" not in m117
-    assert "DELETE FROM aisoc_cases" not in m117
+    m132 = (migrations / "132_dedup_witness_backfill.sql").read_text(encoding="utf-8")
+    assert "INSERT INTO case_dedup_witnesses" in m132
+    assert "UPDATE alerts" not in m132
+    assert "DELETE FROM aisoc_cases" not in m132
 
-    m118 = (migrations / "118_case_membership_guards.sql").read_text(encoding="utf-8")
-    assert "trg_alerts_case_membership_guard" in m118
-    assert "trg_cases_delete_guard" in m118
-    assert "aisoc.allow_case_unlink" in m118
-    assert "aisoc.allow_case_delete" in m118
+    m133 = (migrations / "133_case_membership_guards.sql").read_text(encoding="utf-8")
+    assert "trg_alerts_case_membership_guard" in m133
+    assert "trg_cases_delete_guard" in m133
+    assert "aisoc.allow_case_unlink" in m133
+    assert "aisoc.allow_case_delete" in m133

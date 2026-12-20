@@ -83,6 +83,47 @@ def _accumulate_stream_markdown(buffer: bytearray) -> tuple[str, str | None]:
     return "".join(markdown_parts), model
 
 
+async def _enrich_copilot_report_context(raw_body: bytes, tenant_id: uuid.UUID) -> bytes:
+    """Attach a live digest snapshot when the user asks for a SOC report."""
+    try:
+        payload = json.loads(raw_body.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return raw_body
+    if not isinstance(payload, dict):
+        return raw_body
+
+    message = payload.get("message")
+    if not isinstance(message, str) or not message.strip():
+        return raw_body
+
+    from app.services.copilot_digest_context import (
+        build_copilot_grounding,
+        detect_report_kind,
+    )
+
+    kind = detect_report_kind(message)
+    if kind is None:
+        return raw_body
+
+    try:
+        async with AsyncSessionLocal() as db:
+            grounding = await build_copilot_grounding(db, tenant_id, kind)
+    except Exception:  # noqa: BLE001 — never block chat on digest failures
+        logger.warning(
+            "agent_llm.copilot_digest_failed tenant_id=%s",
+            str(tenant_id).replace("\r", "").replace("\n", " ")[:64],
+            exc_info=True,
+        )
+        return raw_body
+
+    context = payload.get("context")
+    if not isinstance(context, dict):
+        context = {}
+    context = {**context, **grounding}
+    payload["context"] = context
+    return json.dumps(payload, default=str).encode("utf-8")
+
+
 async def _persist_explanation(
     *,
     tenant_id: uuid.UUID,
@@ -156,6 +197,13 @@ async def _proxy_agents_llm(
     persist_action, persist_entity_id = (None, None)
     if surface == "contextual" and request.method.upper() == "POST":
         persist_action, persist_entity_id = _parse_explain_request(raw_body)
+
+    if (
+        surface == "copilot"
+        and request.method.upper() == "POST"
+        and path.rstrip("/") in {"chat", "chat/stream"}
+    ):
+        raw_body = await _enrich_copilot_report_context(raw_body, user.tenant_id)
 
     client = httpx.AsyncClient(timeout=httpx.Timeout(180.0), follow_redirects=False)
     try:

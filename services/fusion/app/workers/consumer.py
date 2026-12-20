@@ -15,6 +15,7 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from app.core.config import settings
 from app.models.alert import FusionDecision, RawAlert
 from app.services.alert_sink import AlertSink, PersistOutcome, PersistResult
+from app.services.content_identity import VERSION, canonical_content
 from app.services.detection_engine import DetectionEngine
 from app.services.dlq import DeadLetter, DeadLetterQueue, LoggingDLQ, safe_record
 from app.services.event_schema import validate_event
@@ -41,6 +42,10 @@ _METRICS = {
     "dead_lettered": 0,
     "errors": 0,
 }
+
+
+class FusionDeliveryError(RuntimeError):
+    """Retry a Kafka record whose durable sink or publish is incomplete."""
 
 
 class FusionWorker:
@@ -98,6 +103,7 @@ class FusionWorker:
         self._producer = AIOKafkaProducer(
             bootstrap_servers=settings.kafka_bootstrap_servers,
             value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+            acks="all",
         )
         await self._consumer.start()
         await self._producer.start()
@@ -119,6 +125,21 @@ class FusionWorker:
             lake_writer=self._lake is not None,
         )
         await self._consume_loop()
+
+    async def supervise(self) -> None:
+        from aiokafka.errors import KafkaError
+
+        delay = 1.0
+        while True:
+            try:
+                await self.start()
+                return
+            except (KafkaError, OSError, FusionDeliveryError) as exc:
+                logger.warning("fusion.rejoining", error_type=type(exc).__name__, delay=delay)
+            finally:
+                await self.stop()
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
 
     async def _periodic_flush(self) -> None:
         interval = max(0.5, settings.lake_batch_max_age_seconds)
@@ -148,25 +169,19 @@ class FusionWorker:
         logger.info("Fusion worker stopped", metrics=_METRICS)
 
     async def _consume_loop(self) -> None:
+        from aiokafka import TopicPartition
+
         async for msg in self._consumer:
             if not self._running:
                 break
             try:
                 await self._process_message(msg.value, topic=msg.topic)
+                # A failed record stops the consumer before any later offset
+                # is acknowledged. Commit only the handled partition offset.
+                await self._consumer.commit({TopicPartition(msg.topic, msg.partition): msg.offset + 1})
             except Exception as exc:
                 _METRICS["errors"] += 1
-                logger.error("Failed to process message", error=str(exc), exc_info=True)
-            else:
-                # At-least-once: commit only after the message is handled
-                # (validated + laked + promoted, or dead-lettered). A crash
-                # before this line re-delivers the in-flight message on restart
-                # instead of losing it. Commit failure => reprocess on restart.
-                try:
-                    await self._consumer.commit()
-                except Exception as commit_exc:  # noqa: BLE001
-                    logger.warning("fusion.commit_failed", error=str(commit_exc))
-            # Flush any stale lake batch so archival isn't stranded during a
-            # low-traffic window (batch fills by size OR age).
+                raise FusionDeliveryError("source_message_unacknowledged") from exc
             if self._lake is not None:
                 await self._lake.flush_if_stale()
 
@@ -182,7 +197,7 @@ class FusionWorker:
     ) -> None:
         """Route a poison message to the DLQ instead of dropping it silently."""
         _METRICS["dead_lettered"] += 1
-        await safe_record(
+        saved = await safe_record(
             self._dlq,
             DeadLetter.build(
                 topic=topic,
@@ -193,6 +208,9 @@ class FusionWorker:
                 tenant_id=tenant_id,
             ),
         )
+
+        if not saved:
+            raise FusionDeliveryError("dead_letter_unavailable")
 
     async def _process_message(self, payload: dict, topic: str | None = None) -> None:
         resolved_topic = topic or settings.kafka_topic_alerts_raw
@@ -290,9 +308,14 @@ class FusionWorker:
         # that extra id changed the fingerprint on every Splunk re-poll.
         if source_event_id and not alert.source_event_ids:
             alert.source_event_ids.append(source_event_id)
-        alert.id = alert.deterministic_id()
+        content = canonical_content(alert) if settings.alert_content_dedup_mode != "off" else None
+        enforce = content is not None and settings.alert_content_dedup_mode == "enforce"
+        alert.id = content.alert_id if enforce else alert.deterministic_id()
 
-        fused = await self._engine.process(alert)
+        if enforce:
+            fused = await self._engine.process(alert, durable_content=True)
+        else:
+            fused = await self._engine.process(alert)
         _METRICS["processed"] += 1
 
         if fused.fusion_decision == FusionDecision.DUPLICATE:
@@ -306,7 +329,7 @@ class FusionWorker:
         # app/services/alert_sink.py. Duplicates are handled inside.
         result = PersistResult(PersistOutcome.UNAVAILABLE, str(fused.id))
         if self._sink is not None:
-            result = await self._sink.persist(fused)
+            result = await self._sink.persist(fused, content=content) if content else await self._sink.persist(fused)
             if result.outcome is PersistOutcome.INSERTED:
                 _METRICS["persisted"] += 1
             elif result.outcome is PersistOutcome.UNAVAILABLE:
@@ -314,11 +337,18 @@ class FusionWorker:
             elif result.outcome is PersistOutcome.FAILED:
                 _METRICS["persist_failed"] += 1
 
+        if (self._sink is not None or enforce) and not result.durable:
+            raise FusionDeliveryError("alert_persistence_incomplete")
+        if result.triage_eligible is False:
+            _METRICS["duplicates"] += 1
+            return
+
         # RBA contributor links must be the Postgres row id. Fusion may mint a
         # uuid5 that never landed because an earlier poll already stored the
         # notable under a legacy id.
         if (
             result.durable
+            and (not enforce or result.persisted)
             and result.alert_id
             and self._engine.entity_risk is not None
             and self._engine.entity_risk.enabled
@@ -335,8 +365,11 @@ class FusionWorker:
         envelope = fused.model_dump(mode="json")
         envelope["alert_row_id"] = result.alert_id
         envelope["persist_outcome"] = result.outcome.value
-        await self._producer.send(
+        if result.triage_eligible is not None:
+            envelope["canonical_content_version"] = VERSION
+        await self._producer.send_and_wait(
             settings.kafka_topic_alerts_fused,
+            key=result.alert_id.encode() if result.alert_id else None,
             value=envelope,
         )
 

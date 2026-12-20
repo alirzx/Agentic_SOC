@@ -114,7 +114,7 @@ async def lifespan(app: FastAPI):
     set_worker(worker)
 
     # Start Kafka worker as a background task
-    worker_task = asyncio.create_task(worker.start())
+    worker_task = asyncio.create_task(worker.supervise())
     app.state.worker_task = worker_task
     app.state.redis = redis_client
 
@@ -148,8 +148,8 @@ async def lifespan(app: FastAPI):
 
     # Shutdown
     logger.info("Shutting down Alert Fusion Service")
-    await worker.stop()
     worker_task.cancel()
+    await asyncio.gather(worker_task, return_exceptions=True)
     if memory_task is not None:
         memory_task.cancel()
     store = getattr(app.state, "incident_store", None)

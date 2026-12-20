@@ -15,7 +15,7 @@
  */
 
 import useSWR from 'swr';
-import { clsx } from 'clsx';
+
 import {
   metricsApi,
   type PipelineHealth as PipelineHealthData,
@@ -51,34 +51,10 @@ const STAGE_ORDER: PipelineStage['stage'][] = [
 
 function statusStyles(status: Status) {
   switch (status) {
-    case 'green':
-      return {
-        dot: 'bg-green-500',
-        ring: 'ring-green-500/25',
-        text: 'text-teal-20',
-        bar: 'bg-green-500/70',
-      };
-    case 'yellow':
-      return {
-        dot: 'bg-[#F98B3E]',
-        ring: 'ring-[#F98B3E]/25',
-        text: 'text-[#F98B3E]',
-        bar: 'bg-amber-500/70',
-      };
-    case 'red':
-      return {
-        dot: 'bg-[#FD4E4E]',
-        ring: 'ring-[#FD4E4E]/25',
-        text: 'text-[#FD4E4E]',
-        bar: 'bg-red-500/70',
-      };
-    default:
-      return {
-        dot: 'bg-gray-500',
-        ring: 'ring-gray-500/25',
-        text: 'text-fg-muted',
-        bar: 'bg-gray-600/50',
-      };
+    case 'green': return ['Healthy', 'var(--dash-healthy)'];
+    case 'yellow': return ['Warning', 'var(--dash-warning)'];
+    case 'red': return ['Critical', 'var(--dash-critical)'];
+    default: return ['Unknown', 'var(--dash-reference)'];
   }
 }
 
@@ -99,45 +75,42 @@ function formatBacklog(n: number): string {
 }
 
 function formatErrorRate(ratio: number): string {
-  if (!Number.isFinite(ratio) || ratio < 0) return '—';
+  if (!Number.isFinite(ratio) || ratio < 0 || ratio > 1) return '—';
   if (ratio === 0) return '0%';
   if (ratio < 0.001) return '< 0.1%';
   return `${(ratio * 100).toFixed(2).replace(/\.?0+$/, '')}%`;
 }
 
 function StageCard({ stage }: { stage: PipelineStage }) {
-  const styles = statusStyles(stage.status);
+  const [label, color] = statusStyles(stage.status);
   return (
     <div className="rounded-2xl border border-surface-border bg-surface-card p-5 min-w-0">
-      <div className="flex items-start justify-between mb-2">
-        <p className="text-lg font-gilroy-semibold text-fg-primary truncate">
+      <div className="flex flex-wrap items-baseline justify-between gap-1 mb-2">
+        <p className="text-base font-gilroy-semibold text-fg-primary">
           {STAGE_LABELS[stage.stage]}
         </p>
-        <span
-          className={clsx('mt-1.5 h-2 w-2 rounded-full ring-4', styles.dot, styles.ring)}
-          aria-label={`status ${stage.status}`}
-        />
+        <span className="text-xs" style={{ color }}>● {label}</span>
       </div>
-      <p className="text-xs text-fg-muted truncate">
+      <p className="text-xs text-fg-muted">
         {STAGE_DESCRIPTIONS[stage.stage]}
       </p>
 
       <dl className="mt-3 space-y-1.5">
         <div className="grid grid-cols-2 gap-2 text-xs">
-          <dt className="text-fg-subtle">Backlog</dt>
-          <dd className="text-fg-subtle tabular-nums">
+          <dt className="text-fg-secondary">Backlog</dt>
+          <dd className="text-fg-secondary tabular-nums">
             {formatBacklog(stage.backlog)}
           </dd>
         </div>
         <div className="grid grid-cols-2 gap-2 text-xs">
-          <dt className="text-fg-subtle">p95</dt>
-          <dd className="text-fg-subtle tabular-nums">
+          <dt className="text-fg-secondary">p95</dt>
+          <dd className="text-fg-secondary tabular-nums">
             {formatLatency(stage.p95_latency_ms)}
           </dd>
         </div>
         <div className="grid grid-cols-2 gap-2 text-xs">
-          <dt className="text-fg-subtle">Errors</dt>
-          <dd className={clsx('tabular-nums', styles.text)}>
+          <dt className="text-fg-secondary">Errors</dt>
+          <dd className="tabular-nums" style={{ color }}>
             {formatErrorRate(stage.error_rate)}
           </dd>
         </div>
@@ -149,13 +122,13 @@ function StageCard({ stage }: { stage: PipelineStage }) {
 function LoadingStage({ stage }: { stage: PipelineStage['stage'] }) {
   return (
     <div className="rounded-2xl border border-surface-border bg-surface-card p-5 min-w-0">
-      <div className="flex items-start justify-between mb-2">
-        <p className="text-lg font-gilroy-semibold text-fg-primary truncate">
+      <div className="flex flex-wrap items-baseline justify-between gap-1 mb-2">
+        <p className="text-base font-gilroy-semibold text-fg-primary">
           {STAGE_LABELS[stage]}
         </p>
         <span className="mt-1.5 h-2 w-2 rounded-full bg-gray-500 ring-4 ring-gray-500/25 animate-pulse" />
       </div>
-      <p className="text-xs text-fg-muted truncate">
+      <p className="text-xs text-fg-muted">
         {STAGE_DESCRIPTIONS[stage]}
       </p>
       <div className="mt-3 space-y-2">
@@ -181,7 +154,7 @@ export function PipelineHealth() {
   // Build a stage→data map and render in canonical order so the UI never
   // re-orders mid-flight even if the API ever changes its ordering.
   const stagesByName: Partial<Record<PipelineStage['stage'], PipelineStage>> = {};
-  for (const s of data?.stages ?? []) stagesByName[s.stage] = s;
+  if (Array.isArray(data?.stages)) for (const s of data.stages) if (s) stagesByName[s.stage] = s;
 
   return (
     <Card className="p-6">
@@ -190,18 +163,19 @@ export function PipelineHealth() {
         subtitle="Ingest → normalize → fuse → correlate → alert"
         action={
           error ? (
-            <Pill className="border-red-500/30 bg-red-500/10 text-[#FD4E4E]">unavailable</Pill>
+            <Pill>{data ? 'Refresh failed · last results' : 'unavailable'}</Pill>
           ) : (
-            <Pill>Live</Pill>
+            <Pill>{isLoading ? 'Loading…' : STAGE_ORDER.every(name => stagesByName[name]) ? 'Live' : 'Incomplete'}</Pill>
           )
         }
         className="mb-5"
       />
 
-      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-4">
+      <div className="grid grid-cols-1 min-[480px]:grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-4">
         {STAGE_ORDER.map((name) => {
           const stage = stagesByName[name];
-          if (isLoading || !stage) return <LoadingStage key={name} stage={name} />;
+          if (isLoading) return <LoadingStage key={name} stage={name} />;
+          if (!stage) return <p key={name}>{STAGE_LABELS[name]} · Unavailable</p>;
           return <StageCard key={name} stage={stage} />;
         })}
       </div>

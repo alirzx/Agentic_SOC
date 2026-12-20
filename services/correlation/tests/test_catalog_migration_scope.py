@@ -4,11 +4,11 @@ MIGRATION = (
     Path(__file__).resolve().parents[2]
     / "api"
     / "migrations"
-    / "096_correlation_rule_catalog.sql"
+    / "115_correlation_rule_catalog.sql"
 )
 
 
-def test_migration_096_defines_tenant_safe_catalog_scope():
+def test_migration_115_defines_tenant_safe_catalog_scope():
     sql = MIGRATION.read_text(encoding="utf-8")
 
     for required in (
@@ -86,8 +86,8 @@ def test_load_context_passes_only_sql_placeholder_arguments():
     assert "settings.max_alerts_per_cycle," in method
 
 
-def test_migration_101_adds_retry_and_search_window_contract():
-    migration = MIGRATION.parents[0] / "101_correlation_evidence_and_search_windows.sql"
+def test_migration_120_adds_retry_and_search_window_contract():
+    migration = MIGRATION.parents[0] / "120_correlation_evidence_and_search_windows.sql"
     sql = migration.read_text(encoding="utf-8")
 
     assert "correlation_retry_at TIMESTAMPTZ" in sql
@@ -95,8 +95,8 @@ def test_migration_101_adds_retry_and_search_window_contract():
     assert "search_windows JSONB NOT NULL DEFAULT '[]'::jsonb" in sql
 
 
-def test_migration_100_clears_no_case_owners_and_reconciles_suppressed_members():
-    migration = MIGRATION.parents[0] / "100_correlation_dedup_hardening.sql"
+def test_migration_119_clears_no_case_owners_and_reconciles_suppressed_members():
+    migration = MIGRATION.parents[0] / "119_correlation_dedup_hardening.sql"
     sql = migration.read_text(encoding="utf-8")
 
     assert "ADD COLUMN IF NOT EXISTS correlation_evidence_version TEXT" in sql
@@ -110,7 +110,7 @@ def test_migration_100_clears_no_case_owners_and_reconciles_suppressed_members()
 def test_consolidated_seed_uses_partial_unique_conflict():
     seed = (
         MIGRATION.parents[0]
-        / "097_correlation_rule_catalog_seed.sql"
+        / "116_correlation_rule_catalog_seed.sql"
     ).read_text(encoding="utf-8")
 
     assert "ON CONFLICT (rule_name) WHERE tenant_id IS NULL DO UPDATE SET" in seed

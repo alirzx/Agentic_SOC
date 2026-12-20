@@ -32,6 +32,7 @@ import { clsx } from 'clsx';
 import { format, formatDistanceToNow } from 'date-fns';
 import toast from 'react-hot-toast';
 import {
+  casesApi,
   ledgerApi,
   type LedgerArtifactDetail,
   type LedgerEvent,
@@ -80,8 +81,25 @@ const KIND_TONE: Record<string, string> = {
 };
 
 /** Friendly label for the kind chip. */
-function kindLabel(kind: string): string {
+function kindLabel(kind: string, payload?: Record<string, unknown> | null): string {
+  if (kind.toLowerCase() === 'tool_call') {
+    const tool = payload?.tool;
+    if (typeof tool === 'string' && tool.trim()) {
+      return tool.trim();
+    }
+  }
   return kind.replace(/_/g, ' ');
+}
+
+function isSplunkToolPayload(payload: Record<string, unknown> | null | undefined): boolean {
+  if (!payload) return false;
+  const tool = payload.tool;
+  if (typeof tool === 'string' && tool.toLowerCase().includes('splunk')) return true;
+  const args = payload.args;
+  if (args && typeof args === 'object' && args !== null && 'query' in args) {
+    return tool === 'splunk_search' || typeof (args as { query?: unknown }).query === 'string';
+  }
+  return false;
 }
 
 function chipClass(kind: string): string {
@@ -475,7 +493,7 @@ export function InvestigationLedger({
               />
             </Panel>
           ) : (
-            <ExplainPanel runId={resolvedRunId} step={selectedSeq} />
+            <ExplainPanel caseId={caseId} runId={resolvedRunId} step={selectedSeq} />
           )}
         </div>
       </div>
@@ -676,7 +694,7 @@ function TimelineRow({
                 chipClass(event.kind),
               )}
             >
-              {kindLabel(event.kind)}
+              {kindLabel(event.kind, event.payload)}
             </span>
             {event.agent && (
               <span className="text-[11px] font-semibold text-slate-300">
@@ -695,6 +713,11 @@ function TimelineRow({
           <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-slate-400">
             {event.summary || <span className="text-slate-600 italic">(no summary)</span>}
           </p>
+          {isSplunkToolPayload(event.payload) && (
+            <p className="mt-1 truncate font-mono text-[10px] text-cyan-400/80">
+              {String((event.payload?.args as { query?: string } | undefined)?.query || '').slice(0, 120)}
+            </p>
+          )}
         </div>
       </button>
     </li>
@@ -703,7 +726,15 @@ function TimelineRow({
 
 // ─── Explain panel ────────────────────────────────────────────────────────────
 
-function ExplainPanel({ runId, step }: { runId: string; step: number }) {
+function ExplainPanel({
+  caseId,
+  runId,
+  step,
+}: {
+  caseId: string;
+  runId: string;
+  step: number;
+}) {
   const { data, error, isLoading } = useSWR<LedgerExplain>(
     ['ledger.explain', runId, step],
     () => ledgerApi.explain(runId, step),
@@ -754,7 +785,7 @@ function ExplainPanel({ runId, step }: { runId: string; step: number }) {
                 chipClass(focus.kind),
               )}
             >
-              {kindLabel(focus.kind)}
+              {kindLabel(focus.kind, focus.payload)}
             </span>
             {focus.agent && (
               <span className="text-xs font-semibold text-slate-200">{focus.agent}</span>
@@ -769,8 +800,20 @@ function ExplainPanel({ runId, step }: { runId: string; step: number }) {
           )}
         </div>
 
+        {isSplunkToolPayload(focus.payload) && (
+          <SplunkToolCallBlock payload={focus.payload as Record<string, unknown>} />
+        )}
+
         {/* Readable investigation report (resolved from hash / artifact) */}
-        <ReportReadableBlock runId={runId} focus={focus} artifacts={artifacts} />
+        <ReportReadableBlock
+          caseId={caseId}
+          runId={runId}
+          focus={focus}
+          artifacts={artifacts}
+        />
+
+        {/* Operator-readable I/O (prompt/response or stage input/output) */}
+        <ReadableIOBlock payload={focus.payload} />
 
         {/* Cryptographic hashes for replay verification */}
         {(focus.input_hash || focus.output_hash || reportHashOf(focus)) && (
@@ -784,7 +827,7 @@ function ExplainPanel({ runId, step }: { runId: string; step: number }) {
               )}
               {(focus.output_hash || reportHashOf(focus)) && (
                 <HashRow
-                  label="report"
+                  label="output"
                   value={focus.output_hash || reportHashOf(focus) || ''}
                 />
               )}
@@ -795,9 +838,10 @@ function ExplainPanel({ runId, step }: { runId: string; step: number }) {
         {/* Payload — hide opaque hash-only blobs when we already show the report */}
         {focus.payload &&
           Object.keys(focus.payload).length > 0 &&
-          !isHashOnlyReportPayload(focus.payload) && (
+          !isHashOnlyReportPayload(focus.payload) &&
+          !isReadableIOOnlyPayload(focus.payload) && (
           <CollapsibleBlock title="Payload" defaultOpen={false}>
-            <JsonView value={stripReportPreview(focus.payload)} />
+            <JsonView value={stripReadableIOFields(stripReportPreview(focus.payload))} />
           </CollapsibleBlock>
         )}
 
@@ -855,11 +899,117 @@ function stripReportPreview(payload: Record<string, unknown>): Record<string, un
   return rest;
 }
 
+const READABLE_IO_KEYS = [
+  'prompt',
+  'response',
+  'messages',
+  'input',
+  'output',
+] as const;
+
+function isReadableIOOnlyPayload(payload: Record<string, unknown>): boolean {
+  const keys = Object.keys(payload).filter((k) => payload[k] !== undefined && payload[k] !== null);
+  const meta = new Set([
+    'duration_ms',
+    'model',
+    'purpose',
+    'tokens_used',
+    'cost_usd',
+    'prompt_hash',
+    'payload_logged',
+    'message_count',
+    'input_hash',
+    'output_hash',
+    'report_hash',
+    'report_chars',
+    'report_format',
+    'report_preview',
+  ]);
+  const interesting = keys.filter((k) => !meta.has(k));
+  return (
+    interesting.length > 0 &&
+    interesting.every((k) => (READABLE_IO_KEYS as readonly string[]).includes(k))
+  );
+}
+
+function stripReadableIOFields(payload: Record<string, unknown>): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...payload };
+  for (const key of READABLE_IO_KEYS) delete next[key];
+  delete next.input_hash;
+  delete next.output_hash;
+  return next;
+}
+
+function formatReadableValue(value: unknown): string {
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function ReadableIOBlock({ payload }: { payload: Record<string, unknown> | null | undefined }) {
+  if (!payload) return null;
+  const sections: Array<{ title: string; body: string }> = [];
+  if (typeof payload.prompt === 'string' && payload.prompt.trim()) {
+    sections.push({ title: 'LLM prompt', body: payload.prompt });
+  }
+  if (Array.isArray(payload.messages) && payload.messages.length > 0) {
+    sections.push({ title: 'LLM messages', body: formatReadableValue(payload.messages) });
+  }
+  if (typeof payload.response === 'string' && payload.response.trim()) {
+    sections.push({ title: 'LLM response', body: payload.response });
+  }
+  if (payload.input !== undefined && payload.input !== null) {
+    sections.push({ title: 'Step input', body: formatReadableValue(payload.input) });
+  }
+  if (payload.output !== undefined && payload.output !== null) {
+    sections.push({ title: 'Step output', body: formatReadableValue(payload.output) });
+  }
+  if (payload.payload_logged === false && sections.length === 0) {
+    return (
+      <div className="rounded-lg border border-amber-900/40 bg-amber-950/20 p-3 text-[11px] text-amber-200/90">
+        Prompt/response plaintext was not stored for this run (privacy ledger mode).
+        Re-run investigation after enabling <code className="font-mono">AISOC_LEDGER_STORE_LLM_CONTENT=1</code>.
+      </div>
+    );
+  }
+  if (sections.length === 0) return null;
+  return (
+    <div className="space-y-2">
+      {sections.map((section) => (
+        <CollapsibleBlock key={section.title} title={section.title} defaultOpen>
+          <pre className="max-h-[400px] overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-slate-200">
+            {section.body}
+          </pre>
+        </CollapsibleBlock>
+      ))}
+    </div>
+  );
+}
+
 function resolveReportMarkdown(
   focus: LedgerEvent,
   artifacts: LedgerArtifactDetail[],
+  lang: 'en' | 'fa',
 ): { markdown: string; source: 'artifact' | 'preview'; sha256?: string } | null {
   const wantHash = (reportHashOf(focus) || focus.output_hash || '').toLowerCase();
+  if (lang === 'fa') {
+    const faReports = artifacts.filter((a) => a.kind === 'report_md_fa' && !!a.content);
+    if (faReports[0]?.content) {
+      return {
+        markdown: faReports[0].content,
+        source: 'artifact',
+        sha256: faReports[0].sha256,
+      };
+    }
+    const previewFa = focus.payload?.report_preview_fa;
+    if (typeof previewFa === 'string' && previewFa.trim()) {
+      return { markdown: previewFa, source: 'preview' };
+    }
+    return null;
+  }
   const reports = artifacts.filter((a) => a.kind === 'report_md' && !!a.content);
   if (wantHash) {
     const match = reports.find((a) => a.sha256.toLowerCase() === wantHash);
@@ -882,19 +1032,29 @@ function resolveReportMarkdown(
 }
 
 function ReportReadableBlock({
+  caseId,
   runId,
   focus,
   artifacts,
 }: {
+  caseId: string;
   runId: string;
   focus: LedgerEvent;
   artifacts: LedgerArtifactDetail[];
 }) {
   const kind = (focus.kind || '').toLowerCase();
   const wantHash = (reportHashOf(focus) || focus.output_hash || '').toLowerCase();
-  const local = resolveReportMarkdown(focus, artifacts);
+  const [lang, setLang] = useState<'en' | 'fa'>('en');
+  const [faOverride, setFaOverride] = useState<string | null>(null);
+  const [generatingFa, setGeneratingFa] = useState(false);
+  const localEn = resolveReportMarkdown(focus, artifacts, 'en');
+  const localFa = faOverride
+    ? { markdown: faOverride, source: 'artifact' as const }
+    : resolveReportMarkdown(focus, artifacts, 'fa');
+  const local = lang === 'fa' ? localFa : localEn;
   const needsFetch =
-    !local &&
+    lang === 'en' &&
+    !localEn &&
     !!wantHash &&
     (kind === 'report' || kind === 'reporter' || !!reportHashOf(focus));
 
@@ -913,8 +1073,19 @@ function ReportReadableBlock({
     { revalidateOnFocus: false, shouldRetryOnError: false },
   );
 
-  const resolved =
-    local ||
+  const { data: fetchedFa } = useSWR<LedgerArtifactDetail | null>(
+    lang === 'fa' && !localFa ? ['ledger.report_fa', runId] : null,
+    async () => {
+      const list = await ledgerApi.listArtifacts(runId);
+      const hit = list.find((a) => a.kind === 'report_md_fa');
+      if (!hit) return null;
+      return ledgerApi.getArtifact(runId, hit.id);
+    },
+    { revalidateOnFocus: false, shouldRetryOnError: false },
+  );
+
+  const resolvedEn =
+    localEn ||
     (fetched?.content
       ? {
           markdown: fetched.content,
@@ -922,12 +1093,39 @@ function ReportReadableBlock({
           sha256: fetched.sha256,
         }
       : null);
+  const resolvedFa =
+    localFa ||
+    (fetchedFa?.content
+      ? {
+          markdown: fetchedFa.content,
+          source: 'artifact' as const,
+          sha256: fetchedFa.sha256,
+        }
+      : null);
+  const resolved = lang === 'fa' ? resolvedFa : resolvedEn;
 
   const isReportStep =
-    kind === 'report' || kind === 'reporter' || !!reportHashOf(focus) || !!resolved;
+    kind === 'report' || kind === 'reporter' || !!reportHashOf(focus) || !!resolvedEn;
   if (!isReportStep) return null;
 
-  if (isLoading && !resolved) {
+  const handleGenerateFa = async () => {
+    if (!caseId || generatingFa) return;
+    setGeneratingFa(true);
+    try {
+      const result = await casesApi.generateInvestigationReportFa(caseId, runId);
+      if (result.report_md_fa) {
+        setFaOverride(result.report_md_fa);
+        setLang('fa');
+        toast.success('Persian report ready');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Persian report failed');
+    } finally {
+      setGeneratingFa(false);
+    }
+  };
+
+  if (isLoading && !resolvedEn) {
     return (
       <div className="rounded-lg border border-slate-800/60 bg-slate-950/40 p-3">
         <Skeleton className="mb-2 h-4 w-1/4 rounded" />
@@ -936,7 +1134,7 @@ function ReportReadableBlock({
     );
   }
 
-  if (!resolved) {
+  if (!resolvedEn) {
     return (
       <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
         <p className="text-[10px] font-semibold uppercase tracking-wide text-amber-300/90">
@@ -963,18 +1161,118 @@ function ReportReadableBlock({
         <p className="text-[10px] font-semibold uppercase tracking-wide text-teal-300/90">
           Report content
         </p>
+        <div className="flex items-center gap-1 rounded-md border border-slate-700/70 bg-slate-900/60 p-0.5">
+          <button
+            type="button"
+            onClick={() => setLang('en')}
+            className={clsx(
+              'rounded px-2 py-0.5 text-[10px] font-semibold transition-colors',
+              lang === 'en' ? 'bg-teal-500/20 text-teal-200' : 'text-slate-400 hover:text-slate-200',
+            )}
+          >
+            EN
+          </button>
+          <button
+            type="button"
+            onClick={() => setLang('fa')}
+            className={clsx(
+              'rounded px-2 py-0.5 text-[10px] font-semibold transition-colors',
+              lang === 'fa' ? 'bg-teal-500/20 text-teal-200' : 'text-slate-400 hover:text-slate-200',
+            )}
+          >
+            فارسی
+          </button>
+        </div>
         <span className="text-[10px] text-slate-500">
-          {resolved.source === 'preview' ? 'preview from step payload' : 'resolved from artifact'}
+          {resolved?.source === 'preview' ? 'preview from step payload' : 'resolved from artifact'}
         </span>
-        {resolved.sha256 && (
+        {resolved?.sha256 && (
           <code className="ml-auto truncate font-mono text-[10px] text-slate-500">
             sha256:{resolved.sha256.slice(0, 12)}…
           </code>
         )}
       </div>
-      <pre className="max-h-[520px] overflow-auto whitespace-pre-wrap p-3 font-mono text-[11px] leading-relaxed text-slate-200">
-        {resolved.markdown}
-      </pre>
+      {lang === 'fa' && !resolvedFa ? (
+        <div className="space-y-3 p-3">
+          <p className="text-xs leading-relaxed text-slate-400" dir="rtl">
+            نسخهٔ فارسی برای این تحقیق هنوز ذخیره نشده. می‌توانید همین الان از روی گزارش انگلیسی
+            تولیدش کنید (بدون اجرای دوبارهٔ تحقیق).
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleGenerateFa()}
+            disabled={generatingFa}
+            className={clsx(
+              'rounded px-3 py-1.5 text-[11px] font-medium transition-colors',
+              generatingFa
+                ? 'cursor-not-allowed bg-slate-800 text-slate-500'
+                : 'bg-teal-500/20 text-teal-200 hover:bg-teal-500/30',
+            )}
+          >
+            {generatingFa ? 'Generating فارسی…' : 'Generate فارسی report'}
+          </button>
+        </div>
+      ) : (
+        <pre
+          dir={lang === 'fa' ? 'rtl' : 'ltr'}
+          className="max-h-[520px] overflow-auto whitespace-pre-wrap p-3 font-mono text-[11px] leading-relaxed text-slate-200"
+        >
+          {resolved?.markdown}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+function SplunkToolCallBlock({ payload }: { payload: Record<string, unknown> }) {
+  const args = (payload.args && typeof payload.args === 'object' ? payload.args : {}) as Record<
+    string,
+    unknown
+  >;
+  const result = (payload.result && typeof payload.result === 'object' ? payload.result : {}) as Record<
+    string,
+    unknown
+  >;
+  const query = typeof args.query === 'string' ? args.query : '';
+  const reason = typeof args.reason === 'string' ? args.reason : '';
+  const earliest = typeof args.earliest === 'string' ? args.earliest : '';
+  const status = typeof result.status === 'string' ? result.status : '';
+  const eventCount = typeof result.event_count === 'number' ? result.event_count : null;
+  const digest = typeof result.digest === 'string' ? result.digest : '';
+  const success = payload.success !== false;
+
+  return (
+    <div className="overflow-hidden rounded-lg border border-cyan-500/30 bg-slate-950/50">
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/60 px-3 py-2">
+        <p className="text-[10px] font-semibold uppercase tracking-wide text-cyan-300/90">
+          Splunk search
+        </p>
+        {status && (
+          <span
+            className={clsx(
+              'rounded px-1.5 py-0.5 text-[10px] font-medium ring-1',
+              success
+                ? 'bg-cyan-500/10 text-cyan-200 ring-cyan-500/30'
+                : 'bg-red-500/10 text-red-300 ring-red-500/30',
+            )}
+          >
+            {status}
+          </span>
+        )}
+        {eventCount !== null && (
+          <span className="text-[10px] text-slate-400">{eventCount} event(s)</span>
+        )}
+        {earliest && <span className="text-[10px] text-slate-500">earliest {earliest}</span>}
+        {digest && (
+          <code className="ml-auto font-mono text-[10px] text-slate-500">digest:{digest}</code>
+        )}
+      </div>
+      {reason && <p className="border-b border-slate-800/40 px-3 py-2 text-xs text-slate-300">{reason}</p>}
+      {query && (
+        <pre className="max-h-48 overflow-auto whitespace-pre-wrap p-3 font-mono text-[11px] leading-relaxed text-cyan-100/90">
+          {query}
+        </pre>
+      )}
     </div>
   );
 }

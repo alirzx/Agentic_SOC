@@ -2,7 +2,7 @@
 InvestigatorOrchestrator — LangGraph state-machine wiring all Pillar-1 agents.
 
 Graph topology:
-  START → recon → forensic → responder → report_writer → END
+  START → recon → siem_investigate → forensic → responder → report_writer → END
 
 The state dict is threaded through every node unchanged apart from the
 node's own additions. An error in any node marks the state as "failed"
@@ -11,10 +11,11 @@ and short-circuits to END.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import uuid
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -22,6 +23,7 @@ from langgraph.graph import END, START, StateGraph
 from opentelemetry import trace
 
 from app.core.cost_telemetry import CostTracker
+from app.core.investigation_settings import investigation_settings
 from app.privacy.context import PrivacyConfigurationError, async_privacy_context
 from app.privacy.tenant import resolve_tenant_for_llm
 
@@ -31,6 +33,7 @@ from .forensic_agent import run_forensic
 from .recon_agent import run_recon
 from .report_writer_agent import run_report_writer
 from .responder_agent import run_responder
+from .siem_agent import run_siem_investigate
 from .state import InvestigatorState, StepKind
 
 logger = structlog.get_logger()
@@ -48,7 +51,56 @@ except Exception:
 # ---------------------------------------------------------------------------
 
 
-def _safe_node(fn):
+async def _publish_stage(state_dict: dict[str, Any], stage: str) -> None:
+    """Best-effort mid-run progress for Alert Detail pollers."""
+    run_id = state_dict.get("run_id")
+    if run_id is None:
+        return
+    try:
+        from app.api import investigation_run_store as run_store
+
+        async with asyncio.timeout(investigation_settings().redis_timeout_seconds):
+            await run_store.advance_stage(str(run_id), state_dict["tenant_id"], stage)
+    except Exception as exc:  # noqa: BLE001 — never fail the graph for poll UX
+        logger.debug("investigation.stage_publish_failed", stage=stage, error_type=type(exc).__name__)
+
+
+_active_runs: dict[str, int] = {}
+
+
+@contextlib.contextmanager
+def _workspace_slot(workspace: str):
+    active = _active_runs.get(workspace, 0)
+    if active >= investigation_settings().concurrent_runs_per_workspace:
+        raise RuntimeError("workspace_investigation_capacity")
+    _active_runs[workspace] = active + 1
+    try:
+        yield
+    finally:
+        remaining = _active_runs[workspace] - 1
+        if remaining:
+            _active_runs[workspace] = remaining
+        else:
+            del _active_runs[workspace]
+
+
+async def _bounded_graph_events(events, deadline):
+    async with contextlib.aclosing(events):
+        while True:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    event = await anext(events)
+            except StopAsyncIteration:
+                return
+            yield event
+
+
+async def _activity(state, stage, event):
+    from app.api.investigation_run_store import record_activity
+    await record_activity(state.get("run_id"), state.get("tenant_id"), stage, event)
+
+
+def _safe_node(fn, stage, timeout_field):
     """Wrap an async node so exceptions are captured in state instead of crashing the graph.
     Also emits an OpenTelemetry span per node execution."""
     import functools
@@ -60,19 +112,30 @@ def _safe_node(fn):
             case_id = state_dict.get("case_id", "unknown")
             span.set_attribute("case.id", case_id)
             span.set_attribute("agent.name", fn.__name__)
+            span.set_attribute("agent.stage", stage)
+            await _publish_stage(state_dict, stage)
+            await _activity(state_dict, stage, "stage_started")
             try:
-                result = await fn(state_dict)
+                async with asyncio.timeout(getattr(investigation_settings(), timeout_field)):
+                    result = await fn(state_dict)
                 span.set_attribute("agent.status", result.get("status", "unknown"))
+                await _activity(state_dict, stage, "stage_failed" if result.get("status") == "failed" else "stage_completed")
                 return result
             except Exception as exc:  # noqa: BLE001
-                span.record_exception(exc)
-                span.set_status(trace.StatusCode.ERROR, str(exc))
+                category = "stage_deadline" if isinstance(exc, TimeoutError) else "stage_failure"
+                span.set_status(trace.StatusCode.ERROR, category)
                 state = InvestigatorState.from_dict(state_dict)
+                await _activity(state_dict, stage, "stage_failed")
                 state.status = "failed"
-                state.error = str(exc)
-                state.completed_at = datetime.utcnow()
-                state.log(StepKind.ERROR, fn.__name__, f"Node failed: {exc}")
-                logger.error(f"{fn.__name__} failed", case_id=state.case_id, error=str(exc))
+                state.error = category
+                state.completed_at = datetime.now(UTC)
+                state.log(StepKind.ERROR, fn.__name__, category)
+                logger.error(
+                    "investigation.stage_failed",
+                    agent=fn.__name__,
+                    error_type=type(exc).__name__,
+                    error=str(exc)[:400],
+                )
                 return state.to_dict()
 
     return wrapper
@@ -86,7 +149,7 @@ def _safe_node(fn):
 async def _guard(state_dict: dict[str, Any]) -> str:
     """Conditional edge: 'continue' or 'end'."""
     status = state_dict.get("status", "")
-    if status in ("failed", "completed"):
+    if status in ("failed", "completed", "cancelled"):
         return "end"
     return "continue"
 
@@ -105,14 +168,20 @@ def _build_graph():
 
     builder = StateGraph(dict)
 
-    builder.add_node("recon", _safe_node(run_recon))
-    builder.add_node("forensic", _safe_node(run_forensic))
-    builder.add_node("responder", _safe_node(run_responder))
-    builder.add_node("report_writer", _safe_node(run_report_writer))
+    builder.add_node("recon", _safe_node(run_recon, "recon", "recon_seconds"))
+    builder.add_node("siem_investigate", _safe_node(run_siem_investigate, "siem_investigate", "siem_seconds"))
+    builder.add_node("forensic", _safe_node(run_forensic, "forensic", "forensic_seconds"))
+    builder.add_node("responder", _safe_node(run_responder, "responder", "responder_seconds"))
+    builder.add_node("report_writer", _safe_node(run_report_writer, "report", "report_writer_seconds"))
 
     builder.add_edge(START, "recon")
 
-    for src, dst in [("recon", "forensic"), ("forensic", "responder"), ("responder", "report_writer")]:
+    for src, dst in [
+        ("recon", "siem_investigate"),
+        ("siem_investigate", "forensic"),
+        ("forensic", "responder"),
+        ("responder", "report_writer"),
+    ]:
         builder.add_conditional_edges(
             src,
             _guard,
@@ -143,6 +212,7 @@ class InvestigatorOrchestrator:
         raw_alert: dict[str, Any] | None = None,
         tenant_id: str = "default",
         run_id: uuid.UUID | None = None,
+        *, coordinated: bool = False,
     ) -> InvestigatorState:
         """Execute the full investigation pipeline and return the final state.
 
@@ -170,7 +240,11 @@ class InvestigatorOrchestrator:
                 alert_summary=alert_summary,
                 raw_alert=raw_alert or {},
             )
+            # Prefer the caller-supplied poll/ledger id so mid-run stage
+            # updates and Alert Detail GET /investigations/{id} share one key.
+            run_uuid = run_id or uuid.uuid4()
             initial = InvestigatorState(
+                run_id=run_uuid,
                 case_id=case_id,
                 alert_summary=alert_summary,
                 raw_alert=raw_alert or {},
@@ -178,8 +252,8 @@ class InvestigatorOrchestrator:
                 context_bundle=bundle,
             )
 
-            run_uuid = run_id or uuid.uuid4()
-            tenant_uuid = await ledger.start_run(
+            # The coordinator publishes all results with the live lease after inference.
+            tenant_uuid = None if coordinated else await ledger.start_run(
                 run_id=run_uuid,
                 case_id=case_id,
                 tenant_ref=tenant_id,
@@ -189,66 +263,86 @@ class InvestigatorOrchestrator:
 
             logger.info("investigation.start", case_id=case_id, run_id=str(run_uuid))
             scope = async_privacy_context(privacy_tenant) if privacy_tenant is not None else contextlib.nullcontext()
-            async with scope:
-                async with CostTracker(run_id=str(run_uuid), tenant_id=tenant_id) as tracker:
-                    result = await self._graph.ainvoke(initial.to_dict())
-                    final = InvestigatorState.from_dict(result)
-                    # Stash cost summary so the API/UI can surface it.
-                    final.cost_summary = tracker.summary()
+            tracker = CostTracker(run_id=str(run_uuid), tenant_id=str(tenant_uuid) if tenant_uuid else tenant_id)
+            try:
+                async with scope:
+                    async with tracker:
+                        with _workspace_slot(tenant_id):
+                            async with asyncio.timeout(investigation_settings().deadline_seconds):
+                                result = await self._graph.ainvoke(initial.to_dict())
+                        final = InvestigatorState.from_dict(result)
+                        # Stash cost summary so the API/UI can surface it.
+                        final.cost_summary = tracker.summary()
 
-            # Persist the full audit log post-hoc (one shot, no streaming)
-            if tenant_uuid is not None:
-                report_event_id = None
-                for seq, entry in enumerate(final.audit_log):
-                    kind_val = entry.kind.value if hasattr(entry.kind, "value") else str(entry.kind)
-                    event_id = await ledger.record_event(
+                # Persist the full audit log post-hoc (one shot, no streaming)
+                if tenant_uuid is not None:
+                    report_event_id = None
+                    for seq, entry in enumerate(final.audit_log):
+                        kind_val = entry.kind.value if hasattr(entry.kind, "value") else str(entry.kind)
+                        event_id = await ledger.record_event(
+                            run_id=run_uuid,
+                            tenant_id=tenant_uuid,
+                            seq=seq,
+                            kind=kind_val,
+                            agent=entry.agent,
+                            summary=entry.summary,
+                            payload=entry.metadata,
+                            input_hash=entry.input_hash,
+                            output_hash=entry.output_hash,
+                            duration_ms=int(entry.duration_ms),
+                            timestamp=entry.timestamp,
+                        )
+                        if kind_val == "report" and event_id is not None:
+                            report_event_id = event_id
+
+                    # Stash the final report as an artifact for replay/audit,
+                    # linked to the REPORT ledger step so explain UI can resolve it.
+                    if final.report_md:
+                        await ledger.record_artifact(
+                            run_id=run_uuid,
+                            tenant_id=tenant_uuid,
+                            kind="report_md",
+                            content=final.report_md,
+                            event_id=report_event_id,
+                        )
+                    if final.report_md_fa:
+                        await ledger.record_artifact(
+                            run_id=run_uuid,
+                            tenant_id=tenant_uuid,
+                            kind="report_md_fa",
+                            content=final.report_md_fa,
+                            event_id=report_event_id,
+                        )
+
+                    await ledger.complete_run(
                         run_id=run_uuid,
                         tenant_id=tenant_uuid,
-                        seq=seq,
-                        kind=kind_val,
-                        agent=entry.agent,
-                        summary=entry.summary,
-                        payload=entry.metadata,
-                        input_hash=entry.input_hash,
-                        output_hash=entry.output_hash,
-                        duration_ms=int(entry.duration_ms),
-                        timestamp=entry.timestamp,
-                    )
-                    if kind_val == "report" and event_id is not None:
-                        report_event_id = event_id
-
-                # Stash the final report as an artifact for replay/audit,
-                # linked to the REPORT ledger step so explain UI can resolve it.
-                if final.report_md:
-                    await ledger.record_artifact(
-                        run_id=run_uuid,
-                        tenant_id=tenant_uuid,
-                        kind="report_md",
-                        content=final.report_md,
-                        event_id=report_event_id,
+                        status=final.status,
+                        error=final.error,
+                        iterations=final.iteration,
+                        **tracker.ledger_usage(),
                     )
 
-                await ledger.complete_run(
-                    run_id=run_uuid,
-                    tenant_id=tenant_uuid,
-                    status=final.status,
-                    error=final.error,
-                    iterations=final.iteration,
-                )
+            except (Exception, asyncio.CancelledError) as exc:
+                if tenant_uuid is not None:
+                    await ledger.complete_run(run_id=run_uuid, tenant_id=tenant_uuid,
+                                              status="cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
+                                              error=type(exc).__name__, **tracker.ledger_usage())
+                raise
 
             span.set_attribute("investigation.status", final.status)
             span.set_attribute("investigation.iterations", final.iteration)
             span.set_attribute("investigation.run_id", str(run_uuid))
             if final.cost_summary:
-                span.set_attribute("investigation.cost_usd", final.cost_summary.get("cost_usd", 0.0))
-                span.set_attribute("investigation.tokens_total", final.cost_summary.get("tokens_total", 0))
+                span.set_attribute("investigation.cost_usd", final.cost_summary.get("total_cost_usd", 0.0))
+                span.set_attribute("investigation.tokens_total", final.cost_summary.get("total_tokens", 0))
             logger.info(
                 "investigation.end",
                 case_id=case_id,
                 run_id=str(run_uuid),
                 status=final.status,
                 iterations=final.iteration,
-                cost_usd=final.cost_summary.get("cost_usd") if final.cost_summary else None,
+                cost_usd=final.cost_summary.get("total_cost_usd") if final.cost_summary else None,
             )
             return final
 
@@ -291,7 +385,9 @@ class InvestigatorOrchestrator:
             alert_summary=alert_summary,
             raw_alert=raw_alert or {},
         )
+        run_uuid = run_id or uuid.uuid4()
         initial = InvestigatorState(
+            run_id=run_uuid,
             case_id=case_id,
             alert_summary=alert_summary,
             raw_alert=raw_alert or {},
@@ -299,7 +395,6 @@ class InvestigatorOrchestrator:
             context_bundle=bundle,
         )
 
-        run_uuid = run_id or uuid.uuid4()
         tenant_uuid = await ledger.start_run(
             run_id=run_uuid,
             case_id=case_id,
@@ -310,50 +405,55 @@ class InvestigatorOrchestrator:
 
         logger.info("investigation.stream.start", case_id=case_id, run_id=str(run_uuid))
         last_state: InvestigatorState | None = None
+        finalized = False
         emitted_count = 0  # how many audit_log entries already streamed
-        tracker = CostTracker(run_id=str(run_uuid), tenant_id=tenant_id)
+        tracker = CostTracker(run_id=str(run_uuid), tenant_id=str(tenant_uuid) if tenant_uuid else tenant_id)
         try:
             await tracker.__aenter__()
             scope = async_privacy_context(privacy_tenant) if privacy_tenant is not None else contextlib.nullcontext()
-            async with scope:
-                async for event in self._graph.astream(initial.to_dict()):
-                    # event is {node_name: state_dict}
-                    for node_name, state_dict in event.items():
-                        state = InvestigatorState.from_dict(state_dict)
-                        last_state = state
-                        # Only emit audit-log entries we haven't seen yet
-                        new_entries = state.audit_log[emitted_count:]
-                        for offset, entry in enumerate(new_entries):
-                            seq = emitted_count + offset
-                            kind_val = entry.kind.value if hasattr(entry.kind, "value") else str(entry.kind)
-                            ts_str = entry.timestamp.isoformat() if hasattr(entry.timestamp, "isoformat") else str(entry.timestamp)
-                            # Persist before emitting so subscribers can deep-link
-                            if tenant_uuid is not None:
-                                await ledger.record_event(
-                                    run_id=run_uuid,
-                                    tenant_id=tenant_uuid,
-                                    seq=seq,
-                                    kind=kind_val,
-                                    agent=entry.agent,
-                                    summary=entry.summary,
-                                    payload=entry.metadata,
-                                    input_hash=entry.input_hash,
-                                    output_hash=entry.output_hash,
-                                    duration_ms=int(entry.duration_ms),
-                                    timestamp=entry.timestamp,
-                                )
-                            yield {
-                                "type": "step",
-                                "kind": kind_val,
-                                "agent": entry.agent,
-                                "summary": entry.summary,
-                                "node": node_name,
-                                "case_id": case_id,
-                                "run_id": str(run_uuid),
-                                "seq": seq,
-                                "ts": ts_str,
-                            }
-                        emitted_count = len(state.audit_log)
+            deadline = asyncio.get_running_loop().time() + investigation_settings().deadline_seconds
+            with _workspace_slot(tenant_id):
+                async with scope, contextlib.aclosing(
+                    _bounded_graph_events(self._graph.astream(initial.to_dict()), deadline)
+                ) as events:
+                    async for event in events:
+                        # event is {node_name: state_dict}
+                        for node_name, state_dict in event.items():
+                            state = InvestigatorState.from_dict(state_dict)
+                            last_state = state
+                            # Only emit audit-log entries we haven't seen yet
+                            new_entries = state.audit_log[emitted_count:]
+                            for offset, entry in enumerate(new_entries):
+                                seq = emitted_count + offset
+                                kind_val = entry.kind.value if hasattr(entry.kind, "value") else str(entry.kind)
+                                ts_str = entry.timestamp.isoformat() if hasattr(entry.timestamp, "isoformat") else str(entry.timestamp)
+                                # Persist before emitting so subscribers can deep-link
+                                if tenant_uuid is not None:
+                                    await ledger.record_event(
+                                        run_id=run_uuid,
+                                        tenant_id=tenant_uuid,
+                                        seq=seq,
+                                        kind=kind_val,
+                                        agent=entry.agent,
+                                        summary=entry.summary,
+                                        payload=entry.metadata,
+                                        input_hash=entry.input_hash,
+                                        output_hash=entry.output_hash,
+                                        duration_ms=int(entry.duration_ms),
+                                        timestamp=entry.timestamp,
+                                    )
+                                yield {
+                                    "type": "step",
+                                    "kind": kind_val,
+                                    "agent": entry.agent,
+                                    "summary": entry.summary,
+                                    "node": node_name,
+                                    "case_id": case_id,
+                                    "run_id": str(run_uuid),
+                                    "seq": seq,
+                                    "ts": ts_str,
+                                }
+                            emitted_count = len(state.audit_log)
 
             # Capture cost summary before emitting done so the UI sees it.
             cost_summary = tracker.summary()
@@ -382,6 +482,14 @@ class InvestigatorOrchestrator:
                         content=last_state.report_md,
                         event_id=report_event_id,
                     )
+                    if last_state.report_md_fa:
+                        await ledger.record_artifact(
+                            run_id=run_uuid,
+                            tenant_id=tenant_uuid,
+                            kind="report_md_fa",
+                            content=last_state.report_md_fa,
+                            event_id=report_event_id,
+                        )
                 if tenant_uuid is not None:
                     await ledger.complete_run(
                         run_id=run_uuid,
@@ -389,7 +497,9 @@ class InvestigatorOrchestrator:
                         status=last_state.status,
                         error=last_state.error,
                         iterations=last_state.iteration,
+                        **tracker.ledger_usage(),
                     )
+                finalized = True
                 yield {
                     "type": "done",
                     "case_id": case_id,
@@ -397,6 +507,7 @@ class InvestigatorOrchestrator:
                     "state": {
                         "status": last_state.status,
                         "report_md": last_state.report_md,
+                        "report_md_fa": last_state.report_md_fa,
                         "report_html": last_state.report_html,
                         "recon": last_state.recon.model_dump(mode="json"),
                         "forensic": last_state.forensic.model_dump(mode="json"),
@@ -407,23 +518,29 @@ class InvestigatorOrchestrator:
                         "cost_summary": cost_summary,
                     },
                 }
+        except (asyncio.CancelledError, GeneratorExit):
+            if tenant_uuid is not None and not finalized:
+                await ledger.complete_run(run_id=run_uuid, tenant_id=tenant_uuid, status="cancelled",
+                                          **tracker.ledger_usage())
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.error(
                 "investigation.stream.error",
                 case_id=case_id,
                 run_id=str(run_uuid),
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
             if tenant_uuid is not None:
                 await ledger.complete_run(
                     run_id=run_uuid,
                     tenant_id=tenant_uuid,
                     status="failed",
-                    error=str(exc),
+                    error=type(exc).__name__,
+                    **tracker.ledger_usage(),
                 )
             yield {
                 "type": "error",
-                "error": str(exc),
+                "error": "workflow_deadline" if isinstance(exc, TimeoutError) else "workflow_failed",
                 "case_id": case_id,
                 "run_id": str(run_uuid),
             }

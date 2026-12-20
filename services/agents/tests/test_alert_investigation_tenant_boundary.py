@@ -51,8 +51,8 @@ async def test_signed_tenant_controls_background_run_and_poll(monkeypatch):
 
     pending = await api.investigate_alert(
         api.AlertInvestigateRequest(
-            alertId="synthetic-alert", tenant_id=TENANT_B,
-            raw_alert={"title": "Synthetic alert"},
+            alertId="synthetic-alert", tenant_id=TENANT_B, case_id="synthetic-case",
+            raw_alert={"title": "Synthetic alert", "tier2_ip_pivot": {"related_alert_ids": ["synthetic-sibling"]}},
         ),
         _request(TENANT_A),
     )
@@ -60,6 +60,7 @@ async def test_signed_tenant_controls_background_run_and_poll(monkeypatch):
     stored = await run_store.get_run(pending.id)
     assert stored is not None
     assert stored["_tenant_owner"] == TENANT_A
+    assert stored["stage"] == "queued"
     tasks = list(api._background_tasks)
     assert len(tasks) == 1
     await asyncio.gather(*tasks)
@@ -69,6 +70,10 @@ async def test_signed_tenant_controls_background_run_and_poll(monkeypatch):
 
     owned = await api.get_alert_investigation(pending.id, _request(TENANT_A))
     assert owned.status == "completed"
+    assert owned.stage == "done"
+    assert owned.caseId == "synthetic-case"
+    assert owned.relatedAlertIds == ["synthetic-sibling"]
+    assert owned.alertId == "synthetic-alert"
     assert owned.findings == "Synthetic investigation report"
 
     with pytest.raises(HTTPException) as denied:
@@ -102,6 +107,7 @@ async def test_background_error_is_sanitized_and_tenant_scoped(monkeypatch):
     result = await api.get_alert_investigation(pending.id, _request(TENANT_A))
     assert result.status == "failed"
     assert result.error == "Investigation failed"
+    assert result.stage == "failed"
     failed = await run_store.get_run(pending.id)
     assert failed is not None
     assert "private-provider-key" not in str(failed)

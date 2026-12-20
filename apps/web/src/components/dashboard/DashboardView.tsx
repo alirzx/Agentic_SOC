@@ -15,8 +15,10 @@
  */
 
 import React, { Component, Suspense, type ErrorInfo, type ReactNode, useState, useEffect, useRef, useCallback } from 'react';
-import useSWR from 'swr';
-import { metricsApi, type DashboardMetrics } from '@/lib/api';
+import { useTenant } from '@/components/layout/TenantProvider';
+import { palette, count, hourly, valid, percent } from './dashboardVisuals';
+import useSWR, { SWRConfig } from 'swr';
+import { metricsApi, AUTH_SESSION_EVENT, AUTH_TOKEN_KEY } from '@/lib/api';
 import { clsx } from 'clsx';
 import dynamic from 'next/dynamic';
 import { format } from 'date-fns';
@@ -28,14 +30,14 @@ import { DashboardWelcome } from './DashboardWelcome';
 import { FunnelKpiBar } from './FunnelKpiBar';
 import { EfficiencyReport } from './EfficiencyReport';
 import { PipelineHealth } from './PipelineHealth';
-import { ACCENT, Card, CardHeader, IconBadge, Pill, SectionHeading, type AccentName } from './ui';
+import { Card, CardHeader, IconBadge, Pill, SectionHeading, type AccentName } from './ui';
 
 /** Theme-aware chart chrome (grid lines, axis ticks, tooltip, slice gaps). */
 function useChartChrome() {
   const { resolved } = useTheme();
   return resolved === 'light'
-    ? { grid: '#D1D5DB', axis: '#9CA3AF', tick: '#374151', card: '#FFFFFF' }
-    : { grid: '#2A3142', axis: '#374151', tick: '#9CA3AF', card: '#181E2D' };
+    ? { ...palette.light, grid: '#D1D5DB', axis: '#9CA3AF', tick: '#374151', card: '#FFFFFF' }
+    : { ...palette.dark, grid: '#2A3142', axis: '#374151', tick: '#9CA3AF', card: '#181E2D' };
 }
 
 type ChartChrome = ReturnType<typeof useChartChrome>;
@@ -43,35 +45,33 @@ type ChartChrome = ReturnType<typeof useChartChrome>;
 const RechartsLine = dynamic(
   () => import('recharts').then((m) => {
     const { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } = m;
-    function RechartsLineInner(props: { data: { time: string; count: number }[]; chrome: ChartChrome }) {
+    function RechartsLineInner(props: { data: { time: number; count: number }[]; chrome: ChartChrome }) {
       const { chrome } = props;
       return (
         <ResponsiveContainer width="100%" height={260}>
           <LineChart data={props.data} margin={{ top: 10, right: 12, left: -8, bottom: 0 }}>
-            <CartesianGrid strokeDasharray="2 3" stroke={chrome.grid} />
+            <CartesianGrid vertical={false} strokeDasharray="2 3" stroke={chrome.grid} />
             <XAxis
-              dataKey="time"
-              tick={{ fill: chrome.tick, fontSize: 11 }}
+              dataKey="time" type="number" domain={['dataMin', 'dataMax']}
+              ticks={props.data.map(row => row.time)}
+              tickFormatter={time => format(time, 'HH:mm')}
+              tick={{ fill: chrome.tick, fontSize: 12 }}
               tickLine={false}
               axisLine={{ stroke: chrome.axis }}
               interval="preserveStartEnd"
               minTickGap={18}
             />
-            <YAxis tick={{ fill: chrome.tick, fontSize: 11 }} tickLine={false} axisLine={{ stroke: chrome.axis }} />
+            <YAxis allowDecimals={false} width={76} tick={{ fill: chrome.tick, fontSize: 12 }} tickLine={false} axisLine={{ stroke: chrome.axis }} />
             <Tooltip content={<CustomTooltip />} cursor={{ stroke: chrome.grid }} />
             <Line
-              type="monotone"
+              type="linear"
               dataKey="count"
-              stroke={ACCENT.purple}
-              strokeWidth={1.5}
+              stroke={chrome.volume}
+              strokeWidth={2}
               name="Alerts"
-              dot={(dotProps: { cx?: number; cy?: number; index?: number }) => (
-                <g key={dotProps.index}>
-                  <circle cx={dotProps.cx} cy={dotProps.cy} r={6} fill={ACCENT.purple} fillOpacity={0.25} />
-                  <circle cx={dotProps.cx} cy={dotProps.cy} r={2.5} fill={ACCENT.purple} />
-                </g>
-              )}
-              activeDot={{ r: 5, fill: ACCENT.purple, stroke: chrome.card, strokeWidth: 2 }}
+              isAnimationActive={false}
+              dot={props.data.length === 1}
+              activeDot={{ r: 5, fill: chrome.volume, stroke: chrome.card, strokeWidth: 2 }}
             />
           </LineChart>
         </ResponsiveContainer>
@@ -93,8 +93,8 @@ const RechartsPie = dynamic(
               data={props.data}
               cx="50%"
               cy="50%"
-              innerRadius={58}
-              outerRadius={108}
+              isAnimationActive={false} innerRadius="60%"
+              outerRadius="92%"
               dataKey="value"
               stroke={props.chrome.card}
               strokeWidth={3}
@@ -117,23 +117,24 @@ const RechartsPie = dynamic(
 const RechartsBar = dynamic(
   () => import('recharts').then((m) => {
     const { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } = m;
-    function RechartsBarInner(props: { data: { tactic: string; count: number }[]; chrome: ChartChrome }) {
+    function RechartsBarInner(props: { color: string; data: { tactic: string; count: number }[]; chrome: ChartChrome }) {
       const { chrome } = props;
       return (
-        <ResponsiveContainer width="100%" height={300}>
-          <BarChart data={props.data} layout="vertical" margin={{ top: 4, right: 12, left: 0, bottom: 0 }}>
-            <CartesianGrid strokeDasharray="2 3" stroke={chrome.grid} />
-            <XAxis type="number" tick={{ fill: chrome.tick, fontSize: 11 }} tickLine={false} axisLine={false} />
+        <ResponsiveContainer width="100%" height={props.data.length * 38 + 40}>
+          <BarChart data={props.data} layout="vertical" margin={{ top: 4, right: 72, left: 0, bottom: 0 }}>
+            <CartesianGrid horizontal={false} strokeDasharray="2 3" stroke={chrome.grid} />
+            <XAxis allowDecimals={false} type="number" tick={{ fill: chrome.tick, fontSize: 12 }} tickLine={false} axisLine={false} />
             <YAxis
               type="category"
               dataKey="tactic"
-              tick={{ fill: chrome.tick, fontSize: 11 }}
+              tick={{ fill: chrome.tick, fontSize: 12 }}
               tickLine={false}
               axisLine={{ stroke: chrome.tick }}
-              width={100}
+              width={104} interval={0}
+              tickFormatter={name => name.length > 14 ? name.slice(0, 13) + '…' : name}
             />
             <Tooltip content={<CustomTooltip />} cursor={{ fill: chrome.grid, fillOpacity: 0.25 }} />
-            <Bar dataKey="count" fill={ACCENT.purple} fillOpacity={0.75} maxBarSize={38} name="Alerts" />
+            <Bar dataKey="count" fill={props.color} isAnimationActive={false} label={{ position: 'right', fill: chrome.tick, fontSize: 12 }} maxBarSize={18} name="Alerts" />
           </BarChart>
         </ResponsiveContainer>
       );
@@ -160,32 +161,14 @@ class DashboardErrorBoundary extends Component<{ children: ReactNode }, { hasErr
   }
 }
 
-// Empty baseline — dashboard never invents mock SOC numbers. Charts stay
-// zeroed until `/metrics/dashboard` returns live connector-ingested data.
-const EMPTY_METRICS: DashboardMetrics = {
-  alerts: {
-    total: 0,
-    new: 0,
-    critical: 0,
-    high: 0,
-    medium: 0,
-    low: 0,
-    info: 0,
-    resolvedToday: 0,
-    mttr: 0,
-  },
-  cases: {
-    open: 0,
-    inProgress: 0,
-    resolvedThisWeek: 0,
-  },
-  sources: [],
-  topMitre: [],
-  alertsTrend: [],
-  threatsBySource: [],
-};
-
-// ─── Metric Card ──────────────────────────────────────────────────────────────
+/** API returns MTTR in hours; never show a negative duration. */
+function formatMttrHours(hours?: number): string {
+  if (!valid(hours)) return '—';
+  const h = hours;
+  if (h < 1) return `${Math.round(h * 60)}m`;
+  if (h < 48) return `${h.toFixed(1)}h`;
+  return `${(h / 24).toFixed(1)}d`;
+}
 
 interface MetricCardProps {
   label: string;
@@ -193,29 +176,20 @@ interface MetricCardProps {
   sub?: string;
   accent: AccentName;
   icon?: ReactNode;
-  trend?: { value: number; label: string };
+  color?: string;
 }
 
-function MetricCard({ label, value, sub, accent, icon, trend }: MetricCardProps) {
+function MetricCard({ label, value, sub, accent, icon, color }: MetricCardProps) {
   return (
     <Card className="p-5">
       <div className="flex items-center gap-3">
         <IconBadge accent={accent}>{icon ?? <Bell className="h-4 w-4" strokeWidth={1.75} />}</IconBadge>
-        <p className="text-sm text-fg-muted truncate">{label}</p>
+        <p className="text-sm text-fg-secondary">{label}</p>
       </div>
-      <p className="mt-4 text-2xl font-gilroy-semibold text-fg-primary tabular-nums">
+      <p style={{ color }} className="mt-4 break-words text-[26px] font-gilroy-semibold text-fg-primary tabular-nums">
         {typeof value === 'number' ? value.toLocaleString('en-US') : value}
       </p>
       {sub && <p className="text-xs text-fg-muted mt-2">{sub}</p>}
-      {trend && (
-        <div className={clsx(
-          'flex items-center gap-1 mt-1.5 text-xs',
-          trend.value >= 0 ? 'text-[#FD4E4E]' : 'text-teal-20'
-        )}>
-          <span>{trend.value >= 0 ? '+' : '-'}{Math.abs(trend.value)}%</span>
-          <span className={trend.value >= 0 ? 'text-[#FD4E4E]' : 'text-teal-20'}>{trend.label}</span>
-        </div>
-      )}
     </Card>
   );
 }
@@ -226,9 +200,9 @@ function CustomTooltip({ active, payload, label }: any) {
   if (!active || !payload?.length) return null;
   return (
     <div className="bg-surface-card border border-surface-border rounded-lg px-3 py-2 text-xs shadow-sm">
-      {label && <p className="text-fg-muted mb-1">{label}</p>}
+      {label != null && <p className="max-w-48 break-all mb-1">{typeof label === 'number' ? new Date(label).toISOString() : label}</p>}
       {payload.map((p: any, i: number) => (
-        <p key={i} style={{ color: p.payload?.color ?? p.color }} className="font-medium">
+        <p key={i}  className="font-medium">
           {p.name}: {p.value}
         </p>
       ))}
@@ -343,30 +317,27 @@ function DraggableWidget({ id, dragState, onDragStart, onDragOver, onDrop, child
 
 /** Persist + manage the ordered list of widget IDs. */
 function useDashboardLayout() {
-  const [order, setOrder] = useState<WidgetId[]>(DEFAULT_WIDGET_ORDER);
+  const [order, setOrder] = useState<WidgetId[]>(loadWidgetOrder);
   const dragState = useRef<DragState>({ dragId: null, overId: null });
-  // Trigger a render when drag state changes so highlights update
-  const [, forceRender] = useState(0);
+  const [drag, setDrag] = useState<DragState>({ dragId: null, overId: null });
 
-  // Hydrate from localStorage on mount (client-only)
-  useEffect(() => { setOrder(loadWidgetOrder()); }, []);
 
   const handleDragStart = useCallback((id: WidgetId) => {
     dragState.current = { dragId: id, overId: null };
-    forceRender((n) => n + 1);
+    setDrag(dragState.current);
   }, []);
 
   const handleDragOver = useCallback((id: WidgetId) => {
     if (dragState.current.overId !== id) {
       dragState.current = { ...dragState.current, overId: id };
-      forceRender((n) => n + 1);
+      setDrag(dragState.current);
     }
   }, []);
 
   const handleDrop = useCallback(() => {
     const { dragId, overId } = dragState.current;
     dragState.current = { dragId: null, overId: null };
-    forceRender((n) => n + 1);
+    setDrag(dragState.current);
 
     if (!dragId || !overId || dragId === overId) return;
 
@@ -382,18 +353,38 @@ function useDashboardLayout() {
     });
   }, []);
 
-  return { order, dragState: dragState.current, handleDragStart, handleDragOver, handleDrop };
+  return { order, dragState: drag, handleDragStart, handleDragOver, handleDrop };
 }
 
 // ─── Main Dashboard ───────────────────────────────────────────────────────────
 
+const dashboardCache = { provider: () => new Map() };
+
 export function DashboardView() {
+  const { current, loading } = useTenant();
+  const [session, setSession] = useState(0);
+  useEffect(() => {
+    const reset = () => setSession(n => n + 1);
+    const storage = (e: StorageEvent) => { if (!e.key || e.key === AUTH_TOKEN_KEY) reset(); };
+    window.addEventListener(AUTH_SESSION_EVENT, reset);
+    window.addEventListener('storage', storage);
+    return () => {
+      window.removeEventListener(AUTH_SESSION_EVENT, reset);
+      window.removeEventListener('storage', storage);
+    };
+  }, []);
+  if (!current || loading) return <p role="status">{loading ? 'Loading workspace…' : 'Select a workspace.'}</p>;
+  return <SWRConfig key={JSON.stringify([current.id, session])} value={dashboardCache}>
+    <DashboardContent />
+  </SWRConfig>;
+}
+
+function DashboardContent() {
   const chrome = useChartChrome();
-  const { data: rawMetrics, error: metricsError } = useSWR(
+  const { data, error, isValidating } = useSWR(
     'dashboard-metrics',
-    () => metricsApi.getDashboard(),
+    async () => ({ metrics: await metricsApi.getDashboard(), received: Date.now() }),
     {
-      fallbackData: EMPTY_METRICS,
       refreshInterval: 60000,
       revalidateOnMount: true,
       revalidateOnFocus: false,
@@ -403,47 +394,30 @@ export function DashboardView() {
     }
   );
 
-  const metricsErrorMessage =
-    metricsError instanceof Error
-      ? metricsError.message
-      : metricsError
-        ? String(metricsError)
-        : null;
-
-  // Live API only — never pad empty series with fabricated demo numbers.
-  // Always merge alerts with EMPTY_METRICS defaults so a partial/failed
-  // payload cannot crash the severity tiles (``metrics.alerts.critical``).
-  const apiData = rawMetrics as Partial<DashboardMetrics> | undefined;
-  const hasRealAlerts = !!apiData && typeof apiData.alerts?.total === 'number';
-  const metrics: DashboardMetrics = hasRealAlerts
-    ? {
-        alerts: { ...EMPTY_METRICS.alerts, ...apiData!.alerts },
-        cases: { ...EMPTY_METRICS.cases, ...(apiData!.cases ?? {}) },
-        sources: Array.isArray(apiData!.sources) ? apiData!.sources! : [],
-        topMitre: Array.isArray(apiData!.topMitre) ? apiData!.topMitre! : [],
-        alertsTrend: Array.isArray(apiData!.alertsTrend) ? apiData!.alertsTrend! : [],
-        threatsBySource: Array.isArray(apiData!.threatsBySource)
-          ? apiData!.threatsBySource!
-          : [],
-      }
-    : EMPTY_METRICS;
-
-  const trendData = metrics.alertsTrend.map((d) => ({
-    time: format(new Date(d.timestamp), 'HH:mm'),
-    count: d.count,
-  }));
-
-  const SEVERITY_CHART_DATA = [
-    { name: 'Critical', value: metrics.alerts.critical, color: ACCENT.red },
-    { name: 'High', value: metrics.alerts.high, color: ACCENT.orange },
-    { name: 'Medium', value: metrics.alerts.medium, color: ACCENT.yellow },
-    { name: 'Low', value: metrics.alerts.low, color: ACCENT.teal },
-    { name: 'Info', value: metrics.alerts.info ?? 0, color: ACCENT.slate },
-  ];
-
-  const activeSourceCount = metrics.sources.filter((s) => s.status === 'active').length;
-
-  // WS-F3: drag-and-drop widget reordering
+  const metrics = data?.metrics;
+  const alerts = metrics?.alerts;
+  const sources = Array.isArray(metrics?.sources) ? metrics.sources.filter(s => typeof s?.name === 'string') : undefined;
+  const activeSourceCount = sources && sources.length === metrics?.sources?.length && sources.every(s => s.status) ? sources.filter(s => s.status === 'active').length : undefined;
+  const trendData = hourly(Array.isArray(metrics?.alertsTrend) ? metrics.alertsTrend : []);
+  const total = trendData.reduce((sum, row) => sum + row.count, 0);
+  const peak = trendData.reduce((best, row) => row.count > best.count ? row : best, trendData[0]);
+  const severity = (['critical', 'high', 'medium', 'low', 'info'] as const).flatMap(key => {
+    const value = alerts?.[key];
+    return valid(value) && Number.isSafeInteger(value) ? [{ name: key[0].toUpperCase() + key.slice(1), value, color: chrome[key] }] : [];
+  });
+  const severityTotal = severity.reduce((sum, row) => sum + row.value, 0);
+  const empty = (rows: unknown) => !data && !error ? 'Loading…' :
+    Array.isArray(rows) && !rows.length ? 'No records returned.' : 'Data unavailable.';
+  const bars = (rows: { tactic: string; count: number }[] | undefined, color: string) => {
+    const items = Array.isArray(rows) ? rows.filter(r => typeof r?.tactic === 'string' && valid(r.count) && Number.isSafeInteger(r.count)).sort((a,b) => b.count - a.count) : [];
+    if (!items.length) return empty(rows);
+    return <>
+      <RechartsBar data={items} chrome={chrome} color={color} />
+      <details className="text-xs text-fg-secondary"><summary>Full names and counts</summary>
+        {items.map(item => <p key={item.tactic} className="mt-1 break-all">{item.tactic} · {count(item.count)}</p>)}
+      </details>
+    </>;
+  };
   const { order, dragState, handleDragStart, handleDragOver, handleDrop } = useDashboardLayout();
 
   /** Map each widget ID to its rendered section. */
@@ -453,38 +427,35 @@ export function DashboardView() {
     'top-metrics': (
       <section>
         <SectionHeading>Alert triage</SectionHeading>
-        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-4">
+        <div className="grid grid-cols-1 min-[440px]:grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-4">
           <MetricCard
             label="Critical"
-            value={metrics.alerts.critical}
-            sub="Require immediate action"
+            color={chrome.critical} value={count(alerts?.critical)}
+            sub="All statuses"
             accent="red"
-            trend={{ value: -3, label: 'vs yesterday' }}
           />
           <MetricCard
-            label="Active alerts"
-            value={metrics.alerts.total}
-            sub={`${metrics.alerts.new.toLocaleString('en-US')} new today`}
+            label="Total alerts"
+            color={chrome.volume} value={count(alerts?.total)}
+            sub={`${count(alerts?.new)} in new status`}
             accent="green"
-            trend={{ value: 12, label: 'vs yesterday' }}
           />
           <MetricCard
             label="Open cases"
-            value={metrics.cases.open}
-            sub={`${metrics.cases.inProgress} in progress`}
+            value={count(metrics?.cases?.open)}
+            sub={`${count(metrics?.cases?.inProgress)} in progress`}
             accent="orange"
           />
           <MetricCard
             label="MTTR"
-            value={`${metrics.alerts.mttr}m`}
+            value={formatMttrHours(alerts?.mttr)}
             sub="Mean time to resolve"
             accent="violet"
-            trend={{ value: -8, label: 'vs last week' }}
           />
           <MetricCard
             label="Connected sources"
-            value={activeSourceCount}
-            sub="EDR, SIEM, Cloud, IAM, SaaS"
+            value={count(activeSourceCount)}
+            sub="Active connectors"
             accent="blue"
           />
         </div>
@@ -497,11 +468,16 @@ export function DashboardView() {
         <Card className="p-6">
           <CardHeader
             title="Alert volume (24h)"
-            subtitle="Alerts per interval, hourly pattern"
+            subtitle="Hourly counts across severities · returned intervals only"
             action={<Pill>Last 24h</Pill>}
             className="mb-5"
           />
-          <RechartsLine data={trendData} chrome={chrome} />
+          {peak ? <>
+            <p className="mb-3 text-sm text-fg-secondary tabular-nums">
+              Total {count(total)} · Peak {count(peak.count)} at {format(peak.time, 'MMM d HH:mm')} · Average {count(total / trendData.length)} per interval
+            </p>
+            <RechartsLine data={trendData} chrome={chrome} />
+          </> : empty(metrics?.alertsTrend)}
         </Card>
       </section>
     ),
@@ -510,19 +486,22 @@ export function DashboardView() {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <LiveFeedPanel />
         <Card className="p-6">
-          <CardHeader title="Severity breakdown" subtitle="Alert mix across the five severity tiers" />
+          <CardHeader title="Severity breakdown" subtitle="Share of reported severity buckets" />
           <div className="mt-2 flex flex-col sm:flex-row items-center gap-4">
-            <div className="w-full sm:w-1/2">
-              <RechartsPie data={SEVERITY_CHART_DATA} chrome={chrome} />
+            <div className="relative w-full sm:w-1/2">
+              {severityTotal > 0 ? <>
+                <RechartsPie data={severity} chrome={chrome} />
+                <span className="pointer-events-none absolute inset-0 grid place-items-center text-sm tabular-nums font-gilroy-semibold">{count(severityTotal)}</span>
+              </> : severity.length ? '0 reported alerts' : empty(alerts)}
             </div>
             <div className="w-full sm:w-1/2 space-y-3">
-              {SEVERITY_CHART_DATA.map((d) => (
+              {severity.map((d) => (
                 <div key={d.name} className="grid grid-cols-[1fr_auto] items-center gap-4 text-xs">
                   <div className="flex items-center gap-2.5">
                     <span className="w-2 h-2 rounded-full" style={{ background: d.color }} />
                     <span className="text-fg-secondary">{d.name}</span>
                   </div>
-                  <span className="text-fg-secondary tabular-nums min-w-[4rem]">{d.value.toLocaleString('en-US')}</span>
+                  <span className="text-fg-secondary tabular-nums min-w-[4rem]">{count(d.value)} · {percent(d.value / severityTotal)}</span>
                 </div>
               ))}
             </div>
@@ -542,7 +521,7 @@ export function DashboardView() {
 
     // PR-3 / W1+W9: Per-stage pipeline health, then efficiency ratios
     // (correlation efficiency, alert yield, MITRE coverage) beside the
-    // per-source event volume.
+    // connector status and tenant alert counts.
     'efficiency-and-pipeline': (
       <div className="space-y-4">
         <PipelineHealth />
@@ -551,38 +530,24 @@ export function DashboardView() {
           <Card className="p-6">
             <CardHeader
               title="Connected sources"
-              subtitle={`${activeSourceCount} active · events per source`}
+              subtitle={`${count(activeSourceCount)} active · connector status`}
               action={<IconBadge accent="blue" size={32}><Building2 className="h-4 w-4" strokeWidth={1.75} /></IconBadge>}
               className="mb-5"
             />
             <div className="space-y-5">
-              {metrics.sources.length === 0 && (
-                <p className="text-xs text-fg-muted py-6 text-center">No connected sources yet.</p>
-              )}
-              {metrics.sources.map((src) => {
-                const maxCount = Math.max(...metrics.sources.map(s => s.count));
-                const pct = Math.round((src.count / maxCount) * 100);
-                return (
-                  <div key={src.name}>
-                    <div className="flex items-center justify-between mb-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className={clsx(
-                          'w-1.5 h-1.5 rounded-full shrink-0',
-                          src.status === 'active' ? 'bg-green-500' : 'bg-gray-500'
-                        )} />
-                        <span className="text-sm font-gilroy-semibold text-fg-primary truncate">{src.name}</span>
-                      </div>
-                      <span className="text-sm font-gilroy-semibold text-fg-primary tabular-nums">{src.count}</span>
-                    </div>
-                    <div className="h-1.5 bg-gray-700 rounded-full">
-                      <div className="h-1.5 bg-teal-20 rounded-full" style={{ width: `${pct}%` }} />
-                    </div>
-                  </div>
-                );
-              })}
+              {!sources?.length ? empty(sources) : sources.map((src, i) => (
+                <div key={i} className="flex justify-between gap-2 text-sm">
+                  <span className="break-all">{src.name}</span>
+                  <span className="shrink-0" style={{ color: src.status === 'active' ? chrome.healthy : src.status === 'error' ? chrome.critical : chrome.reference }}>{src.status || 'Unknown'}</span>
+                </div>
+              ))}
             </div>
           </Card>
         </div>
+        {Array.isArray(metrics?.threatsBySource) && metrics.threatsBySource.length > 0 && <Card className="p-5">
+          <CardHeader title="Alerts by connector type" subtitle="All alerts with a recorded connector type" />
+          {bars(metrics.threatsBySource.map(row => ({ tactic: row?.source, count: row?.count })), chrome.infrastructure)}
+        </Card>}
       </div>
     ),
 
@@ -591,7 +556,7 @@ export function DashboardView() {
         topTactics={
           <Card className="p-6 h-full">
             <CardHeader title="Top tactics" subtitle="Alerts per tactic" className="mb-4" />
-            <RechartsBar data={metrics.topMitre} chrome={chrome} />
+            {bars(metrics?.topMitre, chrome.mitre)}
           </Card>
         }
       />
@@ -600,19 +565,13 @@ export function DashboardView() {
 
   return (
     <DashboardErrorBoundary>
-      <div className="space-y-6">
-        {metricsErrorMessage && (
-          <div className="rounded-xl border border-red-900/60 bg-red-950/40 px-4 py-3 text-sm text-red-200">
-            <p className="font-semibold">Dashboard metrics unavailable</p>
-            <p className="mt-1 text-xs text-red-300/80">
-              {metricsErrorMessage}
-            </p>
-            <p className="mt-1 text-xs text-red-300/60">
-              Showing baseline mock data while SWR retries every 4s. Refresh the
-              page if it persists.
-            </p>
-          </div>
-        )}
+      <div className="space-y-6 min-w-0 [overflow-wrap:anywhere]" style={Object.fromEntries(
+        Object.entries(chrome).map(([key, color]) => ['--dash-' + key, color])) as React.CSSProperties}>
+        <p role="status" className="text-sm text-fg-secondary">
+          {error ? (data ? 'Alert summary refresh failed · Showing last successful data' : 'Dashboard metrics unavailable')
+            : !data ? 'Loading dashboard…' : !metrics ? 'Dashboard metrics unavailable' : isValidating ? 'Refreshing alert summary…' : 'Alert summary updated'}
+          {data && <time dateTime={new Date(data.received).toISOString()}> · {new Date(data.received).toLocaleString()}</time>}
+        </p>
         {order.map((id) => (
           <DraggableWidget
             key={id}

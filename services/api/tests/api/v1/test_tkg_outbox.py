@@ -18,7 +18,7 @@ from app.services.tkg.worker import backfill, deliver, receipt_state, refresh_re
 from app.services.tkg_evaluation.sender import RecordError
 
 MIGRATION = Path(__file__).resolve().parents[3] / "migrations/094_workspace_tkg.sql"
-CORRELATION_SCOPE_MIGRATION = MIGRATION.with_name("104_tkg_correlation_scope.sql")
+CORRELATION_SCOPE_MIGRATION = MIGRATION.with_name("123_tkg_correlation_scope.sql")
 DEMO = UUID("00000000-0000-0000-0000-000000000001")
 CAO = UUID("00000000-0000-4000-8000-000000000002")  # synthetic second workspace
 
@@ -40,6 +40,9 @@ async def store(tmp_path, monkeypatch):
               raw_event jsonb,rule_id text,rule_name text,ocsf_class_uid int,status text,title text);""")
         await conn.execute(MIGRATION.read_text())
         await conn.execute(MIGRATION.with_name("095_tkg_receipt_reconciliation.sql").read_text())
+        # The alert-only fixture omits the independent derived lane from migration 098.
+        await conn.execute("CREATE TABLE tkg_knowledge_deliveries(id uuid PRIMARY KEY)")
+        await conn.execute(MIGRATION.with_name("101_tkg_delivery_diagnostics.sql").read_text())
         monkeypatch.setenv("AISOC_TKG_SECRET_DIR", str(tmp_path))
         monkeypatch.setenv("AISOC_TKG_ORIGIN_FIXTURE", "https://fixture.test")
         owners = []
@@ -93,6 +96,90 @@ async def insert(conn, b, disposition):
         disposition,
     )
     return UUID(row["id"])
+
+
+def reviewed_snapshot(binding):
+    row = payload(binding)
+    row['producer_projection_version'] = 2
+    row['raw_event']['device'] = {'name': 'wrapper-indexer.example'}
+    row['raw_event']['raw_data']['raw_event'].update({
+        'event_time': '2026-10-30T08:30:00Z', '_time': '2026-11-02T10:00:00Z',
+        'host': 'indexer.example', 'observed_host': 'sensor.example',
+        'src_ip': ['192.0.2.10', '2001:0db8::1', 'user:password@192.0.2.12'],
+        'dest_ip': '192.0.2.20', 'dest_nt_host': 'destination.example',
+        'src_endpoint': {'hostname': 'source.example', 'credential': 'unexpected fixture field'},
+        'network_scopes': {'src_ip': 'network-a', 'dest_ip': 'network-b', 'dest_nt_host': 'https://unsafe.example/'},
+    })
+    return row
+
+
+def test_reviewed_projection_preserves_original_roles_and_time():
+    b = Binding(uuid4(), DEMO, 'fixture', uuid4(), uuid4(), 'demo-fixture', 'splunk', 'fixture', uuid4())
+    row = reviewed_snapshot(b)
+    new = json.loads(freeze(row, b))['record']
+    assert new['src_ip'] == ['192.0.2.10', '2001:db8::1']
+    assert new['dst_ip'] == '192.0.2.20'
+    assert (new['host'], new['src_host'], new['dst_host']) == ('sensor.example', 'source.example', 'destination.example')
+    assert new['network_scopes'] == {'src_ip': 'network-a', 'dst_ip': 'network-b'}
+    assert new['event_time'] == '2026-10-30T08:30:00+00:00'
+    assert new['event_time_source'] == 'original_event'
+    assert new['alert_time'] == '2026-11-02T10:00:00+00:00'
+    assert 'credential' not in json.dumps(new) and 'indexer' not in json.dumps(new)
+    row.pop('producer_projection_version')
+    old = json.loads(freeze(row, b))['record']
+    assert 'dst_ip' not in old and old['event_time'] == '2026-11-01T10:00:00+00:00'
+    assert new['alert_row_id'] == old['alert_row_id'] and new['source_event_ids'] == old['source_event_ids']
+
+
+def test_reviewed_projection_uses_attributed_time_fallback_and_alert_field_ips():
+    b = Binding(uuid4(), DEMO, 'fixture', uuid4(), uuid4(), 'demo-fixture', 'splunk', 'fixture', uuid4())
+    row = payload(b) | {'producer_projection_version': 2}
+    row['raw_event']['raw_data']['raw_event'].update({'event_time': '2026-10-30', 'host': 'indexer.example'})
+    # Curated Splunk result columns survive under alert_fields when OCSF drops them
+    # from the vendor original — promote validated IPs so Graph Explorer can search.
+    row['llm_payload']['alert_fields'] = {'src_ip': '192.0.2.16', 'dest_ip': '198.51.100.20', 'dest': 'unknown'}
+    result = json.loads(freeze(row, b))['record']
+    assert result['event_time_source'] == 'reported_event_fallback'
+    assert result['src_ip'] == '192.0.2.16'
+    assert result['dst_ip'] == '198.51.100.20'
+    assert 'host' not in result and 'network_scope' not in result
+    del row['llm_payload']['alert_fields']['dest_ip']
+    without_destination = json.loads(freeze(row, b))['record']
+    assert without_destination['src_ip'] == '192.0.2.16'
+    assert all(field not in without_destination for field in ('dst_ip', 'host', 'network_scope'))
+    row['llm_payload']['event_time'] = 'bad-time'
+    with pytest.raises(RecordError, match='missing_or_invalid_source_time'):
+        freeze(row, b)
+
+
+def test_curated_alert_fields_fill_src_when_original_lacks_observations():
+    b = Binding(uuid4(), DEMO, 'fixture', uuid4(), uuid4(), 'demo-fixture', 'splunk', 'fixture', uuid4())
+    row = payload(b)
+    row['llm_payload']['alert_fields'] = {'src': '78.38.153.140', 'dest_ip': ['192.168.30.183', 'not-an-ip']}
+    result = json.loads(freeze(row, b))['record']
+    assert result['src_ip'] == '78.38.153.140'
+    assert result['dst_ip'] == '192.168.30.183'
+
+
+@pytest.mark.asyncio
+async def test_forward_projection_keeps_existing_and_backfilled_snapshots_on_original_profile(store):
+    conn, (demo, _) = store
+    old = await insert(conn, demo, 'closed')
+    migration = MIGRATION.with_name('100_tkg_source_observation_projection.sql')
+    await conn.execute(migration.read_text())
+    current = await insert(conn, demo, 'closed')
+    await conn.execute(MIGRATION.with_name('103_tkg_projection_roles.sql').read_text())
+    role_aware = await insert(conn, demo, 'closed')
+    await conn.execute('UPDATE workspace_tkg_bindings SET auto_ingest=false WHERE id=$1', demo.id)
+    historical = await insert(conn, demo, 'closed')
+    await backfill(conn, Namespace(workspace=demo.tenant_id, connector=demo.connector_id, after=None,
+                                   batch=100, rate=100000, apply=True))
+    items = await conn.fetch("SELECT alert_row_id,snapshot->>'producer_projection_version' AS version FROM tkg_alert_deliveries")
+    assert {row['alert_row_id']: row['version'] for row in items} == {old: None, historical: None, current: '2', role_aware: '3'}
+    await conn.execute("UPDATE tkg_alert_deliveries SET snapshot=NULL WHERE alert_row_id=$1", role_aware)
+    assert await conn.fetchval(
+        "SELECT producer_projection_version FROM tkg_alert_deliveries WHERE alert_row_id=$1", role_aware,
+    ) == 3
 
 
 @pytest.mark.asyncio
@@ -771,3 +858,34 @@ async def test_reconciler_fairly_recovers_pending_receipts_without_ingest(store)
         await reconcile_batch(pool, http, settings)
     assert len(observed) == 3 and len(set(observed)) == 2
     assert await conn.fetchval("SELECT count(*) FROM tkg_alert_deliveries WHERE state='bound'") == 2
+
+
+def test_v3_curated_host_roles_preserve_legacy_frozen_semantics():
+    from app.services.tkg.projection import curated_alert_field_observations
+    payload = {"alert_fields": {"observed_host": "sensor.example", "risk_object": "asset.example",
+                                "src_host": "client.example", "host": "indexer.example"}}
+    assert curated_alert_field_observations(payload) == {"dst_host": "sensor.example"}
+    assert curated_alert_field_observations(payload, role_aware=True) == {
+        "host": "sensor.example", "src_host": "client.example",
+    }
+    payload["alert_fields"]["dest_nt_host"] = "server.example"
+    assert curated_alert_field_observations(payload, role_aware=True)["dst_host"] == "server.example"
+
+def test_role_aware_frozen_projection_remains_valid_on_tkg(monkeypatch):
+    adjacent = os.getenv("TKG_TEST_CHECKOUT")
+    if not adjacent:
+        pytest.skip("requires coordinated TKG checkout")
+    monkeypatch.syspath_prepend(adjacent)
+    from soorin.ops.http_adapter import normalize
+
+    binding = Binding(uuid4(), DEMO, "fixture", uuid4(), uuid4(), "demo-fixture", "splunk", "fixture", uuid4())
+    snapshot = payload(binding) | {"producer_projection_version": 3}
+    snapshot["llm_payload"]["alert_fields"] = {"observed_host": "sensor.example", "risk_object": "asset.example",
+                                               "dest_nt_host": "server.example"}
+    wire = json.loads(freeze(snapshot, binding))
+    assert wire["record"]["host"] == "sensor.example"
+    assert wire["record"]["dst_host"] == "server.example"
+    event = normalize({**wire, "tenant_id": binding.tkg_tenant,
+                       "source_system": binding.source_system, "source_instance": binding.source_instance})["canonical_event"]
+    assert event["source_record_id"] == snapshot["id"]
+    assert event["content_checksum_version"] == "soorin.source-content.sha256.v3"

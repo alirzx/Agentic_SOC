@@ -254,6 +254,8 @@ def build_state(
         # Rule/title text: the dedup signature and provenance read it directly
         # (``alert_summary`` may have the fusion narrative appended).
         "title": alert.get("title"),
+        "rule_id": alert.get("rule_id"),
+        "rule_name": alert.get("rule_name"),
         "severity": alert.get("severity"),
         "src_ip": alert.get("src_ip"),
         "dst_ip": alert.get("dst_ip"),
@@ -289,6 +291,10 @@ def build_state(
         raw_alert=raw_alert,
         status=AgentStatus.PENDING,
     )
+
+
+class CanonicalTriagePending(RuntimeError):
+    """The durable admission or run lock is temporarily unavailable."""
 
 
 class FusedAlertTriageWorker:
@@ -387,6 +393,8 @@ class FusedAlertTriageWorker:
             try:
                 await self.triage(message)
                 return True
+            except CanonicalTriagePending:
+                raise
             except ledger_module.LedgerPersistError as exc:
                 stage = "persist"
                 last_error = type(exc).__name__
@@ -487,6 +495,36 @@ class FusedAlertTriageWorker:
         logger.info("auto_triage_worker.stopped", metrics=dict(_METRICS))
 
     async def triage(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(message, dict) or message.get("canonical_content_version") != "splunk-content-v1":
+            return await self._triage(message)
+        alert_id = uuid.UUID(str(message["alert_row_id"]))
+        tenant_id = uuid.UUID(str(message["tenant_id"]))
+        run_id = uuid.uuid5(_NAMESPACE, f"{alert_id}:{WORKFLOW_VERSION}")
+        from app.coordinator.intents import Policy
+
+        coordinated = Policy().effective(tenant_id).coordinator_enabled
+        pool = await ledger_module.coordinator_pool() if coordinated else await ledger_module.get_pool()
+        if pool is None:
+            raise CanonicalTriagePending("canonical_triage_database_unavailable")
+        owner = uuid.uuid4()
+        try:
+            async with pool.acquire(timeout=10) as conn, conn.transaction():
+                completed = await ledger_module.lock_canonical_triage(conn, tenant_id, alert_id, run_id)
+                if completed:
+                    return {"skipped": True, "reason": "canonical_verdict_already_persisted", "response_dispatched": False}
+                await ledger_module.claim_triage(conn, tenant_id, alert_id, owner)
+        except (TimeoutError, ledger_module.LedgerPersistError) as exc:
+            raise CanonicalTriagePending("canonical_triage_lock_unavailable") from exc
+
+        # No connection is checked out during provider work. If cancelled,
+        # leave the lease intact until expiry. Provider completion is unknown.
+        token = ledger_module.triage_owner.set(owner)
+        try:
+            return await self._triage(message)
+        finally:
+            ledger_module.triage_owner.reset(token)
+
+    async def _triage(self, message: dict[str, Any]) -> dict[str, Any] | None:
         """Auto-triage one fused alert. Read-only (copilot): never dispatches a
         response. Returns a verdict summary dict, or None if unprocessable."""
         # Layer-1: Fusion already absorbed this source event — skip LLM/triage
@@ -613,6 +651,7 @@ class FusedAlertTriageWorker:
         cost_usd = 0.0
         tokens = 0
         reused_verdict = False
+        model_version = None
         if decision.decision is Decision.DEDUPLICATED and decision.cached_verdict:
             _METRICS["deduplicated"] += 1
             verdict = decision.cached_verdict.get("verdict")
@@ -642,6 +681,9 @@ class FusedAlertTriageWorker:
                     _METRICS["deterministic"] += 1
                 cost_usd = tracker.total_cost_usd
                 tokens = tracker.total_tokens
+                models = tracker.summary()["models"]
+                if tier == "llm" and len(models) == 1:
+                    model_version = models[0]
             verdict = state.verdict
             confidence = state.confidence
             # Never complete with a null/empty verdict (issue #571): if both the
@@ -677,15 +719,20 @@ class FusedAlertTriageWorker:
         # Phase 2 — unified provisional risk (does not authorize Case/response).
         self._attach_unified_risk(state, message=message, confidence=float(confidence or 0.0))
 
+        from app.coordinator.intents import Policy
+
+        coordinated = tenant_resolution_error is None and Policy().effective(state.tenant_id).coordinator_enabled
         _METRICS["triaged"] += 1
         await self._record(
             state,
+            coordinate=coordinated and _escalation_enabled() and tenant_resolution_error is None,
             tier=tier,
             verdict=verdict,
             confidence=confidence,
             tokens=tokens,
             cost_usd=cost_usd,
             signature=fingerprint,
+            model_version=model_version,
         )
 
         # Wave 1 — write the durable outcome back as a per-signature prior so
@@ -732,7 +779,8 @@ class FusedAlertTriageWorker:
                 else:
                     await self._set_funnel_stage(state, INVESTIGATING)
                     if tenant_resolution_error is None:
-                        await self._maybe_escalate(state)
+                        if not coordinated:
+                            await self._maybe_escalate(state)
                     else:
                         logger.warning(
                             "auto_triage_worker.escalation_skipped",
@@ -840,7 +888,8 @@ class FusedAlertTriageWorker:
         except (ValueError, TypeError):
             return
         try:
-            async with pool.acquire() as conn:
+            async with pool.acquire() as conn, conn.transaction():
+                await ledger_module._set_rls_context(conn, state.tenant_id)
                 await conn.execute(
                     """
                     UPDATE alerts
@@ -1053,10 +1102,12 @@ class FusedAlertTriageWorker:
         *,
         tier: str,
         verdict: Any,
+        coordinate: bool = False,
         confidence: float,
         tokens: int = 0,
         cost_usd: float = 0.0,
         signature: str | None = None,
+        model_version: str | None = None,
     ) -> None:
         """Durably persist the triage outcome (issue #571).
 
@@ -1077,7 +1128,8 @@ class FusedAlertTriageWorker:
             }
             for a in state.proposed_actions
         ]
-        await ledger_module.persist_auto_triage(
+        persisted = await ledger_module.persist_auto_triage(
+            coordinate=coordinate,
             run_id=state.run_id,
             alert_id=(state.raw_alert or {}).get("id"),
             tenant_ref=str(state.tenant_id),
@@ -1093,7 +1145,11 @@ class FusedAlertTriageWorker:
             iterations=state.iteration_count,
             tokens=tokens,
             cost_usd=cost_usd,
+            model_version=model_version,
         )
+
+        if (coordinate or ledger_module.triage_owner.get() is not None) and not persisted:
+            raise CanonicalTriagePending("canonical_verdict_not_persisted")
 
         # === Phase 2: Create Runbook Task for needs_review ===
         if str(verdict).strip().lower() == "needs_review":

@@ -4,11 +4,11 @@ from pathlib import Path
 MIGRATION = (
     Path(__file__).resolve().parents[1]
     / "migrations"
-    / "101_correlation_evidence_and_search_windows.sql"
+    / "120_correlation_evidence_and_search_windows.sql"
 )
 
 
-def test_migration_101_has_retry_and_search_window_contract():
+def test_migration_120_has_retry_and_search_window_contract():
     sql = MIGRATION.read_text(encoding="utf-8")
 
     assert "correlation_decision_reason TEXT" in sql

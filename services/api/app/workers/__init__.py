@@ -19,6 +19,8 @@ Workers currently shipped:
 * :mod:`rule_evaluator` — evaluates ``alert.created`` automation rules for
   every new alert, including the ones fusion writes straight to Postgres
   (migration 073 marker column).
+* :mod:`case_auto_close` — ages idle open cases past N days into ``closed``
+  with a system comment (opt-in via ``AISOC_CASE_AUTO_CLOSE_ENABLED``).
 """
 
 from __future__ import annotations

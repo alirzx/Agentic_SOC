@@ -27,33 +27,41 @@ import { Skeleton } from '@/components/ui/Skeleton';
 
 const SUGGESTED_PROMPTS: Array<{ label: string; prompt: string }> = [
   {
+    label: 'Daily SOC brief',
+    prompt:
+      'Draft today’s daily SOC brief from live metrics: critical/high alerts, open cases, notable incidents, and recommended next actions.',
+  },
+  {
+    label: 'Weekly exec digest',
+    prompt:
+      'Prepare this week’s executive security digest with headline, key metrics, MITRE trends, automation outcomes, and board recommendations. Point me to the PDF export.',
+  },
+  {
+    label: 'Monthly SOC report',
+    prompt:
+      'یک ریپورت از کارکرد SOC ماه گذشته بده: شاخص‌ها، قیف agentic، رخدادهای مهم، MITRE و پیشنهادهای مدیریتی.',
+  },
+  {
+    label: 'Management report',
+    prompt:
+      'Write a management-ready security status report for leadership covering the last 7 days: risk posture, MTTR/MTTD, top tactics, and decisions needed.',
+  },
+  {
     label: 'Top critical alerts',
-    prompt: 'Summarize the top 5 critical alerts in the last 24 hours.',
+    prompt: 'Summarize the top critical alerts in the last 24 hours and what to do first.',
   },
   {
     label: 'Investigate an entity',
     prompt:
       'Investigate host WIN-FIN-DB01: show recent alerts, related users, and ATT&CK techniques observed.',
   },
-  {
-    label: 'Explain an ATT&CK technique',
-    prompt: 'Explain MITRE ATT&CK T1078 (Valid Accounts) and how we detect it.',
-  },
-  {
-    label: 'Tune a noisy rule',
-    prompt:
-      'Show me the noisiest detection rules this week and recommend exceptions to reduce false positives.',
-  },
-  {
-    label: 'MTTR by severity',
-    prompt: 'What is our MTTR by severity over the last 30 days, and what is trending?',
-  },
-  {
-    label: 'Threat intel match',
-    prompt:
-      'Has any indicator from the latest threat intel feed matched our telemetry in the last 7 days?',
-  },
 ];
+
+function looksRtl(text: string): boolean {
+  return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(
+    text,
+  );
+}
 
 // ─── Demo fallback reply ─────────────────────────────────────────────────────
 
@@ -382,7 +390,15 @@ export function CopilotView() {
         context: { page: 'copilot' },
       });
       setConversationId(res.conversationId);
-      setMessages((prev) => [...prev, res.reply]);
+      const reply = res.reply as CopilotMessage & { timestamp?: string };
+      setMessages((prev) => [
+        ...prev,
+        {
+          ...reply,
+          createdAt: reply.createdAt || reply.timestamp || new Date().toISOString(),
+        },
+      ]);
+      void conversationsState.mutate();
     } catch (err) {
       // Backend not reachable / not implemented yet — fall back to a demo
       // reply so the dock still feels alive in local dev.
@@ -405,6 +421,33 @@ export function CopilotView() {
     setMessages([]);
     setConversationId(undefined);
     setError(null);
+  };
+
+  const openConversation = async (id: string) => {
+    if (!id || sending) return;
+    setConversationId(id);
+    setError(null);
+    setSending(true);
+    try {
+      const detail = await copilotApi.getConversation(id);
+      const loaded: CopilotMessage[] = (detail.messages ?? []).map((m) => {
+        const raw = m as CopilotMessage & { timestamp?: string };
+        return {
+          id: raw.id,
+          role: raw.role,
+          content: raw.content,
+          createdAt: raw.createdAt || raw.timestamp || new Date().toISOString(),
+          citations: raw.citations,
+          suggestions: raw.suggestions,
+        };
+      });
+      setMessages(loaded);
+    } catch (err) {
+      setError(err);
+      setMessages([]);
+    } finally {
+      setSending(false);
+    }
   };
 
   const empty = messages.length === 0;
@@ -463,7 +506,7 @@ export function CopilotView() {
                         ? 'bg-slate-800 text-white'
                         : 'text-slate-300 hover:bg-slate-800/60',
                     )}
-                    onClick={() => setConversationId(c.id)}
+                    onClick={() => void openConversation(c.id)}
                     title={c.title}
                   >
                     {c.title}
@@ -548,8 +591,10 @@ export function CopilotView() {
                       </div>
                     )}
                     <div
+                      dir={looksRtl(m.content) ? 'rtl' : 'ltr'}
                       className={clsx(
                         'max-w-[85%] rounded-2xl px-4 py-3 shadow-sm',
+                        looksRtl(m.content) ? 'text-right' : 'text-left',
                         m.role === 'user'
                           ? 'bg-emerald-500/15 text-white ring-1 ring-emerald-500/30'
                           : 'bg-slate-800/70 text-slate-100 ring-1 ring-slate-700/60',
@@ -623,8 +668,12 @@ export function CopilotView() {
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={onKeyDown}
               rows={1}
+              dir={looksRtl(input) ? 'rtl' : 'ltr'}
               placeholder="Ask anything — try 'investigate WIN-FIN-DB01'…"
-              className="flex-1 resize-none bg-transparent px-2 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none"
+              className={clsx(
+                'flex-1 resize-none bg-transparent px-2 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none',
+                looksRtl(input) ? 'text-right' : 'text-left',
+              )}
             />
             <button
               onClick={() => void send(input)}

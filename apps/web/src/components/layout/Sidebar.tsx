@@ -87,6 +87,11 @@ const navSections: NavSection[] = [
         icon: navIcon(Funnel),
       },
       {
+        label: "Workflow SOC",
+        href: "/workflow-soc",
+        icon: navIcon(Workflow),
+      },
+      {
         label: "Cases",
         href: "/cases",
         icon: navIcon(BriefcaseBusiness),
@@ -112,10 +117,15 @@ const navSections: NavSection[] = [
         icon: navIcon(Radar),
       },
       {
-        label: "Attack Graph",
-        href: "/graph",
+        label: "Graph Explorer",
+        href: "/graph-explorer",
         icon: navIcon(Waypoints),
       },
+      // {
+      //   label: "Attack Graph",
+      //   href: "/graph",
+      //   icon: navIcon(Waypoints),
+      // },
       {
         label: "AI Copilot",
         href: "/copilot",
@@ -126,11 +136,6 @@ const navSections: NavSection[] = [
   {
     title: "Automation",
     items: [
-      {
-        label: "Workflow SOC",
-        href: "/workflow-soc",
-        icon: navIcon(Workflow),
-      },
       {
         label: "Playbooks",
         href: "/playbooks",

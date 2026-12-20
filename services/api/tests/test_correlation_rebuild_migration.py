@@ -1,16 +1,16 @@
 from pathlib import Path
 
 
-MIGRATION_112 = (
+MIGRATION_128 = (
     Path(__file__).resolve().parents[1]
     / "migrations"
-    / "112_tenant_correlation_rebuild.sql"
+    / "128_tenant_correlation_rebuild.sql"
 )
 
 
-def test_migration_112_creates_reset_and_rebuild_contract():
-    sql112 = MIGRATION_112.read_text(encoding="utf-8")
-    sql = sql112
+def test_migration_128_creates_reset_and_rebuild_contract():
+    sql128 = MIGRATION_128.read_text(encoding="utf-8")
+    sql = sql128
 
     assert "CREATE TABLE IF NOT EXISTS correlation_rebuild_jobs" in sql
     assert "CREATE TABLE IF NOT EXISTS correlation_rebuild_items" in sql
