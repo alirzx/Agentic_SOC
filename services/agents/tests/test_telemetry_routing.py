@@ -1,13 +1,12 @@
 """Included routers must remain accessible with the locked instrumentation stack."""
 
-from fastapi import APIRouter, FastAPI
 import pytest
+from app.core import telemetry
+from fastapi import APIRouter, FastAPI
 from httpx import ASGITransport, AsyncClient
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-
-from app.core import telemetry
 
 
 @pytest.mark.asyncio

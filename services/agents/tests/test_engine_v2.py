@@ -91,3 +91,48 @@ async def test_protected_turn(privacy_enabled, monkeypatch):
         with pytest.raises(ExecutionError, match="expired"):
             await safe_ainvoke(model, messages)
     assert len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("ROUTES", "{canary"),
+        ("ROLES", '{"planner":"summary"}'),
+        ("TIMEOUT_SECONDS", "nan"),
+        ("HERMES_ENABLED", "true"),
+        ("STREAMING", "1"),
+        ("RETENTION_SECONDS", "1"),
+        ("REASONING", "high"),
+    ],
+)
+def test_startup_rejects_bad_config(monkeypatch, name, value):
+    from app.runtime.engine.settings import startup_check
+
+    monkeypatch.setenv("AISOC_RUNTIME_" + name, value)
+    with pytest.raises(RuntimeError, match="invalid or unreadable") as error:
+        startup_check()
+    assert "canary" not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_attempt_deadline_and_audit(monkeypatch, caplog):
+    import json
+
+    from app.runtime.engine.dispatch import FIXTURE, ExecutionError, evaluation
+
+    caplog.set_level("INFO", "soc.execution")
+    monkeypatch.setenv("AISOC_RUNTIME_TIMEOUT_SECONDS", "2")
+
+    async def provider(req):
+        assert req.timeout_ms == 2000
+        raise ExecutionError("sensitive-canary")
+
+    messages = [{"role": role, "content": "private-canary"} for role in ("system", "system", "user")]
+    async with evaluation(FIXTURE, FIXTURE, native=provider) as run:
+        with pytest.raises(ExecutionError):
+            await run.execute(FIXTURE, "summary", messages, Options(max_tokens=32), timeout=10)
+        assert run.uncertain
+    records = [json.loads(r.getMessage()) for r in caplog.records if r.name == "soc.execution"]
+    assert [r["status"] for r in records] == ["started", "unknown"]
+    assert records[-1]["error"] == "unknown" and records[-1]["usage"] is None
+    assert "canary" not in json.dumps(records)

@@ -347,6 +347,7 @@ async def test_bound_before_verdict_and_protected_execution(fixture, monkeypatch
     policy = Policy(coordinator_enabled=True, knowledge_gate_enabled=True)
     for k in ("AISOC_LLM_PRIVACY_ENABLED", "AISOC_LLM_PRIVACY_REQUIRED", "AISOC_TKG_RECON_ENABLED"):
         monkeypatch.setenv(k, "1")
+    monkeypatch.setenv("AISOC_PRIVACY_BACKEND", "local")  # Per-test synthetic key and random tenants
     monkeypatch.setenv("AISOC_PRIVACY_TOKEN_KEY", "z" * 40)
     binding, kb, source, connector, receipt, root = [uuid4() for _ in range(6)]
     await pool.execute("INSERT INTO connectors(id,tenant_id,name,connector_type) VALUES($1,$2,'fixture','splunk')", connector, tenant)

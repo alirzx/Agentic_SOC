@@ -408,7 +408,7 @@ class TestLLMPrivacyAndRole:
 
         monkeypatch.setattr("app.llm.factory.make_chat_model", _make)
         assert nl_drafter._llm_factory() is sentinel
-        assert captured == {"role": "nl", "kwargs": {}}
+        assert captured == {"role": "nl", "kwargs": {"workload": "nl"}}
 
     def test_privacy_on_with_tenant_uses_protected_llm_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from app.privacy.context import current_privacy_gateway
