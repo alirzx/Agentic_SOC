@@ -14,6 +14,8 @@ from app.integrations.tkg.tools import Limits, case_grant, grant
 from app.investigator import InvestigatorOrchestrator, ledger
 from app.investigator.state import InvestigatorState, StepKind
 from app.privacy.context import async_privacy_context, privacy_enabled, privacy_required
+from app.runtime.engine.dispatch import ExecutionError
+from app.runtime.engine.dispatch import current as current_execution
 
 from . import queue
 from .intents import Denied, Policy, digest, partial_history
@@ -184,6 +186,11 @@ async def execute(pool, row, coverage, policy, title, raw):
     attempt = cache.presentation_attempt.set((str(row["id"]), row["generation"]))
     try:
         result = await investigate(row, title, raw, coverage)
+        # An agent may catch a transport failure and return a fallback. An
+        # uncertain admitted attempt cannot authorize durable publication.
+        execution = current_execution()
+        if execution is not None and execution.uncertain:
+            raise ExecutionError("unknown_completion")
     finally:
         cache.presentation_attempt.reset(attempt)
         cache.durable_attempt.reset(sink)
@@ -281,6 +288,10 @@ async def process(pool, row, policy):
         await queue.release(pool, row, "failed", "unauthorized", "authority_revoked", policy)
     except Exception as exc:
         log.warning("intent.processing_failed", error_type=type(exc).__name__)
+        execution = current_execution()
+        if execution is not None and execution.uncertain:
+            await queue.release(pool, row, "failed", knowledge, "unknown_completion", policy)
+            return
         retry = row["failures"] + 1 < policy.attempt_limit and row["attempts"] < policy.attempt_limit and not isinstance(exc, TimeoutError)
         await queue.release(pool, row, "retry_pending" if retry else "failed", knowledge, "analysis_unacknowledged", policy)
 

@@ -791,3 +791,34 @@ async def test_paused_workspace_can_drain_without_accepting_new_intents(fixture,
     assert await verdict(fixture, run_id=uuid4())
     assert await pool.fetchval("SELECT count(*) FROM investigation_intents WHERE tenant_id=$1", tenant) == 1
     assert await queue.claim(pool, Policy())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_uncertain_execution_is_terminal(fixture, monkeypatch, fallback):
+    from app.runtime.engine import dispatch
+
+    pool, tenant, _, _ = fixture
+    policy = Policy()
+    await verdict(fixture)
+    control = SimpleNamespace(uncertain=False)
+    token = dispatch.current.set(control)
+
+    async def interrupted(row, *args):
+        control.uncertain = True
+        if fallback:
+            return await result(row)
+        raise dispatch.ExecutionError("unavailable")
+
+    monkeypatch.setattr(runtime, "investigate", interrupted)
+    try:
+        row = await queue.claim(pool, policy, tenant)
+        await runtime.process(pool, row, policy)
+        await runtime.process(pool, await queue.claim(pool, policy, tenant, executor=True), policy)
+        assert await pool.fetchval(
+            "SELECT execution='failed' AND reason='unknown_completion' AND owner IS NULL FROM investigation_intents WHERE id=$1", row["id"]
+        )
+        assert not await pool.fetchval("SELECT 1 FROM investigation_artifacts WHERE run_id=$1", row["id"])
+        assert not await queue.claim(pool, policy, tenant)
+    finally:
+        dispatch.current.reset(token)
