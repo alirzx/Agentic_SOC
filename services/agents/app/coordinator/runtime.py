@@ -188,7 +188,7 @@ async def execute(pool, row, coverage, policy, title, raw):
         result = await investigate(row, title, raw, coverage)
         # An agent may catch a transport failure and return a fallback. An
         # uncertain admitted attempt cannot authorize durable publication.
-        execution = current_execution()
+        execution = current_execution.get()
         if execution is not None and execution.uncertain:
             raise ExecutionError("unknown_completion")
     finally:
@@ -288,7 +288,7 @@ async def process(pool, row, policy):
         await queue.release(pool, row, "failed", "unauthorized", "authority_revoked", policy)
     except Exception as exc:
         log.warning("intent.processing_failed", error_type=type(exc).__name__)
-        execution = current_execution()
+        execution = current_execution.get()
         if execution is not None and execution.uncertain:
             await queue.release(pool, row, "failed", knowledge, "unknown_completion", policy)
             return
