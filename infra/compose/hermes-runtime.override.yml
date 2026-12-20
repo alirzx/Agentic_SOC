@@ -1,4 +1,5 @@
-# Layer over hermes-evaluation.override.yml. No live routing or test-mode override.
+# Requires hermes-evaluation.override.yml or the disposable acceptance base.
+# Review the rendered configuration with scripts/hermes_acceptance/verify_compose.py.
 x-protected-runtime: &protected-runtime
   AISOC_RUNTIME_URL: http://agent-engine:8097
   AISOC_RUNTIME_KEY_FILE: /run/secrets/engine_key
@@ -29,7 +30,8 @@ services:
     secrets: [engine_key]
     environment: *protected-runtime
   agent-engine:
-    image: soc-hermes-engine:0.2.0
+    image: ${SOC_ENGINE_IMAGE:-soc-hermes-engine:0.2.0}
+    pull_policy: never
     environment:
       SOC_ENGINE_CONCURRENCY: "${SOC_ENGINE_CONCURRENCY:-1}"
     tmpfs:

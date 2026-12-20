@@ -1,0 +1,89 @@
+# Only with hermes-runtime.override.yml, a fresh project and the disposable credentials.
+x-consumer: &consumer
+  pull_policy: never
+  env_file: ["${A03_DIR:?}/soc.env"]
+  networks: [application, engine_eval]
+  secrets: [engine_key]
+  read_only: true
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=96m,mode=1777"]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  init: true
+services:
+  agent-engine:
+    extends:
+      file: hermes-evaluation.override.yml
+      service: agent-engine
+    command: ["python", "-B", "-m", "soc_engine.server"]
+    healthcheck:
+      test: ["CMD", "python", "-B", "-m", "soc_engine.ready"]
+      interval: 3s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+  db:
+    image: pgvector/pgvector:pg16
+    pull_policy: never
+    env_file: ["${A03_DIR:?}/db.env"]
+    environment: {POSTGRES_USER: soc, POSTGRES_DB: soc}
+    networks: [application]
+    tmpfs: ["/var/lib/postgresql/data:size=350m"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "soc", "-d", "soc"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+  redis:
+    image: public.ecr.aws/docker/library/redis:7-alpine
+    pull_policy: never
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb"]
+    tmpfs: ["/data:size=32m"]
+    networks: [application]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 8
+  gateway:
+    image: ${A03_GATEWAY:?}
+    pull_policy: never
+    env_file: ["${A03_DIR:?}/gateway.env"]
+    environment:
+      DLP_STORE_BACKEND: redis
+      DLP_REDIS_URL: redis://redis:6379/3
+    networks: [application]
+    command: ["python", "-m", "uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8484", "--no-access-log"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8484/ready',timeout=2)"]
+      interval: 3s
+      timeout: 4s
+      retries: 8
+  agents:
+    <<: *consumer
+    image: ${A03_AGENTS:?}
+    environment:
+      AISOC_SKIP_EMBEDDINGS: "1"
+    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8084", "--no-access-log"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8084/readyz',timeout=2)"]
+      interval: 4s
+      timeout: 4s
+      retries: 10
+  api:
+    <<: *consumer
+    image: ${A03_API:?}
+    environment:
+      AGENTS_SERVICE_URL: http://agents:8084
+      AISOC_DISABLE_KAFKA: "true"
+    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/readyz',timeout=2)"]
+      interval: 4s
+      timeout: 4s
+      retries: 10
+networks:
+  application: {internal: true}
+  engine_eval: {internal: true}
+secrets:
+  engine_key:
+    file: ${A03_DIR:?}/engine
