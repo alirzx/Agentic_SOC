@@ -1,3 +1,5 @@
+[A03 checkpoint](A03.md) · [Local acceptance and image register](A03-acceptance.md)
+
 [A02 checkpoint](A02.md) · [Invocation matrix](A02-invocations.md) · [Acceptance and build](A02-acceptance.md)
 
 # A01 decision · 2026-12-20

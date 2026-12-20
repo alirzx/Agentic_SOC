@@ -137,9 +137,9 @@ flowchart LR
   Budget --> Provider --> Decode[DLP decode] --> Result[Local validated output]
 ```
 
-### Unified execution runtime (A02 candidate)
+### Unified execution runtime (A03 candidate)
 
-The Hermes integration on this feature branch is a **synthetic qualification candidate**, not the deployed production runtime. Native execution remains the operational default.
+Native execution remains the operational default. Hermes is restricted to explicit, isolated synthetic evaluation.
 
 ```mermaid
 flowchart LR
@@ -155,11 +155,11 @@ flowchart LR
   Restore --> Validate[Domain validation and ledger]
 ```
 
-SOC retains workflow orchestration, prompt ownership, authorization, budgets, evidence and durable state. The existing Recon harness and TKG interfaces remain SOC-owned; Hermes is not a knowledge authority. The V2 evaluation path dispatches one protected model attempt at a time. Native streaming is retained.
+SOC owns workflow orchestration, prompts, authorization, budgets, evidence and durable state. The Recon and Registry Investigation loops stay in SOC. Hermes executes one protected V2 attempt at a time. Streaming stays native.
 
-A02 reports 583 passing tests across separate synthetic and regression suites. The tests cover representative agent workflows, bilingual reports, Recon planner and assessment, and runtime lifecycle checks. They do not establish live TKG retrieval, live provider quality, production streaming or real remote DLP acceptance. The independent Python 3.14 image has not yet been built or scanned.
+A03 recorded **835 passing tests** across separate suites. Six disposable services exercised the local privacy gateway, signed Copilot proxy, PostgreSQL recovery and engine restart with synthetic inputs. The sealed Python 3.14 image, security scans, live providers, live TKG and browser acceptance remain open. Merge and production activation are on hold.
 
-Runtime settings are documented in [the A02 checkpoint](docs/engineering/hermes-integration-v1/A02.md) and [the acceptance guide](docs/engineering/hermes-integration-v1/A02-acceptance.md). See the [invocation coverage matrix](docs/engineering/hermes-integration-v1/A02-invocations.md) for individual paths and remaining limitations. The optional runtime Compose overlay does not activate operational Hermes routing.
+See the [A03 checkpoint](docs/engineering/hermes-integration-v1/A03.md), [acceptance commands and image register](docs/engineering/hermes-integration-v1/A03-acceptance.md) and [invocation inventory](docs/engineering/hermes-integration-v1/A02-invocations.md).
 
 ### Delivery lifecycle
 
