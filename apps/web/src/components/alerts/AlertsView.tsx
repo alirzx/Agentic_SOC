@@ -969,6 +969,46 @@ export function AlertsView() {
     },
   ];
 
+  const overviewCards: {
+    label: string;
+    value: number | undefined;
+    color?: string;
+    tooltip: string;
+    filter: AlertFilters;
+  }[] = [
+    {
+      label: 'Total',
+      value: summary?.total_visible,
+      tooltip:
+        'Every alert for your tenant, excluding hidden duplicate copies. It does not change with the filters below. Click to list them all.',
+      filter: { duplicates: 'hide' },
+    },
+    {
+      label: 'Critical',
+      value: summary?.critical_total,
+      color: SEVERITY_CONFIG.critical.hex,
+      tooltip:
+        'All Critical-severity alerts for your tenant, any status, excluding hidden duplicates. Click to list them.',
+      filter: { severities: ['critical'], duplicates: 'hide' },
+    },
+    {
+      label: 'High',
+      value: summary?.high_total,
+      color: SEVERITY_CONFIG.high.hex,
+      tooltip:
+        'All High-severity alerts for your tenant, any status, excluding hidden duplicates. Click to list them.',
+      filter: { severities: ['high'], duplicates: 'hide' },
+    },
+    {
+      label: 'Unresolved',
+      value: summary?.unresolved,
+      color: '#7B5EE6',
+      tooltip:
+        'All alerts for your tenant still New or In progress, in a case or not, excluding hidden duplicates. Click to list them.',
+      filter: { statuses: ['new', 'in_progress'], duplicates: 'hide' },
+    },
+  ];
+
   const hasActiveFilter = filtersSignature(filters) !== '{}';
   const hideChips = Boolean(filters.group) || Boolean(activeView && viewIsApplied);
 
@@ -1080,6 +1120,35 @@ export function AlertsView() {
         <EntityRiskQueue />
       ) : (
         <div className="space-y-4">
+          <div
+            className="grid grid-cols-2 gap-3 lg:grid-cols-4"
+            aria-label="Tenant-wide alert totals"
+          >
+            {overviewCards.map((item) => (
+              <HoverTooltip
+                key={item.label}
+                text={item.tooltip}
+                className="block"
+                width="w-64"
+                align="left"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleApplyUserFilters(item.filter)}
+                  className="h-full w-full rounded-xl border border-surface-border bg-surface-card px-5 py-4 text-left transition-colors hover:border-teal-20/60"
+                >
+                  <p className="text-[13px] text-fg-secondary">{item.label}</p>
+                  <p
+                    className="mt-2 text-[26px] leading-none font-gilroy-semibold tabular-nums text-fg-primary"
+                    style={item.color ? { color: item.color } : undefined}
+                  >
+                    {item.value === undefined ? '—' : item.value.toLocaleString('en-US')}
+                  </p>
+                </button>
+              </HoverTooltip>
+            ))}
+          </div>
+
           <AlertsViewsBar
             activeViewId={viewIsApplied ? activeViewId : null}
             counts={viewCounts?.views}

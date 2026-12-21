@@ -1279,6 +1279,15 @@ async def build_view_counts(
     visible_q = query_from_filters(
         tenant_id, {"duplicates": "hide"}, user_id
     )
+    critical_q = query_from_filters(
+        tenant_id, {"severities": ["critical"], "duplicates": "hide"}, user_id
+    )
+    high_q = query_from_filters(
+        tenant_id, {"severities": ["high"], "duplicates": "hide"}, user_id
+    )
+    unresolved_q = query_from_filters(
+        tenant_id, {"statuses": ["new", "in_progress"], "duplicates": "hide"}, user_id
+    )
 
     cards = {
         "needs_attention": views.get("needs_attention", 0),
@@ -1292,6 +1301,9 @@ async def build_view_counts(
         "closed_by_ai": views.get("closed_by_ai", 0),
         "duplicates_hidden": views.get("duplicates", 0),
         "total_visible": await _count(db, build_alert_filters(visible_q)),
+        "critical_total": await _count(db, build_alert_filters(critical_q)),
+        "high_total": await _count(db, build_alert_filters(high_q)),
+        "unresolved": await _count(db, build_alert_filters(unresolved_q)),
     }
     return {"views": views, "cards": cards, "summary": summary}
 
