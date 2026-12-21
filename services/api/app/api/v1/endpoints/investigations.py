@@ -834,7 +834,7 @@ async def get_timeline(
 
     return TimelineResponse(
         run_id=run.id,
-        case_id=run.case_id,
+        case_id=str(run.case_id),
         status=run.status,
         total_duration_ms=total_ms,
         attempt_count=attempt_count,
