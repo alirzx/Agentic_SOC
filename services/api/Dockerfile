@@ -10,7 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Debian signed Release metadata remains validated by APT; do not use trusted=yes.
 # The official Debian mirror directory lists regional alternatives. Check GET
 # reachability from the Docker host before building.
-ARG APT_DEBIAN_MIRROR=https://archive.debian.petiak.ir/debian
+ARG APT_DEBIAN_MIRROR=https://mirror.dogado.de/debian
 ARG APT_SECURITY_MIRROR=https://mirror.dogado.de/debian-security
 RUN set -eux; \
     case "$APT_DEBIAN_MIRROR:$APT_SECURITY_MIRROR" in \

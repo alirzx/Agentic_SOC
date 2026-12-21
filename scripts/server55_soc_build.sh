@@ -124,17 +124,23 @@ preflight() {
 # APT still verifies Debian's GPG signatures inside the Docker image.
 apt_probe() {
   command -v curl >/dev/null || { echo 'FAIL: curl required for apt-probe' >&2; return 1; }
-  local archive="${APT_DEBIAN_MIRROR:-https://archive.debian.petiak.ir/debian}"
+  local archive="${APT_DEBIAN_MIRROR:-https://mirror.dogado.de/debian}"
   local security="${APT_SECURITY_MIRROR:-https://mirror.dogado.de/debian-security}"
-  local entry url
-  for entry in "$archive|trixie" "$security|trixie-security"; do
+  local entry url body valid_until
+  for entry in "$archive|trixie" "$archive|trixie-updates" "$security|trixie-security"; do
     url="${entry%%|*}/dists/${entry##*|}/InRelease"
     [[ "$url" == https://* ]] || { echo 'FAIL: Debian repository URL must be HTTPS' >&2; return 1; }
     echo "Checking Debian repository: $url"
-    curl --fail --location --silent --show-error --retry 1 --max-time 18 --output /dev/null "$url" ||
+    body="$(curl --fail --location --silent --show-error --retry 1 --max-time 18 "$url")" ||
       { echo "FAIL: Debian repository unreachable: $url" >&2; return 1; }
+    # A mirror that stopped syncing still answers 200; apt rejects its expired index.
+    valid_until="$(printf '%s\n' "$body" | sed -n 's/^Valid-Until: //p' | head -n 1)"
+    if [[ -n "$valid_until" ]] && (( $(date -u -d "$valid_until" +%s) < $(date -u +%s) )); then
+      echo "FAIL: Debian repository index expired ($valid_until): $url" >&2
+      return 1
+    fi
   done
-  echo "PASS: both Debian release endpoints reachable; APT will validate signatures"
+  echo "PASS: Debian release endpoints reachable and current; APT will validate signatures"
 }
 
 snapshot() {
