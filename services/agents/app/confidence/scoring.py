@@ -92,7 +92,10 @@ def score_triage(state: InvestigationState) -> tuple[float, list[str], str]:
     basis: list[str] = []
     weight = 0.0
 
-    risk = float(state.raw_alert.get("risk_score", 0.0) or 0.0)
+    try:
+        risk = float(state.raw_alert.get("risk_score", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        risk = 0.0
     if risk > 0:
         basis.append(f"vendor risk_score={risk:.2f}")
         # vendor risk maps roughly linearly to weight; cap at 0.6

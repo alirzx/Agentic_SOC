@@ -41,10 +41,18 @@ _HIGH_KEYWORDS = {
 }
 
 
+def _vendor_risk(raw_alert: dict) -> float:
+    # Vendor payloads (e.g. Splunk notables) send risk_score as null or a string.
+    try:
+        return float(raw_alert.get("risk_score") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _score_alert(state: InvestigationState) -> tuple[str, float]:
     """Return (severity, risk_score) based on alert content heuristics."""
     text = (state.alert_summary + " " + str(state.raw_alert)).lower()
-    risk = state.raw_alert.get("risk_score", 0.0)
+    risk = _vendor_risk(state.raw_alert)
 
     if any(kw in text for kw in _CRITICAL_KEYWORDS):
         return "critical", max(risk, 0.9)
