@@ -145,7 +145,7 @@ services:
       context: services/api
       args:
         PYPI_INDEX_URL: ${PYPI_INDEX_URL:-https://package-mirror.liara.ir/repository/pypi/simple/}
-        APT_DEBIAN_MIRROR: ${APT_DEBIAN_MIRROR:-https://archive.debian.petiak.ir/debian}
+        APT_DEBIAN_MIRROR: ${APT_DEBIAN_MIRROR:-https://mirror.dogado.de/debian}
         APT_SECURITY_MIRROR: ${APT_SECURITY_MIRROR:-https://mirror.dogado.de/debian-security}
     container_name: aisoc-demo-api
     # `missing` lets `pnpm aisoc:demo --rebuild` use locally built images
@@ -246,7 +246,7 @@ services:
       context: services/agents
       args:
         PYPI_INDEX_URL: ${PYPI_INDEX_URL:-https://package-mirror.liara.ir/repository/pypi/simple/}
-        APT_DEBIAN_MIRROR: ${APT_DEBIAN_MIRROR:-https://archive.debian.petiak.ir/debian}
+        APT_DEBIAN_MIRROR: ${APT_DEBIAN_MIRROR:-https://mirror.dogado.de/debian}
         APT_SECURITY_MIRROR: ${APT_SECURITY_MIRROR:-https://mirror.dogado.de/debian-security}
     container_name: aisoc-demo-agents
     pull_policy: missing
@@ -363,7 +363,7 @@ services:
       context: services/correlation
       args:
         PYPI_INDEX_URL: ${PYPI_INDEX_URL:-https://package-mirror.liara.ir/repository/pypi/simple/}
-        APT_DEBIAN_MIRROR: ${APT_DEBIAN_MIRROR:-https://archive.debian.petiak.ir/debian}
+        APT_DEBIAN_MIRROR: ${APT_DEBIAN_MIRROR:-https://mirror.dogado.de/debian}
         APT_SECURITY_MIRROR: ${APT_SECURITY_MIRROR:-https://mirror.dogado.de/debian-security}
     container_name: aisoc-demo-correlation
     pull_policy: missing

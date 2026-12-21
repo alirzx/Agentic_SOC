@@ -97,16 +97,16 @@ After successful image build and disposable-container DLP smoke, validate author
 
 Python mirrors do **not** provide Debian operating-system packages. The two images based on `python:3.11-slim` install OS libraries via signed Debian APT repositories. The base image currently uses Debian 13 `trixie`; the previous build failed reaching `deb.debian.org` over HTTP port 80.
 
-The Dockerfiles select the previously working regional Debian archive over HTTPS and an independently mirrored, signed Debian Security repository (Dogado) over HTTPS by default. That security mirror has a current `trixie-security` index, but **reachability from Server 55 is not yet confirmed**. Mirror selection is configurable without changing any credentials or runtime Compose service configuration. Debian APT signature verification remains enforced. The regional archive is listed by Debian's mirror service, but its HTTPS availability from Server 55 must be tested.
+The Dockerfiles select the Dogado Debian archive and its signed Debian Security repository over HTTPS by default. The regional archive used earlier (`archive.debian.petiak.ir`) stopped syncing in Dec 2026: its `trixie-updates` index expired and APT aborts the build. Both Dogado indexes were current and reachable from Server 55 on 2026-12-21; `scripts/server55_soc_build.sh apt-probe` now also rejects an expired `Valid-Until`. Mirror selection is configurable without changing any credentials or runtime Compose service configuration. Debian APT signature verification remains enforced. The regional archive is listed by Debian's mirror service, but its HTTPS availability from Server 55 must be tested.
 
 ```bash
 cd /home/api/Agentic_SOC
 # Use GET, not HEAD. Check BOTH releases and refuse invalid/empty responses.
-curl -fLsS --max-time 15 -o /dev/null https://archive.debian.petiak.ir/debian/dists/trixie/InRelease
+curl -fLsS --max-time 15 -o /dev/null https://mirror.dogado.de/debian/dists/trixie/InRelease
 curl -fLsS --max-time 15 -o /dev/null https://mirror.dogado.de/debian-security/dists/trixie-security/InRelease
 
 # If a reachable trusted Debian mirror differs, override WITHOUT changing tracked files:
-export APT_DEBIAN_MIRROR=https://archive.debian.petiak.ir/debian
+export APT_DEBIAN_MIRROR=https://mirror.dogado.de/debian
 export APT_SECURITY_MIRROR=https://mirror.dogado.de/debian-security
 
 # Build the previously blocked API first:
