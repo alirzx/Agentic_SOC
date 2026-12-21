@@ -33,6 +33,7 @@ def verify(config, development=False):
     for name in ("api", "agents"):
         consumer = services[name]
         settings = consumer["environment"]
+        require(not settings.get("AISOC_RUNTIME_LOCAL_MODEL"), "host-only local model configured in Compose")
         require(settings["AISOC_RUNTIME_URL"] == "http://agent-engine:8097", "internal URL")
         require(settings["AISOC_RUNTIME_KEY_FILE"] == env["SOC_ENGINE_KEY_FILE"], "key path")
         require(any(s["source"] == "engine_key" for s in consumer["secrets"]), "missing key")
@@ -40,6 +41,7 @@ def verify(config, development=False):
             require({"aisoc", "privacy_gateway"} <= set(consumer["networks"]), "missing application network")
             require(settings["AISOC_RUNTIME_BACKEND"] == "native" and settings["AISOC_RUNTIME_HERMES_ENABLED"] == "false", "keep native")
             require(not json.loads(settings.get("AISOC_RUNTIME_ROUTES") or "{}"), "unset evaluation routes")
+            require(not json.loads(settings.get("AISOC_RUNTIME_ROLES") or "{}"), "unset evaluation roles")
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ async def main():
         OPENAI_API_KEY="synthetic",
         OPENAI_BASE_URL="http://127.0.0.1:1/v1",
         AGENTIC_MAX_TOOL_CALLS="1",
+        AGENTIC_MAX_LLM_CALLS="3",
         AISOC_LLM_PRIVACY_ENABLED="1",
         AISOC_PRIVACY_TOKEN_KEY=secrets.token_hex(32),
         AISOC_RUNTIME_HERMES_ENABLED="true",
@@ -39,7 +40,10 @@ async def main():
     from app.agents.phishing_agent import run_phishing
     from app.api import contextual, copilot
     from app.integrations.splunk import inventory
-    from app.investigator import orchestrator, recon_agent, siem_agent
+    from app.integrations.splunk.soc_tool import SplunkSearchSocTool
+    from app.integrations.tkg import recon
+    from app.integrations.tkg import tools as tkg
+    from app.investigator import orchestrator, persian_report, recon_agent, siem_agent
     from app.investigator.state import InvestigatorState
     from app.models.state import InvestigationState
     from app.privacy.context import privacy_context
@@ -76,6 +80,20 @@ async def main():
                 with open("auto.json", "x", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
                     json.dump(record, output)
             return dict(verdict=bool(result.verdict), confidence=result.confidence)
+        if name == "planner":
+            limits = tkg.Limits(unknown_input_usd_per_1k=0.0001, unknown_output_usd_per_1k=0.0001)
+            session = tkg.Session(None, None, UUID(FIXTURE), "fixture", incident, [], limits)
+            state = InvestigatorState(case_id=incident, tenant_id=FIXTURE, alert_summary=summary)
+            token = tkg.active.set(session)
+            try:
+                step = recon.parse_planner_step(await recon.choose(state, session))
+                return dict(action=step.action, calls=session.model_budget.reported_calls)
+            finally:
+                tkg.active.reset(token)
+        if name == "persian":
+            with patch.object(persian_report, "_fallback_persian", wraps=persian_report._fallback_persian) as fallback:
+                text = await persian_report.write_persian_soc_report(case_id=incident, english_md=summary, context="Synthetic")
+                return dict(text=bool(text), fallback=fallback.called)
         if name == "copilot":
             return dict(
                 text=bool(
@@ -98,6 +116,34 @@ async def main():
                 final = await orchestrator._build_graph().ainvoke(state.to_dict())
             return dict(status=final["status"], report=bool(final.get("report_md")), persian=bool(final.get("report_md_fa")))
         context = AgentContext(tenant_id=FIXTURE, incident_id=incident, objective=summary)
+        if name == "simulated_read":
+            # No client, no query evaluation, no network, no evidentiary hit.
+            registry_tools = SocToolRegistry()
+
+            async def no_hits(**args):
+                if not args.get("query") or len(args["query"]) > 512:
+                    raise ValueError("invalid read")
+                run.lookup(run.id, "test.lookup_fixture", {"evidence_id": "fixture-1"})
+                return {"status": "SUCCESS_NO_RESULTS", "event_count": 0, "events": [], "simulated": True}
+
+            registry_tools.register(
+                CallableSOCTool(
+                    name="splunk_search",
+                    description="Synthetic read only",
+                    allowed_agents=frozenset({"investigation"}),
+                    input_schema={**SplunkSearchSocTool.input_schema, "additionalProperties": False},
+                    fn=no_hits,
+                )
+            )
+            context.metadata["siem_catalogue"] = "Synthetic authentication events in index=fixture. Field user."
+            context.objective = "Check historical authentication activity for fixture-user in the last 15 minutes. Report gaps."
+            result = await InvestigationRuntimeAgent(registry_tools).execute(context)
+            return dict(
+                status=result.status,
+                mode=context.metadata.get("execution_mode"),
+                evidence=len(result.evidence),
+                requests=len(context.metadata.get("investigation_state", {}).get("tool_calls", [])),
+            )
         agent = registry.get(name)
         if name == "investigation":
             tools = SocToolRegistry()
