@@ -1,3 +1,5 @@
+[A04 qualification and agent matrix](A04.md) · [Build, configuration and rollback](A04-operations.md)
+
 [A03 checkpoint](A03.md) · [Local acceptance and image register](A03-acceptance.md)
 
 [A02 checkpoint](A02.md) · [Invocation matrix](A02-invocations.md) · [Acceptance and build](A02-acceptance.md)

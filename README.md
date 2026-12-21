@@ -137,7 +137,7 @@ flowchart LR
   Budget --> Provider --> Decode[DLP decode] --> Result[Local validated output]
 ```
 
-### Unified execution runtime (A03 candidate)
+### Unified execution runtime (A04 qualification)
 
 Native execution remains the operational default. Hermes is restricted to explicit, isolated synthetic evaluation.
 
@@ -151,15 +151,17 @@ flowchart LR
   Dispatch --> Engine[Isolated Hermes execution]
   Engine --> Fixture[Synthetic model fixture]
   Native --> Restore[SOC privacy restoration]
+  Engine --> Local[Optional host-only local inference]
+  Local --> Restore
   Fixture --> Restore
   Restore --> Validate[Domain validation and ledger]
 ```
 
 SOC owns workflow orchestration, prompts, authorization, budgets, evidence and durable state. The Recon and Registry Investigation loops stay in SOC. Hermes executes one protected V2 attempt at a time. Streaming stays native.
 
-A03 recorded **835 passing tests** across separate suites. Six disposable services exercised the local privacy gateway, signed Copilot proxy, PostgreSQL recovery and engine restart with synthetic inputs. The sealed Python 3.14 image, security scans, live providers, live TKG and browser acceptance remain open. Merge and production activation are on hold.
+A04 correlated 23 local model completions using synthetic inputs. A staged auto-triage verdict survived replay and authenticated API readback. Model-driven tool use, full graph validation, live dependencies and the sealed deployment image remain open.
 
-See the [A03 checkpoint](docs/engineering/hermes-integration-v1/A03.md), [acceptance commands and image register](docs/engineering/hermes-integration-v1/A03-acceptance.md) and [invocation inventory](docs/engineering/hermes-integration-v1/A02-invocations.md).
+See the [A04 acceptance matrix](docs/engineering/hermes-integration-v1/A04.md), [build and rollback notes](docs/engineering/hermes-integration-v1/A04-operations.md) and [invocation inventory](docs/engineering/hermes-integration-v1/A02-invocations.md).
 
 ### Delivery lifecycle
 
