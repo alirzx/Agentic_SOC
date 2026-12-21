@@ -63,7 +63,7 @@ async def prefetch_context_bundle_dict(
         safe_tenant = str(tenant_id).replace("\r", " ").replace("\n", " ")[:120]
         logger.warning(
             "context_bundle.prefetch_failed",
-            error=str(exc).replace("\r", " ").replace("\n", " ")[:500],
+            error_type=type(exc).__name__,
             case_id=safe_case,
             tenant_id=safe_tenant,
         )
@@ -84,6 +84,6 @@ def format_bundle_prompt_append(bundle_dict: dict[str, Any] | None) -> str:
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "context_bundle.format_failed",
-            error=str(exc).replace("\r", " ").replace("\n", " ")[:500],
+            error_type=type(exc).__name__,
         )
         return ""

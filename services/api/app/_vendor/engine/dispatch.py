@@ -137,7 +137,7 @@ class Run:
         started = time.monotonic()
         category = None
         if s.telemetry:
-            emit(SERVICE, "started", identity=identity, backend=backend)
+            emit(SERVICE, "started", identity=identity, backend=backend, model=s.local_model, retries=self.retries)
             self.events.append(Event(identity, "started"))
         usage = None
         state: Literal["completed", "failed", "cancelled", "unknown"] = "unknown"
@@ -211,18 +211,26 @@ class Run:
                 self.uncertain = True
             self.events.append(Event(identity, state, usage))
             if s.telemetry:
-                emit(SERVICE, state, identity=identity, backend=backend, started=started, error=category, usage=usage)
+                emit(
+                    SERVICE,
+                    state,
+                    identity=identity,
+                    backend=backend,
+                    model=s.local_model,
+                    retries=self.retries,
+                    started=started,
+                    error=category,
+                    usage=usage,
+                )
 
     async def _remote(self, request: Attempt, deadline: float) -> Result:
         if not self.client or not self.settings.hermes_enabled:
             raise ExecutionError("disabled")
         caps = await self._send("GET", "/v1/capabilities")
         data = httpx.Response(200, content=caps).json()
-        if (
-            not isinstance(data, dict)
-            or data.get("auth") != {"type": "bearer", "required": True}
-            or data.get("soc_v2") != {"version": VERSION, "profiles": sorted(PROFILES), "synthetic": True}
-        ):
+        model = self.settings.local_model
+        expected = {"version": VERSION, "profiles": sorted(PROFILES), **({"local_model": model} if model else {"synthetic": True})}
+        if not isinstance(data, dict) or data.get("auth") != {"type": "bearer", "required": True} or data.get("soc_v2") != expected:
             raise ExecutionError("capability")
         left = int(1000 * (deadline - asyncio.get_running_loop().time()))
         if left <= 0:
@@ -278,7 +286,7 @@ async def evaluation(tenant: str, workspace: str, *, native: NativeFixture | Non
             raise ExecutionError("invalid_key") from None
         run.client = httpx.AsyncClient(
             base_url=settings.url,
-            headers={"Authorization": "Bearer " + key},
+            headers={"Authorization": "Bearer " + key, **({"X-SOC-Local-Model": settings.local_model} if settings.local_model else {})},
             trust_env=False,
             transport=transport,
             limits=httpx.Limits(max_connections=settings.pool),

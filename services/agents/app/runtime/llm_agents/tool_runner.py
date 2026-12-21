@@ -72,6 +72,10 @@ async def execute_registry_tool(
     except Exception as exc:  # noqa: BLE001
         logger.warning("tool_execution_failed", error_type=type(exc).__name__)
         return {"error": "tool_execution_failed", "detail": type(exc).__name__}, None
+    if isinstance(result, dict) and (
+        result.get("simulated") or result.get("dry_run") or result.get("status") == "simulated"
+    ):
+        return result, None
     if tool_name == "splunk_search":
         pending = list(context.metadata.pop("splunk_pending_evidence", []) or [])
         if pending:

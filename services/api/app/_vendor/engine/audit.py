@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 logger = logging.getLogger("soc.execution")
 
 
-def emit(service, state, *, identity=None, backend="hermes", started=None, error=None, usage=None):
+def emit(service, state, *, identity=None, backend="hermes", started=None, error=None, usage=None, model=None, retries=None):
     """Callers supply validated identities and static categories only."""
     severity = "warning" if error else "info"
     data = {
@@ -17,6 +17,8 @@ def emit(service, state, *, identity=None, backend="hermes", started=None, error
         "service": service,
         "component": "runtime",
         "backend": backend,
+        "model": model,
+        "retry_count": retries,
         "status": state,
         "duration_ms": round((time.monotonic() - started) * 1000, 2) if started is not None else None,
         "error": error,

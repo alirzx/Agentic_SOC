@@ -240,7 +240,6 @@ async def _propose_searches(state: InvestigatorState, catalogue: str) -> dict[st
         logger.warning(
             "siem_agent.llm_failed",
             error=type(exc).__name__,
-            detail=str(exc)[:240],
         )
         state.log(
             StepKind.ERROR,

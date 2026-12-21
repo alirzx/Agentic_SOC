@@ -1,5 +1,6 @@
 """Deployment ceilings. No configuration alone authorizes a remote attempt."""
 
+import os
 from pathlib import Path
 from typing import Literal, Self
 
@@ -16,6 +17,7 @@ class RuntimeSettings(BaseSettings):
         env_prefix="AISOC_RUNTIME_", extra="forbid", frozen=True, hide_input_in_errors=True, allow_inf_nan=False
     )
     backend: Backend = "native"
+    local_model: Literal["qwen3:1.7b"] | None = None
     hermes_enabled: bool = False
     routes: dict[str, Backend] = Field(default_factory=dict)
     roles: dict[str, Role] = Field(default_factory=dict)
@@ -39,6 +41,14 @@ class RuntimeSettings(BaseSettings):
 
     @model_validator(mode="after")
     def policy(self) -> Self:
+        if self.local_model and (
+            self.url != "http://127.0.0.1:8097"
+            or self.backend != "hermes"
+            or self.routes
+            or os.getenv("AISOC_ENV") != "test"
+            or self.output_tokens > 2048
+        ):
+            raise ValueError("local inference requires bounded test-only loopback Hermes routing")
         if self.memory or self.streaming or self.compression:
             raise ValueError("feature not qualified")
         if self.routes.keys() - PROFILES.keys() or any(k not in PROFILES or PROFILES[k].role != v for k, v in self.roles.items()):

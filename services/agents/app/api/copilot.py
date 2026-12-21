@@ -188,7 +188,11 @@ async def _get_openai_reply(
     tenant_id: str | None = None,
     context: dict[str, Any] | None = None,
 ) -> str:
+    from app.runtime.engine.dispatch import ExecutionError, current
+
     api_key = os.getenv("OPENAI_API_KEY", "")
+    if not api_key and current.get() is not None:
+        raise ExecutionError("disabled")
     if not api_key:
         return _synthetic_reply(user_message)
 
@@ -228,6 +232,8 @@ async def _get_openai_reply(
         return body["choices"][0]["message"]["content"]
     except Exception as exc:
         logger.warning("copilot.openai_error", error_category=type(exc).__name__)
+        if current.get() is not None:
+            raise
         return _synthetic_reply(user_message)
 
 
