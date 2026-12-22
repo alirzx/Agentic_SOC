@@ -127,6 +127,19 @@ def make_chat_model(
     if api_key:
         params["api_key"] = api_key
     params.update(kwargs)
+    if workload == "auto":
+        from app.privacy.context import current_privacy_gateway
+        from app.runtime.engine.operational import selected
+
+        gateway = current_privacy_gateway()
+        route = selected(workload, getattr(gateway, "tenant_id", None), getattr(gateway, "is_remote", False))
+        if route:
+            if role != "triage" or kwargs:
+                raise ValueError("unsupported operational binding")
+            params["max_retries"] = 0
+            model = ChatOpenAI(**params)
+            object.__setattr__(model, "_soc_workspace", gateway.tenant_id)
+            return model
     return ChatOpenAI(**params)
 
 

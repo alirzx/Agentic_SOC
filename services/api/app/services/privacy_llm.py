@@ -118,6 +118,9 @@ async def safe_chat_post(
     """
     from app._vendor.engine.dispatch import current
 
+    from app._vendor.engine import operational
+
+    route = operational.selected(workload, tenant_id, _enabled())
     run = current.get()
     enforce_airgap_for_url(url)
     if not _enabled():
@@ -223,6 +226,9 @@ async def safe_chat_post(
                 if workload != "api" or protected_messages[0].get("content") != _PRIVACY_PROVIDER_GUIDANCE:
                     raise PrivacyEgressError("invalid_guidance")
                 response = await run.http(tenant, workload, protected, timeout=20)
+            elif route:
+                response = await operational.execute(route, workload, protected, _PRIVACY_PROVIDER_GUIDANCE,
+                    lambda: provider.post(url, headers=headers, json=protected))
             else:
                 response = await provider.post(url, headers=headers, json=protected)
             response.raise_for_status()

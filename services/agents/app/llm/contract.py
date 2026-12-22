@@ -567,6 +567,28 @@ async def safe_ainvoke(
     t0 = time.monotonic()
     if scoped is not None:
         result = await llm.protected(gateway, normalized, repair=runtime_repair, retry_of=runtime_retry_of)
+    elif isinstance(getattr(llm, "_soc_workspace", None), str):
+        from app.privacy.gateway import PRIVACY_SYSTEM_GUIDANCE
+        from app.runtime.engine import operational
+
+        if (not gateway or gateway.tenant_id != llm._soc_workspace or provider_kwargs
+                or not is_contract_enforced() or any(getattr(m, "additional_kwargs", None)
+                or getattr(m, "tool_calls", None) for m in provider_messages)):
+            raise ExecutionError("unsupported_invocation")
+        route = operational.selected("auto", gateway.tenant_id, gateway.is_remote)
+        if not route:
+            raise ExecutionError("expired_scope")
+        async def invoke():
+            response = await llm.ainvoke(provider_messages)
+            if callable(reconcile_usage):
+                reconcile_usage(response)
+            record_llm_call(response, model=model, latency_ms=(time.monotonic() - t0) * 1000)
+            return response
+
+        result = await operational.execute(route, "auto", {
+            "messages": normalized, "model": model, "temperature": llm.temperature, "max_tokens": llm.max_tokens,
+        }, PRIVACY_SYSTEM_GUIDANCE, invoke)
+        return await gateway.decode_response(result)
     else:
         result = await llm.ainvoke(provider_messages, **provider_kwargs)
     if callable(reconcile_usage):
@@ -605,6 +627,8 @@ async def safe_astream(llm: Any, messages: Iterable[Any], **kwargs: Any):
 
     if current.get() is not None:
         raise ExecutionError("streaming_unqualified")
+    if isinstance(getattr(llm, "_soc_workspace", None), str):
+        raise LLMContractViolation("operational streaming is disabled")
     materialised = list(messages)
     gateway = current_privacy_gateway()
     model = _model_name(llm)
@@ -804,8 +828,18 @@ async def safe_chat_completions_request(
             raise ExecutionError("unsupported_http")
         resp = await run.http(gateway.tenant_id, workload, body, timeout)
     else:
+        from app.runtime.engine import operational
+        from app.privacy.gateway import PRIVACY_SYSTEM_GUIDANCE
+
+        route = operational.selected(workload, getattr(gateway, "tenant_id", None), getattr(gateway, "is_remote", False))
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(url, headers=headers, json=body)
+            if route:
+                if extra_headers or not is_contract_enforced():
+                    raise ExecutionError("unsupported_http")
+                resp = await operational.execute(route, workload, body, PRIVACY_SYSTEM_GUIDANCE,
+                    lambda: client.post(url, headers=headers, json=body))
+            else:
+                resp = await client.post(url, headers=headers, json=body)
     resp.raise_for_status()
     payload = resp.json()
     _trace(PROVIDER_RESPONSE, payload, gateway=gateway, model=model, path="http", provider_called=True)

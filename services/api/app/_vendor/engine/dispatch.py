@@ -278,6 +278,8 @@ async def evaluation(tenant: str, workspace: str, *, native: NativeFixture | Non
     if current.get() is not None:
         raise ExecutionError("nested_runtime")
     settings = RuntimeSettings()
+    if settings.operational:
+        raise ExecutionError("evaluation_disabled")
     run = Run(settings, workspace, native)
     if settings.hermes_enabled:
         try:

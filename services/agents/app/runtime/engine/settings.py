@@ -1,7 +1,8 @@
-"""Deployment ceilings. No configuration alone authorizes a remote attempt."""
+"""Deployment ceilings. Operational routes require an authorized workspace."""
 
 import os
 from pathlib import Path
+from uuid import UUID
 from typing import Literal, Self
 
 from pydantic import Field, model_validator
@@ -19,6 +20,8 @@ class RuntimeSettings(BaseSettings):
     backend: Backend = "native"
     local_model: Literal["qwen3:1.7b"] | None = None
     hermes_enabled: bool = False
+    operational: bool = False
+    workspaces: frozenset[UUID] = frozenset()
     routes: dict[str, Backend] = Field(default_factory=dict)
     roles: dict[str, Role] = Field(default_factory=dict)
     url: Literal["http://127.0.0.1:8097", "http://agent-engine:8097"] = "http://127.0.0.1:8097"
@@ -41,6 +44,12 @@ class RuntimeSettings(BaseSettings):
 
     @model_validator(mode="after")
     def policy(self) -> Self:
+        if self.operational and (
+            os.getenv("AISOC_LLM_PRIVACY_REQUIRED", "").lower() not in {"true", "1", "yes", "on"} or
+            not self.workspaces or self.backend != "native" or self.local_model or self.retries
+            or "hermes" not in self.routes.values() or self.routes.keys() - {"auto", "summary", "copilot", "api"}
+        ):
+            raise ValueError("operational mode requires explicit workspaces and single-attempt routes")
         if self.local_model and (
             self.url != "http://127.0.0.1:8097"
             or self.backend != "hermes"

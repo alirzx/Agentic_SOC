@@ -10,7 +10,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--hermes", type=Path)
 parser.add_argument("--sync-api", action="store_true")
 args = parser.parse_args()
-for name in ("v2.py", "settings.py", "dispatch.py", "audit.py"):
+for name in ("v2.py", "settings.py", "dispatch.py", "audit.py", "operational.py"):
     if args.sync_api:
         api.mkdir(exist_ok=True)
         (api / name).write_bytes((src / name).read_bytes())
