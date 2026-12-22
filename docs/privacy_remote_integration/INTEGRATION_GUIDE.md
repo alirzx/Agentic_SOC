@@ -178,6 +178,18 @@ status_code=403` on `create_context`. The auto-triage worker then retries,
 dead-letters every alert of that tenant to `aisoc.alerts.fused.dlq`, and the
 alerts stay in the `ingested` funnel stage.
 
+On Server 55 this is automatic: `scripts/server55_privacy_tenant_sync.sh`
+runs every minute from the `api` user's crontab. It adds every active AiSOC
+tenant that is missing (never removes), recreates only `privacy-api`, and
+replays the new tenant's dead-lettered alerts plus anything dead-lettered during
+the gateway restart. Log: `~/deployment-logs/privacy-tenant-sync.log`.
+
+```bash
+bash scripts/server55_privacy_tenant_sync.sh --dry-run   # what would be added
+```
+
+Manual procedure elsewhere:
+
 1. Add the tenant UUID to the client's `tenants` list in the Gateway `.env` and
    recreate only `privacy-api` (`docker compose up -d --no-deps --no-build privacy-api`).
 2. Replay the dead-lettered alerts from inside the Agents container (dry run first):
