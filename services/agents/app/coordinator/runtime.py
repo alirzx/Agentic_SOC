@@ -59,6 +59,10 @@ async def previous_claims(row):
         return json.loads(parent["claims"] or "[]")[:8]
 
 
+class IncompleteAnalysis(ValueError):
+    """A partial report cannot be published or automatically replayed."""
+
+
 async def followup(state, parent_id=None, previous=()):
     from app.integrations.tkg.tools import active
     from app.investigator.recon_agent import _llm_recon
@@ -73,6 +77,8 @@ async def followup(state, parent_id=None, previous=()):
         answer = await recon.assess_with_history(state, assessment)
         state.cost_summary = tracker.summary()
     history = state.recon.history
+    if history.get("assessment_status") in {"invalid_output", "heuristic_fallback", "failed", "truncated", "not_started"}:
+        raise IncompleteAnalysis("degraded_investigation")
     from app.integrations.tkg.analyst import history_for_ledger
 
     refs = [ref for ref in history.get("citations", []) if ref in history.get("citation_evidence", {})][:30]
@@ -127,7 +133,8 @@ async def investigate(row, title, raw, coverage):
             else:
                 result = await InvestigatorOrchestrator().run(**args, coordinated=True)
             if result.error or result.status != "completed" or not result.report_md:
-                raise ValueError("incomplete analysis")
+                categories = {"degraded_investigation", "incomplete_evidence", "context_bundle_unavailable"}
+                raise IncompleteAnalysis(result.error if result.error in categories else "incomplete_analysis")
             return result
     finally:
         partial_history.reset(partial)
@@ -291,6 +298,9 @@ async def process(pool, row, policy):
         execution = current_execution.get()
         if execution is not None and execution.uncertain:
             await queue.release(pool, row, "failed", knowledge, "unknown_completion", policy)
+            return
+        if isinstance(exc, IncompleteAnalysis):
+            await queue.release(pool, row, "failed", knowledge, str(exc), policy)
             return
         retry = row["failures"] + 1 < policy.attempt_limit and row["attempts"] < policy.attempt_limit and not isinstance(exc, TimeoutError)
         await queue.release(pool, row, "retry_pending" if retry else "failed", knowledge, "analysis_unacknowledged", policy)

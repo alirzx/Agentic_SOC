@@ -64,6 +64,7 @@ async def native(req):
         claims = [{"claim": "Observed", "citations": [f"{UUID(int=3)}/{UUID(int=9)}"]}, {"claim": "Invented", "citations": ["invalid"]}]
         return result(req, json.dumps({"summary": "Synthetic history", "historical_claims": claims}))
     outputs = {
+        "siem": '{"summary":"Synthetic plan","searches":[{"query":"index=fixture host=synthetic"}]}',
         "planner": '{"action":"insufficient_evidence"}',
         "report": "# Synthetic report",
         "persian": "# گزارش رخداد آزمایشی",
@@ -99,11 +100,12 @@ def completed(run):
 
 
 @pytest.mark.asyncio
-async def test_graph(backend, monkeypatch):
+@pytest.mark.parametrize("available", [False, True])
+async def test_graph(backend, monkeypatch, available):
     from app.integrations.splunk import inventory
 
     monkeypatch.setattr(inventory, "load_inventory", AsyncMock(return_value=None))
-    monkeypatch.setattr(siem_agent, "_execute_search", AsyncMock(return_value={"status": "unavailable"}))
+    monkeypatch.setattr(siem_agent, "_execute_search", AsyncMock(return_value={"status": "SUCCESS_NO_RESULTS" if available else "unavailable"}))
     monkeypatch.setattr(recon_agent, "match_threatintel_iocs", AsyncMock(return_value={}))
     monkeypatch.setattr(recon_agent, "enrich_ioc", AsyncMock(return_value={}))
     monkeypatch.setattr(orchestrator, "_publish_stage", AsyncMock())
@@ -113,7 +115,10 @@ async def test_graph(backend, monkeypatch):
     with privacy_context(FIXTURE):
         async with backend as run:
             final = await orchestrator._build_graph().ainvoke(state.to_dict())
-            assert final["status"] == "completed"
+            success = available and run.settings.select("siem") == "native"
+            # The Hermes fixture returns an empty plan, which also forces fallback.
+            assert final["status"] == ("completed" if success else "failed")
+            assert final["error"] == (None if success else "incomplete_evidence")
             assert "Synthetic report" in final["report_md"]
             assert "گزارش رخداد آزمایشی" in final["report_md_fa"]
             assert final["forensic"]["summary"] == "Synthetic assessment"

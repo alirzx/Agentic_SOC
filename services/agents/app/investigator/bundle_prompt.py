@@ -72,7 +72,7 @@ async def prefetch_context_bundle_dict(
 
 def format_bundle_prompt_append(bundle_dict: dict[str, Any] | None) -> str:
     """Return sanitized text to append to an LLM prompt, or empty string."""
-    if not bundle_dict:
+    if not bundle_dict or set(bundle_dict) == {"siem_investigate"}:
         return ""
     try:
         bundle = ContextBundle.model_validate(bundle_dict)

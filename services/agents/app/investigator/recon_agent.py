@@ -25,6 +25,7 @@ from app.prompt_serialization import summarize_structure_for_llm
 from .bundle_prompt import format_bundle_prompt_append
 from .explanation_prompt import format_explanation_guidance
 from .prompt_sanitizer import sanitize_text
+from .structured import assessment
 from .state import InvestigatorState, ReconFindings, StepKind
 from .tools import enrich_ioc, extract_iocs, map_to_mitre, match_threatintel_iocs, sha256_of
 
@@ -56,7 +57,6 @@ async def _llm_recon(state: InvestigatorState) -> dict[str, Any]:
     Records the LLM prompt and response into the audit ledger so the
     reasoning trace is replayable.
     """
-    import json
 
     model = resolve_model_alias("recon")
     from app.integrations.tkg.budget import ModelBudgetStop
@@ -137,27 +137,20 @@ async def _llm_recon(state: InvestigatorState) -> dict[str, Any]:
             latency_ms=latency_ms,
             cost_usd=cost_usd,
         )
-        # Extract JSON from the response
-        import re
-
-        json_match = re.search(r"\{[\s\S]*\}", content)
-        if json_match:
-            result = json.loads(json_match.group())
-            if session:
-                if (getattr(response, "response_metadata", None) or {}).get("finish_reason") in {"length", "max_tokens"}:
-                    return {"_assessment_outcome": "truncated", "summary": "Historical assessment reached its output limit."}
-                if not isinstance(result.get("summary"), str) or not result["summary"].strip() or any(
-                    not isinstance(result.get(key, []), list) for key in ("iocs", "mitre_techniques", "threat_actors")
-                ) or any(
-                    not isinstance(item, dict) or not isinstance(item.get("value"), str)
-                    or not isinstance(item.get("type"), str) for item in result.get("iocs", [])
-                ):
-                    return {"_assessment_outcome": "invalid_output", "summary": "Historical assessment returned incomplete structured output."}
-                result["_assessment_outcome"] = "validated_output"
-            return result
+        if session and (getattr(response, "response_metadata", None) or {}).get("finish_reason") in {"length", "max_tokens"}:
+            state.log(StepKind.ERROR, "ReconAgent", "assessment_truncated")
+            return {"_assessment_outcome": "truncated", "summary": "Historical assessment reached its output limit."}
+        result = assessment(response, content, ("iocs", "threat_actors", "mitre_techniques"))
+        if any(not isinstance(item, dict) or not isinstance(item.get("value"), str)
+               or not isinstance(item.get("type"), str) for item in result.get("iocs", [])):
+            raise ValueError("invalid IOC")
+        if session:
+            result["_assessment_outcome"] = "validated_output"
+        return result
     except (ModelBudgetStop, PrivacyConfigurationError, RemotePrivacyError):
         if session:
             raise
+        state.log(StepKind.ERROR, "ReconAgent", "assessment_unavailable")
     except Exception as exc:  # noqa: BLE001
         logger.warning("recon llm failed", error_type=type(exc).__name__)
         state.log(
@@ -199,6 +192,8 @@ async def run_recon(state_dict: dict[str, Any]) -> dict[str, Any]:
 
     llm_result = await assess_with_history(state, _llm_recon)
     if state.recon.history:
+        if state.recon.history.get("assessment_status") in {"failed", "not_started", "invalid_output", "truncated"}:
+            state.log(StepKind.ERROR, "ReconAgent", "assessment_incomplete")
         state.recon.history["historical_claims"] = validate_historical_claims(
             llm_result.get("historical_claims"), state.recon.history,
         )

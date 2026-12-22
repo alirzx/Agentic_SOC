@@ -23,6 +23,7 @@ from app.llm.factory import make_chat_model, resolve_model_alias
 from app.prompt_serialization import summarize_structure_for_llm
 
 from .prompt_sanitizer import sanitize_text
+from .structured import assessment
 from .state import InvestigatorState, StepKind
 from .tools import sha256_of
 
@@ -231,11 +232,13 @@ async def _propose_searches(state: InvestigatorState, catalogue: str) -> dict[st
             latency_ms=latency_ms,
             cost_usd=cost_usd,
         )
-        text = content if isinstance(content, str) else str(content)
-        start = text.find("{")
-        end = text.rfind("}")
-        if start >= 0 and end > start:
-            return json.loads(text[start : end + 1])
+        result = assessment(response, content, ("searches",))
+        if not result.get("searches") or any(
+            not isinstance(item, dict) or not isinstance(item.get("query"), str) or not item["query"].strip()
+            for item in result["searches"]
+        ):
+            raise ValueError("missing searches")
+        return result
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "siem_agent.llm_failed",
@@ -540,6 +543,8 @@ async def run_siem_investigate(state_dict: dict[str, Any]) -> dict[str, Any]:
             )
         )
 
+    if not results or any(r.get("status") not in {"SUCCESS_WITH_RESULTS", "SUCCESS_NO_RESULTS"} for r in results):
+        state.log(StepKind.ERROR, "SiemInvestigateAgent", "incomplete_search_evidence")
     hits = sum(1 for r in results if int(r.get("event_count") or 0) > 0)
     summary = (
         proposal.get("summary")

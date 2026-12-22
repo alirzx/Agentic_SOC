@@ -118,8 +118,11 @@ def _safe_node(fn, stage, timeout_field):
             try:
                 async with asyncio.timeout(getattr(investigation_settings(), timeout_field)):
                     result = await fn(state_dict)
-                span.set_attribute("agent.status", result.get("status", "unknown"))
-                await _activity(state_dict, stage, "stage_failed" if result.get("status") == "failed" else "stage_completed")
+                added = result.get("audit_log", [])[len(state_dict.get("audit_log", [])):]
+                degraded = any(entry.get("kind") == StepKind.ERROR for entry in added)
+                span.set_attribute("agent.status", "degraded" if degraded else result.get("status", "unknown"))
+                failed = degraded or result.get("status") == "failed"
+                await _activity(state_dict, stage, "stage_failed" if failed else "stage_completed")
                 return result
             except Exception as exc:  # noqa: BLE001
                 category = "stage_deadline" if isinstance(exc, TimeoutError) else "stage_failure"
@@ -251,6 +254,8 @@ class InvestigatorOrchestrator:
                 tenant_id=tenant_id,
                 context_bundle=bundle,
             )
+            if not bundle:
+                initial.error = "context_bundle_unavailable"
 
             # The coordinator publishes all results with the live lease after inference.
             tenant_uuid = None if coordinated else await ledger.start_run(
@@ -394,6 +399,8 @@ class InvestigatorOrchestrator:
             tenant_id=tenant_id,
             context_bundle=bundle,
         )
+        if not bundle:
+            initial.error = "context_bundle_unavailable"
 
         tenant_uuid = await ledger.start_run(
             run_id=run_uuid,
