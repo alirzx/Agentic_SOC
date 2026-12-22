@@ -137,18 +137,19 @@ flowchart LR
   Budget --> Provider --> Decode[DLP decode] --> Result[Local validated output]
 ```
 
-### Unified execution runtime (A04 qualification)
+### Unified execution runtime (A05-RC)
 
-Native execution remains the operational default. Hermes is restricted to explicit, isolated synthetic evaluation.
+Native remains the default. The [Server 55 candidate](docs/deployment/SERVER55_SOC_BUILD.md#a05-rc-selective-candidate) adds separately authorized Hermes routes for selected workspaces. Live acceptance is pending.
 
 ```mermaid
 flowchart LR
   Agent[SOC agents and workflows] --> Prompt[SOC prompts and context]
   Prompt --> Privacy[Privacy projection and admission]
   Privacy --> Native[Native model execution]
-  Privacy --> Scope[Explicit synthetic evaluation scope]
+  Privacy --> Scope[Explicit workspace and workload scope]
   Scope --> Dispatch[Versioned runtime dispatcher]
   Dispatch --> Engine[Isolated Hermes execution]
+  Engine --> Relay[SOC protected provider call] --> Restore
   Engine --> Fixture[Synthetic model fixture]
   Native --> Restore[SOC privacy restoration]
   Engine --> Local[Optional host-only local inference]
