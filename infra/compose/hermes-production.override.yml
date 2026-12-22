@@ -1,0 +1,49 @@
+# aisoc-demo only. Use the private final override for per-service activation.
+x-consumer: &consumer
+  environment:
+    AISOC_RUNTIME_URL: http://agent-engine:8097
+    AISOC_RUNTIME_KEY_FILE: /run/secrets/soc_engine_key
+    AISOC_RUNTIME_HERMES_ENABLED: "true"
+    AISOC_RUNTIME_BACKEND: native
+    AISOC_RUNTIME_OPERATIONAL: "false"
+    AISOC_RUNTIME_WORKSPACES: "[]"
+    AISOC_RUNTIME_ROUTES: "{}"
+  networks: [hermes_internal]
+  secrets: [soc_engine_key]
+
+services:
+  api: *consumer
+  agents: *consumer
+  agent-engine:
+    image: ${SOC_ENGINE_IMAGE:?set verified engine repository and digest}
+    pull_policy: never
+    user: "10001:10001"
+    networks: [hermes_internal]
+    secrets: [soc_engine_key]
+    environment:
+      SOC_ENGINE_MODE: operational
+      SOC_ENGINE_BIND: 0.0.0.0
+      SOC_ENGINE_KEY_FILE: /run/secrets/soc_engine_key
+      SOC_ENGINE_CONCURRENCY: "1"
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777
+      - /opt/data:rw,noexec,nosuid,nodev,size=8m,mode=0700,uid=10001,gid=10001
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 64
+    stop_grace_period: 25s
+    healthcheck:
+      test: ["CMD", "/opt/hermes/.venv/bin/python", "-B", "-m", "soc_engine.ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+networks:
+  hermes_internal:
+    internal: true
+secrets:
+  soc_engine_key:
+    file: ${SOC_ENGINE_KEY_FILE:?provide an independent Hermes service key path}

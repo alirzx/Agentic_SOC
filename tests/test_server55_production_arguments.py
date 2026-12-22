@@ -88,6 +88,14 @@ def test_static_production_matrix(tmp_path, cross_repository):
     }, True)
     check(soc, ROOT, {"SOC_TKG_OVERLAY": "on", "AISOC_TKG_RECONCILE_ENABLED": "true"}, False)
     check(soc, ROOT, {"SOC_RUNTIME_OVERRIDE": str(exposed)}, False)
+    candidate = {"SOC_HERMES_OVERLAY":"on", "SOC_TKG_OVERLAY":"private-ca",
+                 "SOC_ENGINE_KEY_FILE":str(tmp_path / "engine-key"),
+                 "SOC_ENGINE_IMAGE":"example.invalid/engine@sha256:" + "4"*64}
+    check(soc, ROOT, candidate, True)
+    check(soc, ROOT, {**candidate, "SOC_ENGINE_IMAGE":"example.invalid/engine:latest"}, False)
+    leaked = tmp_path / "leaked.yml"
+    leaked.write_text(runtime.read_text() + "  agent-engine:\n    networks: [privacy_gateway]\n")
+    check(soc, ROOT, {**candidate, "SOC_RUNTIME_OVERRIDE":str(leaked)}, False)
     if not cross_repository:
         return
     check(tkg, checkout, {"SOORIN_SOC_INTEGRATION": "off"}, True)
