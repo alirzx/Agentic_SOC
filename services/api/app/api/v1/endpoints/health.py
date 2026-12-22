@@ -73,12 +73,14 @@ rule in ``connector_freshness``.
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, text
 
 from app.api.v1.deps import AuthUser, DBSession
 from app.api.v1.endpoints.metrics import PipelineHealth, PipelineStage
@@ -323,16 +325,15 @@ async def _correlate_stage(
     *,
     window_start: datetime,
     window_end: datetime,
+    now: datetime | None = None,
 ) -> PipelineStage:
-    """Build the ``correlate`` row from single-event-alert backlog.
+    """Build correlation health from the worker heartbeat and alert backlog.
 
-    Backlog = alerts in the window with exactly one source event (i.e.
-    not yet correlated). Status is ``green`` if at least one alert in
-    the window has multiple source events (correlation engine is
-    working), ``yellow`` if alerts exist but none are multi-event
-    (correlation engine is idle), and ``unknown`` if there are no
-    alerts at all in the window.
+    The worker heartbeat is the source of service health. Alert evidence is
+    retained only as backlog: single-event alerts waiting at the correlation
+    stage are never used to infer that a stopped or broken worker is healthy.
     """
+    current = now or datetime.now(UTC)
     single_event = (
         await db.scalar(
             select(func.count()).where(
@@ -346,34 +347,162 @@ async def _correlate_stage(
         )
         or 0
     )
-    multi_event = (
-        await db.scalar(
-            select(func.count()).where(
-                and_(
-                    Alert.tenant_id == tenant_id,
-                    Alert.created_at >= window_start,
-                    Alert.created_at < window_end,
-                    func.jsonb_array_length(Alert.source_event_ids) >= 2,
-                )
-            )
-        )
-        or 0
-    )
 
-    total = int(single_event) + int(multi_event)
-    if total == 0:
+    heartbeat: Mapping[str, Any] | None = None
+    try:
+        result = await db.execute(
+            text(
+                """
+                SELECT status, worker_enabled, last_seen_at, last_success_at,
+                       last_error_at, last_error, cycles_total, cycles_failed,
+                       runtime_config,
+                       (
+                           SELECT count(*)
+                             FROM alerts a
+                            WHERE a.tenant_id = :tenant_id
+                              AND a.correlation_owner = 'graph_engine'
+                              AND a.correlation_state = 'claimed'
+                              AND a.correlation_claimed_at IS NOT NULL
+                              AND a.correlation_claimed_at < now() - make_interval(mins => :claim_ttl_minutes)
+                              AND a.case_id IS NULL
+                              AND a.funnel_stage IS DISTINCT FROM 'deduplicated'
+                              AND a.canonical_alert_id IS NULL
+                       ) AS stale_claim_count
+                  FROM correlation_worker_status
+                 ORDER BY updated_at DESC
+                 LIMIT 1
+                """
+            ),
+            {
+                "tenant_id": str(tenant_id),
+                "claim_ttl_minutes": int(
+                    getattr(settings, "AISOC_CORRELATION_CLAIM_TTL_MINUTES", 15) or 15
+                ),
+            },
+        )
+        row = result.mappings().first()
+        if isinstance(row, Mapping):
+            heartbeat = dict(row)
+    except Exception as exc:  # noqa: BLE001 - migration or DB outage must not pretend healthy
+        logger.warning(
+            "pipeline.correlation_heartbeat_unavailable",
+            error_type=type(exc).__name__,
+            error=str(exc).replace("\r", " ").replace("\n", " ")[:200],
+        )
+
+    if heartbeat is None:
+        return PipelineStage(
+            stage="correlate",
+            backlog=int(single_event),
+            p95_latency_ms=0.0,
+            error_rate=0.0,
+            status="unknown",
+            worker_status=None,
+            last_seen_at=None,
+            last_success_at=None,
+            last_error=None,
+            runtime_config={},
+        )
+
+    runtime_config_raw = heartbeat.get("runtime_config")
+    if isinstance(runtime_config_raw, str):
+        try:
+            runtime_config_raw = json.loads(runtime_config_raw)
+        except (TypeError, ValueError):
+            runtime_config_raw = {}
+    runtime_config: dict[str, str | int | float | bool] = {}
+    allowed_runtime_keys = {
+        "streaming_mode",
+        "theta",
+        "attach_threshold",
+        "attach_min_evidence_groups",
+        "attach_ambiguity_margin",
+        "attach_age_tier_1_days",
+        "attach_age_tier_2_days",
+        "min_case_alerts",
+        "lookback_hours",
+        "max_alerts_per_cycle",
+        "active_case_max_candidates",
+        "active_case_max_anchors",
+        "reassessment_max_alerts_per_cycle",
+        "reassessment_max_historical_candidates",
+        "normalizer_version",
+        "neo4j_candidate_mode",
+    }
+    if isinstance(runtime_config_raw, Mapping):
+        runtime_config = {
+            key: value
+            for key, value in runtime_config_raw.items()
+            if key in allowed_runtime_keys
+            and isinstance(value, (str, int, float, bool))
+        }
+
+    worker_status = str(heartbeat.get("status") or "unknown")
+    worker_enabled = bool(heartbeat.get("worker_enabled", True))
+    cycles_total = max(0, int(heartbeat.get("cycles_total") or 0))
+    cycles_failed = max(0, int(heartbeat.get("cycles_failed") or 0))
+    stale_claim_count = max(0, int(heartbeat.get("stale_claim_count") or 0))
+    error_rate = round(cycles_failed / cycles_total, 4) if cycles_total else 0.0
+
+    last_seen_at = heartbeat.get("last_seen_at")
+    if isinstance(last_seen_at, str):
+        try:
+            last_seen_at = datetime.fromisoformat(last_seen_at.replace("Z", "+00:00"))
+        except ValueError:
+            last_seen_at = None
+    if isinstance(last_seen_at, datetime) and last_seen_at.tzinfo is None:
+        last_seen_at = last_seen_at.replace(tzinfo=UTC)
+
+    last_success_at = heartbeat.get("last_success_at")
+    if isinstance(last_success_at, str):
+        try:
+            last_success_at = datetime.fromisoformat(last_success_at.replace("Z", "+00:00"))
+        except ValueError:
+            last_success_at = None
+    if isinstance(last_success_at, datetime) and last_success_at.tzinfo is None:
+        last_success_at = last_success_at.replace(tzinfo=UTC)
+
+    raw_error = heartbeat.get("last_error")
+    last_error = (
+        str(raw_error).replace("\r", " ").replace("\n", " ").strip()[:200]
+        if raw_error is not None
+        else None
+    ) or None
+
+    stale_seconds = max(30, int(getattr(settings, "AISOC_CORRELATION_HEARTBEAT_STALE_SECONDS", 300) or 300))
+    stale = False
+    if isinstance(last_seen_at, datetime):
+        stale = (current - last_seen_at).total_seconds() > stale_seconds
+
+    if not worker_enabled or worker_status == "disabled":
+        status = "red"
+    elif worker_status == "stopped":
+        status = "red"
+    elif worker_status == "degraded":
+        status = "red"
+    elif stale:
+        status = "red"
+    elif last_seen_at is None:
         status = "unknown"
-    elif multi_event > 0:
-        status = "green"
-    else:
+    elif worker_status == "started":
         status = "yellow"
+    elif worker_status == "healthy":
+        status = "yellow" if stale_claim_count > 0 else "green"
+    else:
+        status = "unknown"
 
     return PipelineStage(
         stage="correlate",
         backlog=int(single_event),
         p95_latency_ms=0.0,
-        error_rate=0.0,
+        error_rate=error_rate,
         status=status,
+        worker_status=worker_status,
+        last_seen_at=last_seen_at,
+        last_success_at=last_success_at,
+        last_error=last_error,
+        stale_claim_count=stale_claim_count,
+        runtime_config=runtime_config,
     )
 
 
@@ -493,6 +622,7 @@ async def get_pipeline_health(
             user.tenant_id,
             window_start=window_start,
             window_end=window_end,
+            now=now,
         ),
         await _alert_stage(
             db,

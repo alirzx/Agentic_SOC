@@ -58,6 +58,21 @@ const ENTITY_OPTIONS: Array<{ kind: CandidateEntityKind; label: string }> = [
   { kind: 'users', label: 'User' },
   { kind: 'ips', label: 'IP' },
   { kind: 'domains', label: 'Domain' },
+  { kind: 'hashes', label: 'Hash' },
+  { kind: 'process_guids', label: 'Process GUID' },
+  { kind: 'process_names', label: 'Process' },
+  { kind: 'urls', label: 'URL' },
+  { kind: 'files', label: 'File' },
+  { kind: 'registry_keys', label: 'Registry' },
+  { kind: 'commands', label: 'Command' },
+  { kind: 'user_agents', label: 'User agent' },
+  { kind: 'signatures', label: 'Signature' },
+  { kind: 'email_addresses', label: 'Email' },
+  { kind: 'email_subjects', label: 'Email subject' },
+  { kind: 'services', label: 'Service' },
+  { kind: 'registry_values', label: 'Registry value' },
+  { kind: 'cloud_resources', label: 'Cloud resource' },
+  { kind: 'certificates', label: 'Certificate' },
   { kind: 'techniques', label: 'ATT&CK' },
 ];
 
@@ -278,7 +293,7 @@ export function CandidateFilterBar({
       {/* Entity evidence + severity */}
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
         <div className="flex items-center gap-2">
-          <InfoTip label="Show only candidates that contain every selected kind of evidence. Host/User/IP/Domain come from the correlation observations (llm_payload), ATT&CK from the alert's MITRE annotations. Selecting two kinds requires both.">
+          <InfoTip label="Show only candidates that contain every selected kind of evidence. Entity kinds come from typed correlation observations in llm_payload; ATT&CK comes from alert annotations. Selecting two kinds requires both.">
             <span className="text-xs font-medium text-gray-400">Evidence</span>
           </InfoTip>
           <div className="flex flex-wrap gap-1.5">

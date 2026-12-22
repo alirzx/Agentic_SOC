@@ -19,6 +19,7 @@ from app.api.v1.endpoints import (
     autonomy_policy,
     business_context,
     case_graph_views,
+    case_merge,
     case_tkg_evaluation,
     tkg_graph,
     tkg_knowledge,
@@ -26,6 +27,7 @@ from app.api.v1.endpoints import (
     community,
     compliance,
     connectors,
+    correlation_rebuild,
     correlation_rules,
     costs,
     data_lifecycle,
@@ -58,6 +60,7 @@ from app.api.v1.endpoints import (
     llm_status,
     marketplace,
     metrics,
+    mitre,
     mssp,
     nl_detection,
     nl_query,
@@ -100,6 +103,9 @@ api_router.include_router(alerts.router)
 # Structured AI explainer (POST /alerts/{id}/explain) — single-shot
 # JSON envelope counterpart to the agent service's NDJSON stream.
 api_router.include_router(alert_explain.router)
+# Register static /cases/merge-* routes before the existing /cases/{case_id}
+# detail route so Starlette cannot consume "merge-candidates" as a case id.
+api_router.include_router(case_merge.router)
 api_router.include_router(cases.router)
 api_router.include_router(case_graph_views.router)
 api_router.include_router(soc_funnel.router)
@@ -111,6 +117,7 @@ api_router.include_router(soc_funnel.router)
 api_router.include_router(attack_chain.router)
 api_router.include_router(connectors.router)
 api_router.include_router(correlation_rules.router)
+api_router.include_router(correlation_rebuild.router)
 # Hosted OAuth one-click for connectors (Workstream 2 of AI Stack plan).
 # /oauth/start mints a state nonce + 302 to the provider; /oauth/callback
 # swaps the code, encrypts tokens via the credential vault, and lands the
@@ -143,6 +150,7 @@ api_router.include_router(metrics.router)
 # the PipelineHealth schema declared in endpoints/metrics.py so the funnel
 # and pipeline-health widgets on /dashboard speak the same language.
 api_router.include_router(health.router)
+api_router.include_router(mitre.router)
 # SOC Insights aggregator (T3.1 — v8.0 parallel team plan).
 # Backs apps/web/src/app/(app)/dashboards/soc-insights/page.tsx with a
 # single deterministic payload (7 tiles + sparklines + delta vs the

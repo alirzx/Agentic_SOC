@@ -25,7 +25,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -59,12 +58,6 @@ _SIBLING_CAP = 100
 # Max lookback for board / backfill / reportable (30 days). A 7d cap left
 # multi-day ingest floods stuck at ``ingested`` with no way to advance them.
 FUNNEL_MAX_WINDOW_HOURS = 720
-# Soft display-dedupe runs on every board load (and backfill). Throttle keeps
-# concurrent UI refreshes from re-scanning the whole alerts table too often.
-_AUTO_DEDUPE_INTERVAL_S = 15.0
-_last_auto_dedupe_monotonic: dict[str, float] = {}
-
-
 def legacy_case_writes_enabled() -> bool:
     """Legacy backfill writer opt-in; canonical writer-only mode wins."""
     writer_only = os.getenv("AISOC_CORRELATION_CASE_WRITER_ONLY", "1").strip().lower()
@@ -216,8 +209,7 @@ def derive_funnel_stage(
             str(t).lower() for t in (tags.get("labels") or [])
         }
     if disposition in {"false_positive", "benign", "benign_true_positive"} or tag_fp:
-        if not alert.get("case_id"):
-            return "suppressed"
+        return "suppressed"
     if alert.get("case_id"):
         if has_external_ref:
             return "jira_pushed"
@@ -844,19 +836,10 @@ async def run_backfill(db: AsyncSession, *, tenant_id: uuid.UUID, hours: int = 2
             disposition=created["disposition"],
         )
 
-    # Soft display-dedupe into the Deduplicated column so analysts never need
-    # the manual "Remove duplicates" click after a large Splunk wave.
-    dedupe: dict[str, Any] = {}
-    try:
-        from app.services.exact_dedupe import dedupe_exact
-
-        dedupe = await dedupe_exact(db, tenant_id=tenant_id, dry_run=False)
-    except Exception as exc:  # noqa: BLE001 — dedupe must not fail the backfill
-        logger.warning(
-            "run_backfill.auto_dedupe_failed",
-            error=str(exc).replace("\r", " ").replace("\n", " ")[:300],
-        )
-        await db.rollback()
+    dedupe: dict[str, Any] = {
+        "deferred": True,
+        "reason": "explicit_dedupe_required",
+    }
     return {
         "window_hours": hours,
         "alerts_scanned": len(rows),
@@ -998,31 +981,6 @@ async def _open_runbook_tasks(
 async def funnel_board(db: AsyncSession, *, tenant_id: uuid.UUID, hours: int = 24) -> dict[str, Any]:
     """Stage counts + sample alerts for the SOC Funnel UI board."""
     from app.services.funnel_stages import BOARD_ORDER, STAGE_LABELS
-
-    # Soft-dedupe on a short throttle so the Deduplicated column stays current
-    # without a manual "Remove duplicates" click after every Splunk wave.
-    tid_key = str(tenant_id)
-    now_mono = time.monotonic()
-    last = _last_auto_dedupe_monotonic.get(tid_key, 0.0)
-    if now_mono - last >= _AUTO_DEDUPE_INTERVAL_S:
-        _last_auto_dedupe_monotonic[tid_key] = now_mono
-        try:
-            from app.services.exact_dedupe import dedupe_exact
-
-            await dedupe_exact(db, tenant_id=tenant_id, dry_run=False)
-        except Exception as exc:  # noqa: BLE001 — board must still render
-            logger.warning(
-                "funnel_board.auto_dedupe_failed",
-                error=str(exc).replace("\r", " ").replace("\n", " ")[:300],
-            )
-            rb = getattr(db, "rollback", None)
-            if callable(rb):
-                try:
-                    result = rb()
-                    if hasattr(result, "__await__"):
-                        await result  # type: ignore[misc]
-                except Exception:  # noqa: BLE001
-                    pass
 
     since = _window_since(hours)
     tasks_by_alert, tasks_by_stage = await _open_runbook_tasks(

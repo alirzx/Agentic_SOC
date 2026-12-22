@@ -29,8 +29,8 @@ CORROBORATION_MIN_FACTS = 2
 #: allowed to *confirm* (below it we say ``needs_more_evidence``).
 MIN_COVERAGE_FOR_CONFIRM = 0.6
 
-#: The canonical pass was stored before the soft-dedup witnesses were pushed, so
-#: a verdict exists even while the graph is still materialising them.
+#: A canonical-winner-only pass is stored before the graph is fully covered,
+#: preserving a verdict if graph materialisation remains incomplete.
 R_CANONICAL_ONLY = "canonical_only_verdict"
 #: The operator ended the wait from the panel: scored with alerts still queued.
 R_WAIT_SKIPPED = "materialise_wait_skipped"
@@ -39,7 +39,7 @@ R_WAIT_TIMEOUT = "materialise_wait_timeout"
 
 #: Payload caps (the TKG accepts 1 MiB per record; stay far below).
 #: The graph accepts a 1 MiB record body; the bundle stays below it with margin.
-#: A large case (hundreds of soft-dedup witnesses) is compacted first and only
+#: A large case (hundreds of hidden dedup occurrences) is compacted first and only
 #: refused if even the compact form does not fit.
 MAX_ALERTS = 500
 MAX_PAYLOAD_CHARS = 700_000

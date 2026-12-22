@@ -41,6 +41,9 @@ export interface TimelineEventLike {
   payload_title?: string | null;
   severity?: string | null;
   time?: string | null;
+  deduplicated?: boolean;
+  occurrence_count?: number | null;
+  canonical_alert_id?: string | null;
 }
 
 export interface EntityTimelineEvent {
@@ -49,6 +52,9 @@ export interface EntityTimelineEvent {
   title: string;
   severity: string | null;
   observation: string | null;
+  deduplicated: boolean;
+  canonicalAlertId?: string | null;
+  occurrenceCount: number | null;
 }
 
 export interface EntityTimelineObservation {
@@ -104,8 +110,22 @@ export function buildEntityTimeline(
   );
   const keys = new Set(touching.map((observation) => observation.observation_key));
 
+  const canonicalObservationByAlert = new Map<string, string>();
+  for (const event of timeline) {
+    if (event.deduplicated) continue;
+    if (event.alert_id && event.observation_key) {
+      canonicalObservationByAlert.set(event.alert_id, event.observation_key);
+    }
+  }
+
   const events: EntityTimelineEvent[] = timeline
     .filter((event) => {
+      if (event.deduplicated) {
+        const canonicalKey = event.canonical_alert_id
+          ? canonicalObservationByAlert.get(event.canonical_alert_id)
+          : null;
+        return Boolean(canonicalKey && keys.has(canonicalKey));
+      }
       if (event.observation_key) return keys.has(event.observation_key);
       return false;
     })
@@ -115,6 +135,9 @@ export function buildEntityTimeline(
       title: event.payload_title || event.title || event.alert_id,
       severity: event.severity ?? null,
       observation: event.observation_key ?? null,
+      deduplicated: event.deduplicated === true,
+      canonicalAlertId: event.canonical_alert_id ?? null,
+      occurrenceCount: event.occurrence_count ?? null,
     }))
     .sort((a, b) => timeValue(a.at) - timeValue(b.at) || a.alertId.localeCompare(b.alertId));
 
@@ -141,6 +164,76 @@ export function buildEntityTimeline(
       (a, b) => a.sortAt - b.sortAt || a.key.localeCompare(b.key)
     )
     .map(({ sortAt: _sortAt, ...observation }) => observation);
+
+  return {
+    firstObservation: described[0] ?? null,
+    events,
+    observations: described,
+  };
+}
+
+/**
+ * Like buildEntityTimeline but matches observations by key set rather than
+ * entity fields — used for synthetic nodes (e.g. time_window) that carry
+ * their associated observation_keys directly.
+ */
+export function buildTimelineFromObservationKeys(
+  keys: readonly string[],
+  observations: readonly ObservationLike[],
+  timeline: readonly TimelineEventLike[]
+): EntityTimeline {
+  const keySet = new Set(keys);
+  const touching = observations.filter((obs) => keySet.has(obs.observation_key));
+  const touchingKeys = new Set(touching.map((obs) => obs.observation_key));
+
+  const canonicalObservationByAlert = new Map<string, string>();
+  for (const event of timeline) {
+    if (event.deduplicated) continue;
+    if (event.alert_id && event.observation_key) {
+      canonicalObservationByAlert.set(event.alert_id, event.observation_key);
+    }
+  }
+
+  const events: EntityTimelineEvent[] = timeline
+    .filter((event) => {
+      if (event.deduplicated) {
+        const canonicalKey = event.canonical_alert_id
+          ? canonicalObservationByAlert.get(event.canonical_alert_id)
+          : null;
+        return Boolean(canonicalKey && touchingKeys.has(canonicalKey));
+      }
+      return Boolean(event.observation_key && touchingKeys.has(event.observation_key));
+    })
+    .map((event) => ({
+      alertId: event.alert_id,
+      at: event.time ?? null,
+      title: event.payload_title || event.title || event.alert_id,
+      severity: event.severity ?? null,
+      observation: event.observation_key ?? null,
+      deduplicated: event.deduplicated === true,
+      canonicalAlertId: event.canonical_alert_id ?? null,
+      occurrenceCount: event.occurrence_count ?? null,
+    }))
+    .sort((a, b) => timeValue(a.at) - timeValue(b.at) || a.alertId.localeCompare(b.alertId));
+
+  const described: EntityTimelineObservation[] = touching
+    .map((obs) => {
+      const own = events.filter((e) => e.observation === obs.observation_key);
+      const earliestEvent = own
+        .map((e) => timeValue(e.at))
+        .filter((v) => Number.isFinite(v))
+        .sort((a, b) => a - b)[0];
+      const earliest = Math.min(timeValue(obs.first_seen), earliestEvent ?? Number.POSITIVE_INFINITY);
+      return {
+        key: obs.observation_key,
+        role: obs.role ?? null,
+        at: Number.isFinite(earliest) ? new Date(earliest).toISOString() : null,
+        events: own.length,
+        sortAt: earliest,
+      };
+    })
+    .sort((a, b) => a.sortAt - b.sortAt || a.key.localeCompare(b.key))
+    .map(({ sortAt: _sortAt, ...obs }) => obs);
 
   return {
     firstObservation: described[0] ?? null,

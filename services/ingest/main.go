@@ -64,7 +64,7 @@ func main() {
 	// T1.1 (v8.0) — ingest-side graph writer. Runs in fan-out: failures in
 	// the graph writer NEVER block fusion ingest; the writer's queue is
 	// bounded and drops on full + emits a metric.
-	if cfg.GraphEnabled {
+	if cfg.IngestNeo4jGraphEnabled {
 		gctx, gcancel := context.WithTimeout(context.Background(), 10*time.Second)
 		gw, err := graph.New(gctx, graph.Config{
 			URI:           cfg.Neo4jURI,
@@ -135,7 +135,7 @@ func main() {
 			}
 		}
 	} else {
-		log.Info().Msg("graph: writer disabled (AISOC_GRAPH_ENABLED!=true)")
+		log.Info().Msg("graph: writer disabled (AISOC_INGEST_NEO4J_GRAPH_ENABLED!=true)")
 	}
 
 	// Workstream 6 — universal capture push paths.

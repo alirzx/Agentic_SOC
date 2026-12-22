@@ -10,6 +10,7 @@
 import { useMemo, useState } from 'react';
 import type { AlertScope, CandidateObservation, CandidateScopeEcho } from '@/hooks/useCaseCandidates';
 import { killChainCoverage, techniqueChips } from '@/lib/attackCoverage';
+import { mitreCatalogTechniqueName, useMitreCatalog } from '@/lib/mitreCatalog';
 
 /**
  * Alert scope bar.
@@ -328,6 +329,7 @@ export function AttackCoverageStrip({
   observations: CandidateObservation[];
   fallbackTechniques: string[];
 }) {
+  const { techniques: mitreTechniques } = useMitreCatalog();
   const chips = useMemo(() => {
     const built = techniqueChips(observations.map((observation) => observation.techniques ?? []));
     if (built.length > 0) return built;
@@ -348,21 +350,24 @@ export function AttackCoverageStrip({
       {chips.length > 0 && (
         <div className="flex flex-wrap items-baseline gap-1.5 text-[11px]">
           <span className="mr-1 uppercase tracking-wide text-gray-500">MITRE</span>
-          {chips.map((chip) => (
-            <span
-              key={chip.id}
-              title={`${chip.id}${chip.name ? ` — ${chip.name}` : ' (not in the shipped catalog)'}${
-                chip.tactics.length ? ` · ${chip.tactics.join(', ')}` : ''
-              }`}
-              className="inline-flex max-w-[260px] items-center gap-1 truncate rounded border border-red-500/25 bg-red-500/10 px-1.5 py-0.5"
-            >
-              <span className="font-mono text-red-300">{chip.id}</span>
-              {chip.name && <span className="truncate text-red-200/80">{chip.name}</span>}
-              {chip.count > 1 && (
-                <span className="tabular-nums text-red-400/70">×{chip.count}</span>
-              )}
-            </span>
-          ))}
+          {chips.map((chip) => {
+            const canonicalName = mitreCatalogTechniqueName(chip.id, mitreTechniques);
+            return (
+              <span
+                key={chip.id}
+                title={`${chip.id} — ${canonicalName}${
+                  chip.tactics.length ? ` · ${chip.tactics.join(', ')}` : ''
+                }`}
+                className="inline-flex max-w-[260px] items-center gap-1 truncate rounded border border-red-500/25 bg-red-500/10 px-1.5 py-0.5"
+              >
+                <span className="font-mono text-red-300">{chip.id}</span>
+                <span className="truncate text-red-200/80">{canonicalName}</span>
+                {chip.count > 1 && (
+                  <span className="tabular-nums text-red-400/70">×{chip.count}</span>
+                )}
+              </span>
+            );
+          })}
         </div>
       )}
 

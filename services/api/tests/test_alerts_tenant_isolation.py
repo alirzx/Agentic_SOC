@@ -316,6 +316,10 @@ _LIST_ALERTS_DEFAULTS: dict[str, Any] = {
     "confidence_label": None,
     "funnel_stage": None,
     "disposition": None,
+    "case_state": None,
+    "rule_names": None,
+    "connector_ids": None,
+    "include_facets": False,
 }
 
 
@@ -353,6 +357,142 @@ async def test_list_alerts_with_filters_keeps_tenant_scope() -> None:
     for sql, _params in alerts_stmts:
         normalized = re.sub(r"\s+", " ", sql).lower()
         assert "tenant_id" in normalized, f"alerts statement missing tenant_id: {sql}"
+
+
+def test_list_alerts_accepts_manual_case_page_size_500() -> None:
+    from app.api.v1.endpoints.alerts import router
+
+    route = next(
+        route
+        for route in router.routes
+        if getattr(route, "path", None) == "/alerts"
+        and "GET" in getattr(route, "methods", set())
+    )
+    page_size_param = next(
+        param
+        for param in route.dependant.query_params
+        if param.name == "page_size"
+    )
+    upper_bound = next(
+        metadata
+        for metadata in page_size_param.field_info.metadata
+        if hasattr(metadata, "le")
+    )
+
+    assert upper_bound.le == 500
+
+
+@pytest.mark.asyncio
+async def test_list_alerts_uncased_filter_requires_canonical_unowned_alerts() -> None:
+    user = _user()
+    db = _mk_db([0, []])
+
+    await list_alerts(
+        current_user=user,
+        db=db,
+        **{**_LIST_ALERTS_DEFAULTS, "case_state": "uncased"},
+    )
+
+    alerts_stmts = [
+        (sql, params)
+        for sql, params in db.executed
+        if "alerts" in re.sub(r"\s+", " ", sql).lower()
+    ]
+    assert len(alerts_stmts) == 2
+    for sql, params in alerts_stmts:
+        normalized = re.sub(r"\s+", " ", sql).lower()
+        assert "tenant_id" in normalized
+        assert "case_id is null" in normalized
+        assert "canonical_alert_id is null" in normalized
+        assert "funnel_stage is distinct from" in normalized
+        assert "deduplicated" in params.values()
+        assert user.tenant_id in params.values()
+
+
+@pytest.mark.asyncio
+async def test_list_alerts_waiting_disposition_filters_untriaged_alerts() -> None:
+    user = _user()
+    db = _mk_db([0, []])
+
+    await list_alerts(
+        current_user=user,
+        db=db,
+        **{
+            **_LIST_ALERTS_DEFAULTS,
+            "case_state": "uncased",
+            "disposition": "waiting",
+        },
+    )
+
+    alerts_stmts = [
+        (sql, params)
+        for sql, params in db.executed
+        if "alerts" in re.sub(r"\s+", " ", sql).lower()
+    ]
+    assert len(alerts_stmts) == 2
+    for sql, _params in alerts_stmts:
+        normalized = re.sub(r"\s+", " ", sql).lower()
+        assert "disposition" in normalized
+        assert "is null" in normalized or "btrim" in normalized
+
+
+@pytest.mark.asyncio
+async def test_list_alerts_uncased_facets_support_rule_and_connector_filters() -> None:
+    user = _user()
+    connector_id = uuid.uuid4()
+    rule_rows = [("ESCU - Rule A", 7), ("ESCU - Rule B", 3)]
+    connector_rows = [(connector_id, "Splunk SIEM", 10)]
+    db = _mk_db([0, [], rule_rows, connector_rows])
+
+    response = await list_alerts(
+        current_user=user,
+        db=db,
+        **{
+            **_LIST_ALERTS_DEFAULTS,
+            "case_state": "uncased",
+            "rule_names": ["ESCU - Rule A", "ESCU - Rule B"],
+            "connector_ids": [connector_id],
+            "include_facets": True,
+        },
+    )
+
+    assert [facet.value for facet in response.facets.rule_names] == [
+        "ESCU - Rule A",
+        "ESCU - Rule B",
+    ]
+    assert [facet.count for facet in response.facets.rule_names] == [7, 3]
+    assert response.facets.connectors[0].value == str(connector_id)
+    assert response.facets.connectors[0].label == "Splunk SIEM"
+    assert response.facets.connectors[0].count == 10
+
+    normalized = [re.sub(r"\s+", " ", sql).lower() for sql, _params in db.executed]
+    assert all("tenant_id" in statement for statement in normalized)
+    list_statements = normalized[:2]
+    assert all("rule_name in" in statement for statement in list_statements)
+    assert all("connector_id in" in statement for statement in list_statements)
+    assert "group by alerts.rule_name" in normalized[2]
+    assert "group by connectors.id, connectors.name" in normalized[3]
+
+
+@pytest.mark.asyncio
+async def test_list_alert_exposes_lightweight_rule_title_from_llm_payload() -> None:
+    from app.api.v1.endpoints.alerts import _to_alert_response
+
+    alert = _alert(
+        uuid.uuid4(),
+        rule_name="ESCU - Windows Suspicious C2 Named Pipe - Rule",
+        llm_payload={
+            "rule": {
+                "title": "An instance of Discord.exe on win-dc-1",
+            },
+        },
+    )
+
+    response = _to_alert_response(alert)
+
+    assert response.rule_name == "ESCU - Windows Suspicious C2 Named Pipe - Rule"
+    assert response.rule_title == "An instance of Discord.exe on win-dc-1"
+    assert not hasattr(response, "llm_payload")
 
 
 @pytest.mark.asyncio

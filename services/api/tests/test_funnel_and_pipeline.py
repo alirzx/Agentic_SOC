@@ -78,6 +78,15 @@ def _execute_result_all(rows: list) -> MagicMock:
     return result
 
 
+def _execute_result_first(row: dict | None) -> MagicMock:
+    """Mock a SQLAlchemy result whose mappings().first() is row."""
+    mappings = MagicMock()
+    mappings.first = MagicMock(return_value=row)
+    result = MagicMock()
+    result.mappings = MagicMock(return_value=mappings)
+    return result
+
+
 def _scalars_all_result(values: list) -> MagicMock:
     """Mock ``await db.execute(...).scalars().all()`` returning ``values``."""
     scalars = MagicMock()
@@ -791,14 +800,14 @@ class TestFuseStage:
 
 
 class TestCorrelateStage:
-    """Correlation health: backlog = single-event alerts; status by mix."""
+    """Correlation health: backlog is alert evidence; status comes from the worker heartbeat."""
 
     @pytest.mark.asyncio
-    async def test_no_alerts_returns_unknown(self) -> None:
+    async def test_no_heartbeat_returns_unknown(self) -> None:
         from app.api.v1.endpoints.health import _correlate_stage
 
         db = MagicMock()
-        # single_event=0, multi_event=0.
+        db.execute = AsyncMock(return_value=_execute_result_first(None))
         db.scalar = AsyncMock(side_effect=[0, 0])
         now = datetime.now(UTC)
         stage = await _correlate_stage(
@@ -810,34 +819,34 @@ class TestCorrelateStage:
         assert stage.stage == "correlate"
         assert stage.status == "unknown"
         assert stage.backlog == 0
+        assert stage.worker_status is None
 
     @pytest.mark.asyncio
-    async def test_only_single_event_alerts_returns_yellow(self) -> None:
-        # Correlation engine isn't producing multi-event alerts —
-        # backlog = single-event count, status = yellow.
+    async def test_healthy_fresh_worker_returns_green_with_backlog(self) -> None:
         from app.api.v1.endpoints.health import _correlate_stage
 
         db = MagicMock()
-        # single_event=7, multi_event=0.
-        db.scalar = AsyncMock(side_effect=[7, 0])
         now = datetime.now(UTC)
-        stage = await _correlate_stage(
-            db,
-            uuid.uuid4(),
-            window_start=now - timedelta(hours=1),
-            window_end=now,
+        db.execute = AsyncMock(
+            return_value=_execute_result_first(
+                {
+                    "status": "healthy",
+                    "worker_enabled": True,
+                    "last_seen_at": now - timedelta(seconds=30),
+                    "last_success_at": now - timedelta(seconds=45),
+                    "last_error_at": None,
+                    "last_error": None,
+                    "cycles_total": 100,
+                    "cycles_failed": 2,
+                    "runtime_config": {
+                        "streaming_mode": "enforce",
+                        "theta": 3,
+                        "attach_threshold": 4,
+                    },
+                }
+            )
         )
-        assert stage.status == "yellow"
-        assert stage.backlog == 7
-
-    @pytest.mark.asyncio
-    async def test_mixed_alerts_returns_green_with_backlog(self) -> None:
-        from app.api.v1.endpoints.health import _correlate_stage
-
-        db = MagicMock()
-        # 3 still-single + 2 already-correlated → green, backlog=3.
-        db.scalar = AsyncMock(side_effect=[3, 2])
-        now = datetime.now(UTC)
+        db.scalar = AsyncMock(side_effect=[7, 0])
         stage = await _correlate_stage(
             db,
             uuid.uuid4(),
@@ -845,7 +854,134 @@ class TestCorrelateStage:
             window_end=now,
         )
         assert stage.status == "green"
+        assert stage.backlog == 7
+        assert stage.worker_status == "healthy"
+        assert stage.error_rate == 0.02
+        assert stage.runtime_config["streaming_mode"] == "enforce"
+        assert stage.runtime_config["attach_threshold"] == 4
+
+    @pytest.mark.asyncio
+    async def test_healthy_worker_with_stale_claims_returns_yellow(self) -> None:
+        from app.api.v1.endpoints.health import _correlate_stage
+
+        db = MagicMock()
+        now = datetime.now(UTC)
+        db.execute = AsyncMock(
+            return_value=_execute_result_first(
+                {
+                    "status": "healthy",
+                    "worker_enabled": True,
+                    "last_seen_at": now - timedelta(seconds=30),
+                    "last_success_at": now - timedelta(seconds=45),
+                    "last_error_at": None,
+                    "last_error": None,
+                    "cycles_total": 100,
+                    "cycles_failed": 0,
+                    "stale_claim_count": 12,
+                }
+            )
+        )
+        db.scalar = AsyncMock(side_effect=[7])
+        stage = await _correlate_stage(
+            db,
+            uuid.uuid4(),
+            window_start=now - timedelta(hours=1),
+            window_end=now,
+            now=now,
+        )
+        assert stage.status == "yellow"
+        assert stage.worker_status == "healthy"
+        assert stage.stale_claim_count == 12
+
+    @pytest.mark.asyncio
+    async def test_recent_started_worker_returns_yellow(self) -> None:
+        from app.api.v1.endpoints.health import _correlate_stage
+
+        db = MagicMock()
+        now = datetime.now(UTC)
+        db.execute = AsyncMock(
+            return_value=_execute_result_first(
+                {
+                    "status": "started",
+                    "worker_enabled": True,
+                    "last_seen_at": now - timedelta(seconds=20),
+                    "last_success_at": None,
+                    "last_error_at": None,
+                    "last_error": None,
+                    "cycles_total": 0,
+                    "cycles_failed": 0,
+                }
+            )
+        )
+        db.scalar = AsyncMock(side_effect=[3, 0])
+        stage = await _correlate_stage(
+            db,
+            uuid.uuid4(),
+            window_start=now - timedelta(hours=1),
+            window_end=now,
+        )
+        assert stage.status == "yellow"
         assert stage.backlog == 3
+
+    @pytest.mark.asyncio
+    async def test_stale_worker_returns_red(self) -> None:
+        from app.api.v1.endpoints.health import _correlate_stage
+
+        db = MagicMock()
+        now = datetime.now(UTC)
+        db.execute = AsyncMock(
+            return_value=_execute_result_first(
+                {
+                    "status": "healthy",
+                    "worker_enabled": True,
+                    "last_seen_at": now - timedelta(minutes=20),
+                    "last_success_at": now - timedelta(minutes=21),
+                    "last_error_at": None,
+                    "last_error": None,
+                    "cycles_total": 50,
+                    "cycles_failed": 0,
+                }
+            )
+        )
+        db.scalar = AsyncMock(side_effect=[2, 1])
+        stage = await _correlate_stage(
+            db,
+            uuid.uuid4(),
+            window_start=now - timedelta(hours=1),
+            window_end=now,
+        )
+        assert stage.status == "red"
+        assert stage.backlog == 2
+
+    @pytest.mark.asyncio
+    async def test_disabled_worker_returns_red(self) -> None:
+        from app.api.v1.endpoints.health import _correlate_stage
+
+        db = MagicMock()
+        now = datetime.now(UTC)
+        db.execute = AsyncMock(
+            return_value=_execute_result_first(
+                {
+                    "status": "disabled",
+                    "worker_enabled": False,
+                    "last_seen_at": now,
+                    "last_success_at": None,
+                    "last_error_at": None,
+                    "last_error": None,
+                    "cycles_total": 0,
+                    "cycles_failed": 0,
+                }
+            )
+        )
+        db.scalar = AsyncMock(side_effect=[0, 0])
+        stage = await _correlate_stage(
+            db,
+            uuid.uuid4(),
+            window_start=now - timedelta(hours=1),
+            window_end=now,
+        )
+        assert stage.status == "red"
+        assert stage.worker_status == "disabled"
 
 
 class TestAlertStage:

@@ -7,6 +7,7 @@ import { Skeleton } from '@/components/ui/Skeleton';
 import { useTenant } from '@/components/layout/TenantProvider';
 import { investigationPollDelay, useInvestigationPolling } from '@/lib/investigationPolling';
 import { ledgerApi } from '@/lib/api';
+import { caseTkgApi, type TkgHealth } from '@/lib/caseTkg';
 import { type KnowledgeResource, tkgKnowledgeApi } from '@/lib/tkgKnowledge';
 
 import { TkgEvaluationPanel } from './TkgEvaluationPanel';
@@ -24,17 +25,68 @@ function errorLabel(error: unknown) {
 
 export function TkgCoverage({ kind, resourceId }: { kind: KnowledgeResource; resourceId: string }) {
   const workspace = useTenant().current?.id;
+  const [sending, setSending] = useState(false);
+  const [sendStatus, setSendStatus] = useState<string | null>(null);
   const { data, error, isLoading, mutate } = useSWR(
     workspace ? ['tkg.coverage', workspace, kind, resourceId] as const : null,
     ([, tenant, resourceKind, id]) => tkgKnowledgeApi.coverage(tenant, resourceKind, id),
     readOptions,
   );
+  const health = useSWR<TkgHealth>(
+    workspace && kind === 'case' ? ['tkg.case-health', workspace] as const : null,
+    () => caseTkgApi.health(),
+    readOptions,
+  );
+
+  async function sendAlerts() {
+    if (kind !== 'case' || sending) return;
+    setSending(true);
+    setSendStatus(null);
+    try {
+      const result = await caseTkgApi.sync(resourceId, {
+        dryRun: false,
+        deliveryScope: 'canonical',
+        limit: 25,
+        delayS: 0,
+      });
+      if (!result.ok) {
+        setSendStatus(result.detail ?? result.reason ?? 'TKG send failed');
+      } else {
+        setSendStatus(`${result.sent.length} sent · ${result.counts.already_in_graph ?? 0} already in graph · ${result.counts.materialized ?? 0} materialized`);
+        await mutate();
+      }
+    } catch (sendError) {
+      setSendStatus(errorLabel(sendError));
+    } finally {
+      setSending(false);
+    }
+  }
+
   if (!workspace) return <p role="status">Select a workspace to load knowledge coverage.</p>;
   if (error) return <p role="status">{errorLabel(error)} <button className="underline" onClick={() => void mutate()}>Retry</button></p>;
   if (isLoading) return <Skeleton className="h-24 w-full" />;
   if (!data) return null;
+
+  const canSend = kind === 'case'
+    && health.data?.allow_send === true
+    && health.data.configured
+    && (data.eligible_alerts > 0 || Number(health.data.counts?.nodes ?? -1) === 0);
+
   return <>
-    <div className="flex justify-end"><button className="text-xs underline" onClick={() => void mutate()}>Refresh delivery status</button></div>
+    <div className="flex flex-wrap items-center justify-end gap-2">
+      {canSend && (
+        <button
+          type="button"
+          onClick={() => void sendAlerts()}
+          disabled={sending}
+          className="rounded border border-emerald-500/40 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-500/10 disabled:cursor-not-allowed disabled:opacity-50 dark:text-emerald-300"
+        >
+          {sending ? 'Sending alerts…' : 'Send case alerts to TKG'}
+        </button>
+      )}
+      <button className="text-xs underline" onClick={() => void mutate()}>Refresh delivery status</button>
+    </div>
+    {sendStatus && <p role="status" className="mt-2 text-right text-xs text-slate-600 dark:text-slate-400">{sendStatus}</p>}
     <KnowledgeCoverageView coverage={data} compact={kind === 'alert'} />
   </>;
 }

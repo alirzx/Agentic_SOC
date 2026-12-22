@@ -23,8 +23,26 @@ CREATE INDEX IF NOT EXISTS idx_workspace_memberships_user
 CREATE INDEX IF NOT EXISTS idx_workspace_memberships_tenant
     ON workspace_memberships (tenant_id);
 
-INSERT INTO workspace_memberships (user_id, tenant_id, role)
-SELECT u.id, u.tenant_id, 'owner'
+ALTER TABLE workspace_memberships
+    ALTER COLUMN id SET DEFAULT gen_random_uuid(),
+    ALTER COLUMN role SET DEFAULT 'member',
+    ALTER COLUMN created_at SET DEFAULT now(),
+    ALTER COLUMN updated_at SET DEFAULT now();
+
+UPDATE workspace_memberships
+SET created_at = COALESCE(created_at, now())
+WHERE created_at IS NULL;
+
+UPDATE workspace_memberships
+SET updated_at = COALESCE(updated_at, now())
+WHERE updated_at IS NULL;
+
+ALTER TABLE workspace_memberships
+    ALTER COLUMN created_at SET NOT NULL,
+    ALTER COLUMN updated_at SET NOT NULL;
+
+INSERT INTO workspace_memberships (id, user_id, tenant_id, role)
+SELECT gen_random_uuid(), u.id, u.tenant_id, 'owner'
   FROM users u
  WHERE u.tenant_id IS NOT NULL
 ON CONFLICT (user_id, tenant_id) DO NOTHING;

@@ -2,7 +2,7 @@
 
 This module is deliberately dependency-free (stdlib only) and side-effect free so
 it can be exercised against real alert fixtures — including the 166-notable
-corpus captured on 2026-11-08 — without a database, a graph, or a running
+real captured payloads — without a database, a graph, or a running
 service. Everything downstream of it (observations, scoring, case creation)
 consumes :class:`ExtractedKeys` and nothing else.
 
@@ -30,10 +30,37 @@ import ipaddress
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-NORMALIZER_VERSION = "2.0.0"
+from app._vendor.correlation_core import SYSTEM_SIDS, normalize_account_identity
+from app.normalizer.spl_schema import ENTITY_KINDS
+
+NORMALIZER_VERSION = "2.4.3"
+
+_ENTITY_ARTIFACT_KINDS = frozenset(ENTITY_KINDS[11:])
+_HOST_LOCAL_KINDS = frozenset(
+    {
+        "process_guid",
+        "process_name",
+        "file",
+        "registry",
+        "command",
+        "service",
+        "registry_value",
+    }
+)
+_ARTIFACT_LIMITS: dict[str, int] = {
+    "user_agent": 512,
+    "signature": 256,
+    "email_address": 320,
+    "email_subject": 256,
+    "service": 256,
+    "registry_value": 512,
+    "cloud_resource": 512,
+    "certificate": 256,
+}
 
 # ── Key classes (doc §4.1) ──────────────────────────────────────────────────
 WEIGHT_STRONG = 3
@@ -42,7 +69,7 @@ WEIGHT_WEAK = 1
 
 #: Kinds emitted by this module. ``process_guid`` is scoped to a host by the
 #: observation layer, matching the doc's "process_guid inside a host" rule.
-KINDS: tuple[str, ...] = ("host", "user", "ip", "domain", "hash", "process_guid")
+KINDS: tuple[str, ...] = ENTITY_KINDS
 
 # ── Calibration (doc §9) ────────────────────────────────────────────────────
 T_USER_COMMON = 50  # freq/30d above which a user is "high frequency"
@@ -88,17 +115,6 @@ PLACEHOLDERS: frozenset[str] = frozenset(
     }
 )
 
-#: Windows accounts that identify the OS itself, not a human or service owner.
-SYSTEM_SIDS: frozenset[str] = frozenset(
-    {
-        "s-1-0-0",  # nobody
-        "s-1-5-7",  # anonymous logon
-        "s-1-5-18",  # SYSTEM
-        "s-1-5-19",  # LOCAL SERVICE
-        "s-1-5-20",  # NETWORK SERVICE
-    }
-)
-
 #: Processes that are filtered before any scoring (doc §4.1 list). These are the
 #: OS plumbing processes that appear as ``SourceImage`` on almost every Sysmon
 #: event; treating them as an entity collapses unrelated incidents.
@@ -121,8 +137,6 @@ SYSTEM_PROCESSES: frozenset[str] = frozenset(
 #: Commercial / vendor infrastructure that is weak evidence on its own.
 COMMON_DOMAINS: frozenset[str] = frozenset(
     {
-        "3cx.com",
-        "www.3cx.com",
         "microsoft.com",
         "windows.com",
         "windowsupdate.com",
@@ -283,7 +297,47 @@ _IP_HINTS: frozenset[str] = frozenset(
         "destination_ip",
     }
 )
-_DOMAIN_HINTS: frozenset[str] = frozenset({"query", "domain", "fqdn", "url", "hostname_domain", "dest_domain"})
+_DOMAIN_HINTS: frozenset[str] = frozenset({"query", "domain", "fqdn", "hostname_domain", "dest_domain"})
+_URL_HINTS: frozenset[str] = frozenset(
+    {"url", "uri", "request_uri", "http_url", "dest_url", "src_url", "referrer", "referer", "full_url"}
+)
+_FILE_HINTS: frozenset[str] = frozenset(
+    {
+        "file_name", "filename", "file_path", "targetfilename", "object", "objectname",
+        "object_name", "relative_target_name", "relativetargetname",
+    }
+)
+_REGISTRY_HINTS: frozenset[str] = frozenset(
+    {"registry_path", "registry_key_name", "target_object", "reg_key_name"}
+)
+_COMMAND_HINTS: frozenset[str] = frozenset(
+    {
+        "command",
+        "commands",
+        "commandline",
+        "command_line",
+        "cmdline",
+        "process_command_line",
+        "parent_commandline",
+        "target_commandline",
+    }
+)
+_USER_AGENT_HINTS: frozenset[str] = frozenset(
+    {"user_agent", "http_user_agent", "useragent", "clientapplication"}
+)
+_SIGNATURE_HINTS: frozenset[str] = frozenset({"signature", "signature_id", "filtername"})
+_EMAIL_ADDRESS_HINTS: frozenset[str] = frozenset(
+    {"email_address", "sender_address", "recipient", "reply_to_address"}
+)
+_EMAIL_SUBJECT_HINTS: frozenset[str] = frozenset({"subject", "email_subject"})
+_SERVICE_HINTS: frozenset[str] = frozenset({"service", "service_name", "servicename", "display_name"})
+_REGISTRY_VALUE_HINTS: frozenset[str] = frozenset(
+    {"registry_value", "registry_value_name", "registry_value_data", "registry_value_text"}
+)
+_CLOUD_RESOURCE_HINTS: frozenset[str] = frozenset(
+    {"bucket", "bucket_name", "bucketname", "container_file_name"}
+)
+_CERTIFICATE_HINTS: frozenset[str] = frozenset({"ssl_serial", "certificate_serial"})
 _HASH_HINTS: frozenset[str] = frozenset({"process_hash", "file_hash", "sha256", "md5", "sha1", "imphash", "hashes", "hash"})
 _GUID_HINTS: frozenset[str] = frozenset(
     {
@@ -389,7 +443,13 @@ class ExtractedKeys:
     hashes: list[str] = field(default_factory=list)
     process_guids: list[str] = field(default_factory=list)
     process_names: list[str] = field(default_factory=list)
+    urls: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
+    registry_keys: list[str] = field(default_factory=list)
+    commands: list[str] = field(default_factory=list)
+    entity_artifacts: dict[str, list[str]] = field(default_factory=dict)
     techniques: list[str] = field(default_factory=list)
+    tactics: list[str] = field(default_factory=list)
     stories: list[str] = field(default_factory=list)
     kill_chain: list[str] = field(default_factory=list)
     provenance: dict[str, dict[str, list[str]]] = field(default_factory=dict)
@@ -397,11 +457,28 @@ class ExtractedKeys:
     time_quality: str = "alert_time_fallback"
     event_time: str | None = None
     alert_time: str | None = None
+    detected_at: str | None = None
+    detected_at_source: str = ""
     rule_name: str = ""
     severity: str = "medium"
     normalizer_version: str = NORMALIZER_VERSION
     resolution_source: str = "generic_fallback"
     missing_fields: list[str] = field(default_factory=list)
+
+    # ── rule schema (see app.services.rule_schema_resolver) ─────────────────
+    # Which columns the rule declares, and which of them key an observation.
+    # Recorded, not enforced here: extraction still classifies every payload
+    # value by shape, so a schema that is missing a column can never hide an
+    # entity. The observation layer reads these to build its dedup key.
+    observation_shape: str = ""
+    schema_source: str = ""
+    schema_key_columns: tuple[str, ...] = ()
+    catalog_version: str = ""
+    search_hash: str = ""
+    schema_hash: str = ""
+    role_family: str = ""
+    role_detail: str = ""
+    c2_family: str = ""
 
     # ── helpers used by the observation/scoring layers ──────────────────────
     @property
@@ -443,6 +520,17 @@ def _clean(value: Any) -> str:
     """Trim quotes/whitespace and collapse internal whitespace."""
     text = str(value if value is not None else "").strip().strip(_QUOTES).strip()
     return re.sub(r"\s+", " ", text)
+
+
+def _parseable_time(value: Any) -> bool:
+    text = _clean(value)
+    if not text or text.lower() == "null":
+        return False
+    try:
+        datetime.fromisoformat(text.replace("Z", "+00:00").replace(" ", "T", 1))
+    except ValueError:
+        return False
+    return True
 
 
 def _canon_ip(text: str) -> str | None:
@@ -515,6 +603,30 @@ def _field_hint(path: str) -> str | None:
         return "ip"
     if leaf in _DOMAIN_HINTS:
         return "domain"
+    if leaf in _URL_HINTS:
+        return "url"
+    if leaf in _FILE_HINTS:
+        return "file"
+    if leaf in _REGISTRY_HINTS:
+        return "registry"
+    if leaf in _COMMAND_HINTS:
+        return "command"
+    if leaf in _USER_AGENT_HINTS:
+        return "user_agent"
+    if leaf in _SIGNATURE_HINTS:
+        return "signature"
+    if leaf in _EMAIL_ADDRESS_HINTS:
+        return "email_address"
+    if leaf in _EMAIL_SUBJECT_HINTS:
+        return "email_subject"
+    if leaf in _SERVICE_HINTS:
+        return "service"
+    if leaf in _REGISTRY_VALUE_HINTS:
+        return "registry_value"
+    if leaf in _CLOUD_RESOURCE_HINTS:
+        return "cloud_resource"
+    if leaf in _CERTIFICATE_HINTS:
+        return "certificate"
     if leaf in _PROCESS_HINTS:
         return "process"
     if leaf in _NET_HINTS:
@@ -543,6 +655,106 @@ def _walk(value: Any, prefix: str, out: list[tuple[str, str]], *, depth: int = 0
         text = _clean(value)
         if text:
             out.append((prefix, text))
+
+
+def resolve_payload_value(
+    payload: Mapping[str, Any],
+    column: str,
+    *,
+    include_declared_sections: bool = False,
+) -> tuple[str, ...]:
+    """Resolve one declared payload column with exact dotted-path precedence.
+
+    Resolution order: exact dotted path in ``alert_fields``, exact top-level
+    path, exact dotted path in ``rule``/``annotations`` when requested, then
+    exact case-insensitive leaf fallback. Values are flattened, trimmed,
+    deduplicated and sorted so key construction is deterministic.
+    """
+    target = str(column or "").strip().strip("\"'")
+    if not target:
+        return ()
+
+    def exact_path(root: Mapping[str, Any], path: str) -> list[str]:
+        node: Any = root
+        for segment in path.split("."):
+            if not isinstance(node, Mapping):
+                return []
+            matched = next(
+                (key for key in node.keys() if str(key).lower() == segment.lower()),
+                None,
+            )
+            if matched is None:
+                return []
+            node = node[matched]
+        return canonicalize_values(node)
+
+    fields = payload.get("alert_fields")
+    if isinstance(fields, Mapping):
+        exact = exact_path(fields, target)
+        if exact:
+            return exact
+
+    exact = exact_path(payload, target)
+    if exact:
+        return exact
+
+    if include_declared_sections:
+        for section_name in ("rule", "annotations"):
+            section = payload.get(section_name)
+            if isinstance(section, Mapping):
+                exact = exact_path(section, target)
+                if exact:
+                    return exact
+
+    leaf = _leaf(target)
+    fallback: set[str] = set()
+
+    if isinstance(fields, Mapping):
+        pairs: list[tuple[str, str]] = []
+        _walk(fields, "alert_fields", pairs)
+        for path, value in pairs:
+            if _leaf(path) == leaf:
+                fallback.update(canonicalize_values(value))
+
+    pairs = []
+    _walk(payload, "", pairs)
+    for path, value in pairs:
+        if _leaf(path) == leaf:
+            fallback.update(canonicalize_values(value))
+
+    return tuple(sorted(fallback))
+
+
+def canonicalize_values(value: Any) -> tuple[str, ...]:
+    """Flatten scalar/list/vendor values into stable, de-duplicated strings."""
+    if value is None or isinstance(value, bool):
+        return ()
+    if isinstance(value, Mapping):
+        flattened: set[str] = set()
+        for key, item in value.items():
+            flattened.update(canonicalize_values(key))
+            flattened.update(canonicalize_values(item))
+        return tuple(sorted(flattened))
+
+    if isinstance(value, (list, tuple, set, frozenset)):
+        flattened_set: set[str] = set()
+        for item in value:
+            flattened_set.update(canonicalize_values(item))
+        return tuple(sorted(flattened_set))
+
+    text = _clean(value)
+    if not text:
+        return ()
+
+    lowered = text.lower()
+    # Hash blobs are vendor-provided atomic evidence. Split only true list
+    # containers and plain newline blobs without digest labels.
+    if "=" in text or "\n" in text or "\r" in text:
+        if any(label in lowered for label in ("sha1=", "sha256=", "md5=", "imphash=")):
+            return (text.lower(),)
+
+    parts = re.split(r"[;,]+", text)
+    return tuple(sorted({part.strip().lower() for part in parts if part.strip()}))
 
 
 def _as_list(value: Any) -> list[str]:
@@ -604,6 +816,51 @@ def _indexer_values(payload: Mapping[str, Any]) -> set[str]:
 # ────────────────────────────────────────────────────────────────────────────
 
 
+def _normalise_process_name(value: Any) -> str:
+    text = _clean(value)
+    if not text or text.lower() in PLACEHOLDERS:
+        return ""
+    token = text.strip(_QUOTES).split()[0].strip(_QUOTES)
+    name = token.rsplit("\\", 1)[-1].rsplit("/", 1)[-1].lower()
+    if not name or name in PLACEHOLDERS or "=" in name:
+        return ""
+    if not _EXE_RE.search(name) and not re.match(r"^[a-z0-9._-]{2,64}$", name):
+        return ""
+    return name
+
+
+def _normalise_url(value: Any) -> str:
+    text = _clean(value)
+    if not text:
+        return ""
+    candidate = text if "://" in text else f"https://{text}"
+    try:
+        parsed = urlsplit(candidate)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return ""
+    if not hostname:
+        return ""
+    host = hostname.lower().rstrip(".")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{port}" if port else host
+    path = parsed.path or ""
+    normalised = f"{parsed.scheme.lower()}://{netloc}{path}".rstrip("/")
+    return normalised[:_ARTIFACT_LIMITS["user_agent"]]
+
+
+def _normalise_typed_value(value: Any, kind: str) -> str:
+    text = _clean(value)
+    if not text or text.lower() in PLACEHOLDERS:
+        return ""
+    lowered = text.lower()
+    if kind == "email_address" and "@" not in lowered:
+        return ""
+    return lowered[: _ARTIFACT_LIMITS.get(kind, 512)]
+
+
 def _classify(raw: str, hint: str | None) -> tuple[str, str] | None:
     """Return ``(kind, canonical_value)`` or ``None`` if the value is not a key.
 
@@ -618,6 +875,28 @@ def _classify(raw: str, hint: str | None) -> tuple[str, str] | None:
 
     if hint in {"skip", "indexer"}:
         return None
+
+    if hint == "process_name":
+        process_name = _normalise_process_name(text)
+        return ("process_name", process_name) if process_name else None
+    if hint == "url":
+        url = _normalise_url(text)
+        return ("url", url) if url else None
+    if hint in {
+        "file",
+        "registry",
+        "command",
+        "user_agent",
+        "signature",
+        "email_address",
+        "email_subject",
+        "service",
+        "registry_value",
+        "cloud_resource",
+        "certificate",
+    }:
+        value = _normalise_typed_value(text, hint)
+        return (hint, value) if value else None
 
     # 1. GUID (Sysmon process GUIDs). Must precede hash/user checks.
     guid = _GUID_RE.match(text)
@@ -673,7 +952,6 @@ def _classify(raw: str, hint: str | None) -> tuple[str, str] | None:
         return ("user", lowered)
     if hint == "domain":
         return ("domain", lowered)
-
     # 7. Unhinted fallback: only for hints that explicitly allow a bare token.
     if hint == "net" and _USER_SHAPE_RE.match(text) and "." not in text:
         return ("host", lowered)
@@ -692,8 +970,12 @@ def _weight(
     """Assign the doc §4.1 weight class to a normalised key."""
     f = int(freq.get((kind, value), 0))
 
-    if kind == "process_guid":
-        weight = WEIGHT_STRONG
+    if kind in {"process_guid", "process_name", "url", "file", "registry", "command"}:
+        weight = WEIGHT_MEDIUM
+    elif kind in {"email_address", "service", "cloud_resource", "certificate"}:
+        weight = WEIGHT_MEDIUM
+    elif kind in {"user_agent", "signature", "email_subject", "registry_value"}:
+        weight = WEIGHT_WEAK
     elif kind == "hash":
         # A hash seen twice in 30 days is still a strong file identity; a hash
         # seen constantly (e.g. a signed OS binary) is not.
@@ -749,6 +1031,7 @@ def extract_keys(
     threat_intel_values: Iterable[str] | None = None,
     identity_map: Mapping[str, Any] | None = None,
     identity_map_source: str = "generic_fallback",
+    rule_schema: Mapping[str, Any] | None = None,
 ) -> ExtractedKeys:
     """Extract weighted correlation keys from one ``alerts.llm_payload``.
 
@@ -776,6 +1059,12 @@ def extract_keys(
     identity_map_source:
         Resolution audit label: exact, tenant_pattern, global_pattern,
         generic_fallback, or missing.
+    rule_schema:
+        The rule's catalogued schema (``observation_shape``,
+        ``observation_key_columns``, ``source``) as resolved by
+        :class:`app.services.rule_schema_resolver.RuleSchemaResolver`. Stamped
+        onto the result for the observation layer; it does not restrict which
+        payload fields are mined.
     """
     payload: Mapping[str, Any] = llm_payload or {}
     freq_map: Mapping[tuple[str, str], int] = freq or {}
@@ -786,9 +1075,16 @@ def extract_keys(
 
     # ── Time quality (doc §3.3) ────────────────────────────────────────────
     source = str(payload.get("event_time_source") or "").strip().lower()
-    result.time_quality = "first_event" if source == "first_event" else "alert_time_fallback"
-    result.event_time = _clean(payload.get("event_time")) or None
+    event_time = _clean(payload.get("event_time")) or None
+    event_time_ok = _parseable_time(event_time)
+    reliable_sources = {"first_event", "row_first_time", "row_event_time", "search_window_start"}
+    result.time_quality = (
+        "first_event" if source in reliable_sources and event_time_ok else "alert_time_fallback"
+    )
+    result.event_time = event_time if event_time_ok else None
     result.alert_time = _clean(payload.get("alert_time")) or None
+    result.detected_at = _clean(payload.get("detected_at")) or None
+    result.detected_at_source = _clean(payload.get("detected_at_source"))
     result.rule_name = _clean(payload.get("rule_name"))
     result.severity = (_clean(payload.get("severity")) or "medium").lower()
 
@@ -797,12 +1093,29 @@ def extract_keys(
     if isinstance(annotations, Mapping):
         for technique in _as_list(annotations.get("mitre_attack")):
             result.techniques.append(technique.upper())
+        for tactic in _as_list(annotations.get("mitre_tactic")):
+            result.tactics.append(str(tactic).strip())
+        for tactic in _as_list(annotations.get("mitre_tactic_id")):
+            result.tactics.append(str(tactic).strip().upper())
         for story in _as_list(annotations.get("analytic_story")):
             result.stories.append(_norm_story(story))
         for phase in _as_list(annotations.get("kill_chain_phases")):
             result.kill_chain.append(_norm_story(phase))
+            result.tactics.append(str(phase).strip())
 
     result.resolution_source = identity_map_source
+    if rule_schema:
+        result.observation_shape = str(rule_schema.get("observation_shape") or "")
+        result.schema_source = str(rule_schema.get("source") or "")
+        result.schema_key_columns = tuple(
+            str(name) for name in (rule_schema.get("observation_key_columns") or ())
+        )
+        result.catalog_version = str(rule_schema.get("catalog_version") or "")
+        result.search_hash = str(rule_schema.get("search_hash") or "")
+        result.schema_hash = str(rule_schema.get("schema_hash") or "")
+        result.role_family = str(rule_schema.get("role_family") or "")
+        result.role_detail = str(rule_schema.get("role_detail") or "")
+        result.c2_family = str(rule_schema.get("c2_family") or "")
 
     # ── Candidate collection ──────────────────────────────────────────────
     candidates: list[tuple[str, str]] = []
@@ -864,9 +1177,13 @@ def extract_keys(
             _note_filtered(result, raw_value, path, "splunk_indexer_host")
             continue
 
-        if path_hint == "process":
-            _note_process(raw_value, result)
-            continue
+        if path_hint in {"process", "process_name"}:
+            process_name = _normalise_process_name(raw_value)
+            if not process_name:
+                continue
+            _note_process(process_name, result)
+            raw_value = process_name
+            path_hint = "process_name"
 
         lowered = _clean(raw_value).lower()
         if lowered in PLACEHOLDERS:
@@ -933,12 +1250,21 @@ def extract_keys(
         # alias (capped at medium) and scoring counts it in the same L1 slot as
         # the UPN, so it bridges without adding weight.
         if kind == "user" and ("@" in value or "\\" in value):
-            account = value.split("@", 1)[0].rsplit("\\", 1)[-1]
+            account = normalize_account_identity(value)
             if len(account) >= 2 and account not in PLACEHOLDERS and ("user", account) not in seen:
-                seen[("user", account)] = {
-                    "origins": [f"{path}->upn_account"],
-                    "weight": min(weight, WEIGHT_MEDIUM),
-                }
+                account_weight = _weight(
+                    "user",
+                    account,
+                    freq=freq_map,
+                    common_values=common,
+                    threat_intel_values=intel,
+                    alias=True,
+                )
+                if account_weight > 0:
+                    seen[("user", account)] = {
+                        "origins": [f"{path}->upn_account"],
+                        "weight": account_weight,
+                    }
 
         # A domain that is really a host (Splunk ``dest`` carrying an FQDN
         # because the hint was absent) still gets a domain twin: DNS evidence
@@ -1020,12 +1346,7 @@ def _mapped_candidates(
     candidates: list[tuple[str, str]] = []
     missing: list[str] = []
     kind_fields = {
-        "host": identity_map.get("host_fields", []),
-        "user": identity_map.get("user_fields", []),
-        "ip": identity_map.get("ip_fields", []),
-        "domain": identity_map.get("domain_fields", []),
-        "hash": identity_map.get("hash_fields", []),
-        "process_guid": identity_map.get("process_guid_fields", []),
+        kind: identity_map.get(f"{kind}_fields", []) for kind in KINDS
     }
     excluded = {
         str(field_name).strip().lower()
@@ -1133,7 +1454,7 @@ def _materialise(result: ExtractedKeys, seen: Mapping[tuple[str, str], Mapping[s
                 weight=k.weight,
                 origins=k.origins,
                 alias=k.alias,
-                scope=scope_host if k.kind == "process_guid" else k.scope,
+                scope=scope_host if k.kind in _HOST_LOCAL_KINDS else k.scope,
             )
             for k in keys
         ]
@@ -1166,9 +1487,20 @@ def _materialise(result: ExtractedKeys, seen: Mapping[tuple[str, str], Mapping[s
         "domain": result.domains,
         "hash": result.hashes,
         "process_guid": result.process_guids,
+        "process_name": result.process_names,
+        "url": result.urls,
+        "file": result.files,
+        "registry": result.registry_keys,
+        "command": result.commands,
     }
     for key in keys:
-        buckets[key.kind].append(key.value)
+        bucket = buckets.get(key.kind)
+        if bucket is None and key.kind in _ENTITY_ARTIFACT_KINDS:
+            bucket = result.entity_artifacts.setdefault(key.kind, [])
+        if bucket is None:
+            continue
+        if key.value not in bucket:
+            bucket.append(key.value)
         result.provenance.setdefault(key.kind, {})[key.value] = list(key.origins)
 
 

@@ -16,6 +16,23 @@ import type { ClusterSummary } from '@/lib/graphCommunities';
  * click a row to put the camera on the node it names. Every row is a leaf of the
  * graph — entities only, because an observation is a relation, not a thing.
  */
+export function fullEntityLabel(label: string, token: string | null, kind: string): string {
+  const safeLabel = label.trim();
+  const safeToken = token?.trim() ?? '';
+  if (!safeToken) return safeLabel;
+  const prefix = `${kind}:`;
+  if (safeToken.startsWith(prefix)) {
+    const fromToken = safeToken.slice(prefix.length).trim();
+    if (fromToken) return fromToken;
+  }
+  const separator = safeToken.indexOf(':');
+  if (separator >= 0) {
+    const fromToken = safeToken.slice(separator + 1).trim();
+    if (fromToken) return fromToken;
+  }
+  return safeToken || safeLabel;
+}
+
 export interface GraphEntityRow {
   id: string;
   kind: string;
@@ -520,6 +537,7 @@ export function GraphEntityPanel({
           const hidden = hiddenIds.has(entity.id);
           const removed = removedIds.has(entity.id);
           const isSelected = selectedIds.has(entity.id);
+          const fullLabel = fullEntityLabel(entity.label, entity.token, entity.kind);
           return (
             <li
               key={entity.id}
@@ -527,7 +545,7 @@ export function GraphEntityPanel({
                 rowRefs.current[entity.id] = node;
               }}
               className={clsx(
-                'group flex items-start gap-1.5 rounded border px-1.5 py-1 transition-colors',
+                'group relative flex items-start gap-1.5 rounded border px-1.5 py-1 transition-colors',
                 activeId === entity.id
                   ? 'border-teal-500/60 bg-teal-500/10 shadow-[0_0_0_1px_rgba(45,212,191,0.15)]'
                   : isSelected
@@ -540,13 +558,13 @@ export function GraphEntityPanel({
                 type="checkbox"
                 checked={isSelected}
                 onChange={() => onToggleSelection(entity.id)}
-                aria-label={`Select ${entity.label}`}
+                aria-label={`Select ${fullLabel}`}
                 className="mt-0.5 h-3 w-3 shrink-0 accent-teal-500"
               />
               <button
                 type="button"
                 onClick={() => onActivate(entity.id)}
-                title={`Show ${entity.label} on the graph`}
+                title={`Show ${fullLabel} on the graph`}
                 className="min-w-0 flex-1 text-left"
               >
                 <span className="flex items-center gap-1.5">
@@ -568,8 +586,12 @@ export function GraphEntityPanel({
                     </span>
                   )}
                 </span>
-                <span className="block truncate font-mono text-[11px] text-gray-200">
-                  {entity.label}
+                <span
+                  data-testid={`entity-row-label-${entity.id}`}
+                  title={fullLabel}
+                  className="line-clamp-2 w-full break-words pr-0 font-mono text-[11px] leading-snug text-gray-200 transition-[padding] group-hover:pr-[96px] group-focus-within:pr-[96px]"
+                >
+                  {fullLabel}
                 </span>
                 <span className="block text-[10px] text-gray-500">
                   {entity.links} link{entity.links === 1 ? '' : 's'}
@@ -577,41 +599,43 @@ export function GraphEntityPanel({
                   {entity.alerts > 0 ? ` · ${entity.alerts} alert${entity.alerts === 1 ? '' : 's'}` : ''}
                 </span>
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  // This is the explicit override: it must force-open the details
-                  // pane even when Auto Details is off, without also re-triggering
-                  // the list-selection auto-open path.
-                  onOpenDetails?.(entity.id);
-                }}
-                aria-label={`Open details for ${entity.label}`}
-                title="Open this entity in the details panel even if the global Details toggle is off."
-                className="shrink-0 rounded border border-transparent px-1 text-[11px] text-gray-500 opacity-0 transition-colors hover:border-teal-500/60 hover:text-teal-200 group-hover:opacity-100 focus:opacity-100"
+              <div
+                data-testid={`entity-hover-actions-${entity.id}`}
+                className="pointer-events-none absolute right-1.5 top-1.5 hidden items-center gap-0.5 group-hover:flex group-focus-within:flex"
               >
-                D
-              </button>
-              <button
-                type="button"
-                onClick={() => onActivate(entity.id)}
-                aria-label={`Select ${entity.label}`}
-                // This button highlights and selects the row's node; it does not
-                // hide the rest. Calling it "Focus" next to the inspector's real
-                // Focus made the button look broken.
-                title="Select and highlight this entity on the graph (3D also centres the camera). Use Details for Focus, which hides the rest."
-                className="shrink-0 rounded border border-transparent px-1 text-[11px] text-gray-500 opacity-0 transition-colors hover:border-teal-500/60 hover:text-teal-200 group-hover:opacity-100 focus:opacity-100"
-              >
-                focus
-              </button>
-              <button
-                type="button"
-                onClick={() => (hidden || removed ? onRestore([entity.id]) : onHide([entity.id]))}
-                aria-label={`${hidden || removed ? 'Show' : 'Hide'} ${entity.label}`}
-                title={hidden || removed ? 'Show on the graph' : 'Hide from the graph'}
-                className="shrink-0 rounded border border-transparent px-1 text-[11px] text-gray-500 opacity-0 transition-colors hover:border-[#374151] hover:text-gray-200 group-hover:opacity-100 focus:opacity-100"
-              >
-                {hidden || removed ? 'show' : 'hide'}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    // This is the explicit override: it must force-open the details
+                    // pane even when Auto Details is off, without also re-triggering
+                    // the list-selection auto-open path.
+                    onOpenDetails?.(entity.id);
+                  }}
+                  aria-label={`Open details for ${fullLabel}`}
+                  title="Open this entity in the details panel even if the global Details toggle is off."
+                  className="pointer-events-auto shrink-0 rounded border border-transparent px-1 text-[11px] text-gray-500 transition-colors hover:border-teal-500/60 hover:text-teal-200"
+                >
+                  D
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onActivate(entity.id)}
+                  aria-label={`Select ${fullLabel}`}
+                  title="Select and highlight this entity on the graph (3D also centres the camera). Use Details for Focus, which hides the rest."
+                  className="pointer-events-auto shrink-0 rounded border border-transparent px-1 text-[11px] text-gray-500 transition-colors hover:border-teal-500/60 hover:text-teal-200"
+                >
+                  focus
+                </button>
+                <button
+                  type="button"
+                  onClick={() => (hidden || removed ? onRestore([entity.id]) : onHide([entity.id]))}
+                  aria-label={`${hidden || removed ? 'Show' : 'Hide'} ${fullLabel}`}
+                  title={hidden || removed ? 'Show on the graph' : 'Hide from the graph'}
+                  className="pointer-events-auto shrink-0 rounded border border-transparent px-1 text-[11px] text-gray-500 transition-colors hover:border-[#374151] hover:text-gray-200"
+                >
+                  {hidden || removed ? 'show' : 'hide'}
+                </button>
+              </div>
             </li>
           );
         })}
@@ -707,7 +731,18 @@ export function EntityDetailCard({
                     aria-hidden="true"
                   />
                 </a>
-                <span className="text-gray-500">
+                {event.deduplicated && (
+                  <span
+                    className="mt-0.5 inline-flex items-center gap-1 rounded border border-violet-500/30 bg-violet-500/10 px-1 py-0.5 text-[9px] uppercase tracking-wide text-violet-300"
+                    title="Hidden deduplicated occurrence: represented through the canonical winner and excluded from independent evidence."
+                  >
+                    deduplicated
+                    {event.occurrenceCount && event.occurrenceCount > 1
+                      ? ` ×${event.occurrenceCount}`
+                      : ''}
+                  </span>
+                )}
+                <span className="block text-gray-500">
                   {event.observation ?? 'unattributed'}
                   {event.severity ? ` · ${event.severity}` : ''}
                 </span>

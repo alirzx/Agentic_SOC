@@ -130,7 +130,7 @@ Every run persists machine-readable reasons so the panel can explain itself.
 | `tkg_kb_missing` | `AISOC_TKG_KB_ID` does not exist (404) or is not a valid UUID; also used when the graph answers with no entities |
 | `precheck_failed` | The payload failed the rubric (see the failing check ids) |
 | `no_alerts` / `no_llm_payload` | Nothing correlatable to send |
-| `too_many_alerts` / `payload_too_large` | Over the configured caps. `AISOC_TKG_MAX_ALERTS` counts **distinct** alerts: soft-dedup witnesses ride along without ever refusing a run |
+| `too_many_alerts` / `payload_too_large` | Over the configured caps. `AISOC_TKG_MAX_ALERTS` counts canonical winners; hidden dedup occurrences never ride along |
 | `low_coverage` | Fewer than 60% of alerts resolved |
 | `partial_attribution` | The time budget expired mid-run |
 | `synthetic_evidence_only` | Only synthetic facts were found |
@@ -161,8 +161,10 @@ AISOC_TKG_SEND_DELAY_S=1.0
 AISOC_TKG_SEND_MAX_ALERTS=25
 ```
 
-The credentials are the same read-only service account used for ingestion. The
-API only calls `graph/overview`, `knowledge/resolve` and `knowledge/context`.
+The evaluation uses a read-only service account. The case verdict path calls
+`graph/overview`, `knowledge/resolve`, and `knowledge/context`. The separate
+merge/split pair assessment also calls the TKG MCP endpoint's `paths_between`
+tool; it never calls a write tool or sends new records to TKG.
 
 ## Endpoints
 
@@ -172,6 +174,23 @@ API only calls `graph/overview`, `knowledge/resolve` and `knowledge/context`.
 | `POST` | `/api/v1/cases/{id}/tkg-evaluation` | Run (or reuse a cached) evaluation |
 | `GET` | `/api/v1/cases/{id}/tkg-evaluation` | Latest stored evaluation |
 | `GET` | `/api/v1/cases/{id}/tkg-evaluations` | History (default 20) |
+| `POST` | `/api/v1/cases/{id}/merge-assessments` | Start a read-only pair assessment |
+| `GET` | `/api/v1/cases/merge-assessments/{job_id}` | Pair-assessment progress and result |
+
+### Merge / split assessment
+
+The merge queue first builds local case cards without TKG calls. It selects up to
+12 reproducible anchors per case by `(rule_name, alert_host, day)`, resolves only
+those anchors, and asks `paths_between` between a maximum of five shared entities.
+The audit records the selected anchors and resolution status, while the response
+reports total canonical alerts, sampled anchors, pending/missing evidence, graph
+links, conflicts, and projected score changes.
+
+An anchor-mode assessment is capped below the automatic merge threshold and always
+sets `review_required=true`. A TKG outage does not remove the queue: the same
+candidate returns with `evidence_mode="local"`, `tkg_available=false`, and the
+deterministic rationale. The console stores the selected assessment alongside the
+merge audit only after the analyst confirms the operation.
 
 `POST` accepts an optional body
 `{"engine_verdict": "likely_tp", "refresh": false, "send_missing": true}`. Passing the
@@ -189,18 +208,16 @@ engine's verdict fills the `agree` flag; `refresh` bypasses the cache.
   count as `sent · processing` instead of `never sent` (the rest wait for the next
   run; sending is idempotent because a delivered notable resolves and is skipped).
 
-A run sends in **two passes**: the canonical members first, then the
-soft-dedup witnesses. The first pass resolves, sends, waits and **stores a
-verdict** (`canonical_only_verdict`, row status `partial`); the second pushes the
-witnesses and stores the full evaluation, which supersedes it. On a real case most
-of the set is witnesses, so this is what makes a verdict arrive while the graph is
-still working through their queue — and it means a witness that never materialises
-costs coverage, not the whole result.
+A run sends in one pass containing only canonical winner alerts. Hidden
+soft-deduplicated loser rows are excluded before TKG payload construction and do
+not wait in the graph queue or count toward TKG coverage. This is separate from
+correlation analysis, where eligible losers may remain witness context without
+becoming independent Case members.
 
-While it runs, the stepper names the pass it is in — `Pass 1 of 2 — canonical
-alerts · 3 alerts`, then `Pass 2 of 2 — duplicate witnesses · 1009 alerts` — and
-the wait step is labelled `canonical` or `duplicates` accordingly. A long wait on
-the witness queue therefore cannot be mistaken for a stalled canonical pass.
+While it runs, the stepper names the canonical pass and the wait stage. A
+canonical-only payload arrives as a complete evaluation for the current member set;
+occurrence metadata remains available on the canonical winner and is not sent as
+independent evidence.
 
 With the flag off (the default) nothing is written: the run is read-only and the
 missing alerts stay `never sent`. The attempt count and any rejected records are
@@ -211,24 +228,19 @@ line, so a 422 from the normalizer is never mistaken for a graph outage.
 (`dry_run` defaults to true and the endpoint refuses with `tkg_send_disabled` when
 the flag is off); the console no longer surfaces a separate send step.
 
-## Soft-deduplicated evidence
+## Soft-deduplicated occurrences
 
 Exact dedupe does not delete duplicates: it moves them to `funnel_stage='deduplicated'`,
-keeps their `case_id` (they stay case witnesses the correlation engine scores) and
-hides them from the alerts workbench.
+sets `canonical_alert_id` to the winner, and clears loser `case_id`. Losers remain as
+hidden occurrence rows and do not contribute independent Case evidence or TKG input.
 
-- The case correlation modal's **Alerts** tab lists them with a `deduplicated` badge
+- The case correlation modal's **Alerts** tab lists canonical members only
   (plus `×N` when `occurrence_count` records how many raw events they stand for).
-- The evaluation's evidence set is `aisoc_cases.alert_ids` ∪ `alerts.case_id`, exactly
-  like the correlation view — so dedup witnesses are sent to the graph and attributed
-  like any other member alert.
-- The panel reports `DEDUPLICATED EVIDENCE: N of M`, and each attribution row carries a
-  `dedup` chip. They still count toward coverage and corroboration; a dedup witness is
-  weaker evidence, not invisible evidence.
-- The attribution table **hides witnesses by default** (`dedup hidden N` is on) because
-they are copies of alerts the workbench already lists; the chip toggles them back in.
-  The status/pass chips and the `N of M alerts` counter follow the same pool, so the
-  numbers always describe what is on screen.
+- The evaluation's evidence set is canonical `aisoc_cases.alert_ids` ∪ canonical
+  `alerts.case_id`, exactly like the correlation view; hidden loser rows are not sent.
+- The panel reports canonical alert counts only; hidden occurrence counts remain attached
+  to the winner and do not become independent attribution or coverage evidence.
+- Loser rows are not displayed as TKG evidence or as independent observations.
 
 ### Whose problem is a missing alert?
 

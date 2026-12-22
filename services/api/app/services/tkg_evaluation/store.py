@@ -8,10 +8,12 @@ being imported from one caller by the other.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import text
+
+DeliveryScope = Literal["canonical", "all"]
 
 
 async def load_case(db: Any, case_id: UUID, tenant_id: UUID) -> Mapping[str, Any]:
@@ -35,18 +37,24 @@ async def load_case(db: Any, case_id: UUID, tenant_id: UUID) -> Mapping[str, Any
     }
 
 
-async def load_alerts(db: Any, tenant_id: UUID, case_id: UUID, alert_ids: list[str], excluded: set[str]) -> list[Mapping[str, Any]]:
-    """Alert rows that are the case's evidence, with analyst exclusions removed.
+async def load_alerts(
+    db: Any,
+    tenant_id: UUID,
+    case_id: UUID,
+    alert_ids: list[str],
+    excluded: set[str],
+    *,
+    delivery_scope: DeliveryScope = "canonical",
+) -> list[Mapping[str, Any]]:
+    """Load case evidence for TKG delivery with a canonical-first scope.
 
-    Mirrors ``cases._case_evidence``: ``aisoc_cases.alert_ids`` is a fast cache
-    that can lag behind ownership, so the union of the cached ids and
-    ``alerts.case_id`` is the truth. A cached id that now belongs to another case
-    is dropped; an unowned cached id is kept (a writer has not stamped it yet).
-
-    Soft-deduplicated alerts are **included**: they are case witnesses the graph
-    engine scores, and their rows are only hidden from the alerts workbench.
+    ``canonical`` is the default: only canonical winners contribute evidence.
+    ``all`` is an explicit operator choice that additionally includes deduplicated
+    witnesses whose canonical root is owned by the same case.
     """
 
+    if delivery_scope not in {"canonical", "all"}:
+        raise ValueError("unsupported TKG delivery scope")
     cached = {value for value in alert_ids if value not in excluded}
     if not cached and not case_id:
         return []
@@ -54,51 +62,43 @@ async def load_alerts(db: Any, tenant_id: UUID, case_id: UUID, alert_ids: list[s
     rows = (
         await db.execute(
             text(
-                "SELECT id, title, severity, event_time, rule_name, mitre_techniques, llm_payload, connector_id, connector_type, raw_event, rule_id, source_event_ids, ocsf_class_uid, "
-                "       funnel_stage, correlation_state, occurrence_count, case_id "
-                "FROM alerts WHERE tenant_id = :tenant_id "
-                "  AND (case_id = :case_id OR id::text = ANY(:cached))"
+                "SELECT a.id, a.title, a.severity, a.event_time, a.rule_name, a.mitre_techniques, "
+                "       a.llm_payload, a.connector_id, a.connector_type, a.raw_event, a.rule_id, "
+                "       a.source_event_ids, a.ocsf_class_uid, a.funnel_stage, a.correlation_state, "
+                "       a.occurrence_count, a.case_id, a.canonical_alert_id, "
+                "       canonical.case_id AS canonical_case_id "
+                "FROM alerts a "
+                "LEFT JOIN alerts canonical "
+                "  ON canonical.tenant_id = a.tenant_id "
+                " AND canonical.id = a.canonical_alert_id "
+                "WHERE a.tenant_id = :tenant_id "
+                "  AND (a.case_id = :case_id OR a.id::text = ANY(:cached) "
+                "       OR (:delivery_scope = 'all' AND canonical.id IS NOT NULL "
+                "           AND (canonical.case_id = :case_id OR canonical.id::text = ANY(:cached))))"
             ).bindparams(
                 tenant_id=tenant_id,
                 case_id=case_id,
                 cached=sorted(cached) or [""],
+                delivery_scope=delivery_scope,
             )
         )
     ).all()
 
     alerts: list[Mapping[str, Any]] = []
     for row in rows:
-        if str(row.id) in excluded:
+        alert_id = str(row.id)
+        if alert_id in excluded:
+            continue
+        canonical_alert_id = getattr(row, "canonical_alert_id", None)
+        is_canonical = canonical_alert_id is None and str(row.funnel_stage or "") != "deduplicated"
+        if delivery_scope == "canonical" and not is_canonical:
             continue
         owned_by_case = row.case_id == case_id
-        unowned_cached = row.case_id is None and str(row.id) in cached
-        if owned_by_case or unowned_cached:
+        unowned_cached = row.case_id is None and alert_id in cached
+        canonical_owned_by_case = getattr(row, "canonical_case_id", None) == case_id
+        canonical_cached = canonical_alert_id is not None and str(canonical_alert_id) in cached
+        if owned_by_case or unowned_cached or (delivery_scope == "all" and (canonical_owned_by_case or canonical_cached)):
             alerts.append(dict(row._mapping))
-
-    # Soft-dedup losers are evidence too: the engine links only the canonical
-    # winner to the case and tags the losers ``deduplicated_into:<winner>``. The
-    # correlation view reads the same union, so the graph's second opinion must
-    # describe the same evidence the analyst is looking at.
-    winners = sorted({str(alert["id"]) for alert in alerts} - excluded)
-    if winners:
-        loser_rows = (
-            await db.execute(
-                text(
-                    "SELECT id, title, severity, event_time, rule_name, mitre_techniques, llm_payload, connector_id, connector_type, raw_event, rule_id, source_event_ids, ocsf_class_uid, "
-                    "       funnel_stage, correlation_state, occurrence_count, case_id "
-                    "FROM alerts a CROSS JOIN unnest(CAST(:winners AS text[])) AS w(winner) "
-                    "WHERE a.tenant_id = :tenant_id "
-                    "  AND a.funnel_stage = 'deduplicated' "
-                    "  AND a.tags @> to_jsonb(ARRAY['deduplicated_into:' || w.winner])"
-                ).bindparams(tenant_id=tenant_id, winners=winners)
-            )
-        ).all()
-        alert_ids = {str(alert["id"]) for alert in alerts}
-        for row in loser_rows:
-            if str(row.id) in alert_ids or str(row.id) in excluded:
-                continue
-            alerts.append(dict(row._mapping))
-            alert_ids.add(str(row.id))
 
     return alerts
 

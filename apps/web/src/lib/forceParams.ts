@@ -21,7 +21,10 @@
 export type SpacingMode = 'roomy' | 'compact';
 
 const REPULSION_BASE: Record<SpacingMode, number> = { roomy: 14000, compact: 5000 };
-const EDGE_BASE: Record<SpacingMode, number> = { roomy: 165, compact: 110 };
+// Shorter than the old 165/110: a leaf now holds its name inside the
+// silhouette, so the ring is wider than the link and the space is better spent
+// on the nodes than on empty edge.
+const EDGE_BASE: Record<SpacingMode, number> = { roomy: 136, compact: 92 };
 
 /** Repulsion for a node, growing with how many links it has to keep apart. */
 export function repulsionFor(degree: number, mode: SpacingMode): number {

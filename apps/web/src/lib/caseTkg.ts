@@ -29,6 +29,7 @@ export interface TkgHealth {
 export interface TkgSyncResult {
   ok: boolean;
   dry_run: boolean;
+  delivery_scope: 'canonical' | 'all';
   reason?: string | null;
   detail?: string | null;
   source_id?: string | null;
@@ -61,7 +62,7 @@ export interface TkgAttributionAlert {
   synthetic_facts: number;
   pass: string;
   error?: string | null;
-  /** Soft-dedup witness: scored as evidence, hidden from the alerts workbench. */
+  /** Hidden dedup occurrence: represented through the canonical winner. */
   deduplicated?: boolean;
   occurrence_count?: number | null;
 }
@@ -165,7 +166,7 @@ export interface TkgRunSnapshot {
   can_skip_wait?: boolean;
   /**
    * Which pass is in flight: `canonical` (the distinct alerts) or `dedup` (the
-   * soft-dedup witnesses). `null` before the first pass starts.
+   * hidden dedup occurrences). `null` before the canonical pass starts.
    */
   phase?: 'canonical' | 'dedup' | string | null;
   /** 1-based pass number and the number of passes this run will do. */
@@ -209,10 +210,19 @@ export const caseTkgApi = {
    * the run pushes the alerts the graph does not know, then attributes them — so
    * there is no separate "send" step to find.
    */
-  startRun: (caseId: string, engineVerdict?: string | null, refresh = false) =>
+  startRun: (
+    caseId: string,
+    engineVerdict?: string | null,
+    refresh = false,
+    sendMissing = true
+  ) =>
     request<TkgRunSnapshot>(`${base(caseId)}/run`, {
       method: 'POST',
-      body: JSON.stringify({ engine_verdict: engineVerdict ?? null, refresh, send_missing: true }),
+      body: JSON.stringify({
+        engine_verdict: engineVerdict ?? null,
+        refresh,
+        send_missing: sendMissing,
+      }),
     }),
 
   runSnapshot: (caseId: string, runId: string, signal?: AbortSignal) =>
@@ -243,11 +253,20 @@ export const caseTkgApi = {
    * sent. Nothing is written without an explicit non-dry run on a deployment
    * that opted in with `AISOC_TKG_ALLOW_SEND`.
    */
-  sync: (caseId: string, opts: { dryRun?: boolean; limit?: number; delayS?: number } = {}) =>
+  sync: (
+    caseId: string,
+    opts: {
+      dryRun?: boolean;
+      deliveryScope?: 'canonical' | 'all';
+      limit?: number;
+      delayS?: number;
+    } = {}
+  ) =>
     request<TkgSyncResult>(`${base(caseId)}/sync`, {
       method: 'POST',
       body: JSON.stringify({
         dry_run: opts.dryRun ?? true,
+        delivery_scope: opts.deliveryScope ?? 'canonical',
         limit: opts.limit ?? 25,
         delay_s: opts.delayS,
       }),

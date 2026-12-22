@@ -407,7 +407,7 @@ export function SocFunnelBoardView() {
   const { data, error, isLoading, mutate } = useSWR(
     ['soc-funnel-board', hours],
     () => socFunnelApi.board(hours),
-    { refreshInterval: 30_000 },
+    { refreshInterval: 30_000, shouldRetryOnError: false },
   );
 
   const runBackfill = async () => {
@@ -581,6 +581,15 @@ export function SocFunnelBoardView() {
       ) : null}
       {isLoading && !data ? (
         <p className="text-sm text-fg-muted">Loading funnel stages…</p>
+      ) : null}
+
+      {stages.length === 0 && data && data.alerts_total === 0 ? (
+        <Card className="p-8">
+          <p className="text-sm font-gilroy-medium text-fg-primary">No alerts in the selected window</p>
+          <p className="mt-1 text-xs text-fg-muted">
+            Adjust the time range or run Backfill to rebuild the funnel stages.
+          </p>
+        </Card>
       ) : null}
 
       {stages.length > 0 ? (

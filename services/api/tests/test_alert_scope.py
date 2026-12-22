@@ -127,3 +127,29 @@ def test_keep_alert_ids_trims_and_drops_empty_observations() -> None:
     kept = keep_alert_ids(observations, ["a1"])
     assert list(kept) == ["obs-1"]
     assert kept["obs-1"].alert_ids == ["a1"]
+
+
+def test_keep_alert_ids_filters_search_window_provenance() -> None:
+    observation = _observation("obs-window", ["a1", "foreign-a2"])
+    observation.search_windows = [
+        {
+            "window_id": "window-direct-foreign",
+            "earliest": "2026-12-04T12:50:00+03:30",
+            "latest": "2026-12-04T13:50:00+03:30",
+            "alert_ids": ["foreign-a2"],
+        },
+        {
+            "window_id": "window-mixed",
+            "earliest": "2026-12-04T11:50:00+03:30",
+            "latest": "2026-12-04T12:50:00+03:30",
+            "alert_ids": ["a1", "foreign-a2"],
+        },
+    ]
+
+    kept = keep_alert_ids({"obs-window": observation}, ["a1"])
+
+    assert kept["obs-window"].alert_ids == ["a1"]
+    assert [window["window_id"] for window in kept["obs-window"].search_windows] == [
+        "window-mixed"
+    ]
+    assert kept["obs-window"].search_windows[0]["alert_ids"] == ["a1"]

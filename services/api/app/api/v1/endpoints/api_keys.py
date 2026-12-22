@@ -51,6 +51,7 @@ VALID_SCOPES: frozenset[str] = frozenset(
         # pre-correlated evidence bundle to /cases/from-correlation but cannot
         # create or mutate cases through the general case endpoints.
         "cases:write:correlation",
+        "correlation:reset",
         "cases:delete",
         "playbooks:read",
         "playbooks:write",

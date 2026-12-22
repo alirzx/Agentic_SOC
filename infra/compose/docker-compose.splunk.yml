@@ -39,7 +39,7 @@ services:
       LOG_LEVEL: info
       JWT_SECRET: ${SECRET_KEY:-dev_secret_key_change_in_production}
       # Neo4j is not in the slim demo stack — disable graph-at-ingest.
-      AISOC_GRAPH_ENABLED: "false"
+      AISOC_INGEST_NEO4J_GRAPH_ENABLED: "false"
     networks:
       - aisoc-demo
     restart: unless-stopped

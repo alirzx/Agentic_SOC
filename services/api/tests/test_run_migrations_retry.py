@@ -9,6 +9,7 @@ to those transient connect errors without masking real auth/config failures.
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import asyncpg
@@ -112,3 +113,53 @@ def test_migrations_required_truthy_values(monkeypatch, value):
     is 'I didn't mean to opt out'."""
     monkeypatch.setenv("AISOC_MIGRATIONS_REQUIRED", value)
     assert run_migrations._migrations_required() is True
+
+
+@pytest.mark.asyncio
+async def test_migration_failure_stops_runner_and_skips_success_sentinel(monkeypatch, tmp_path):
+    class FakeConnection:
+        def __init__(self):
+            self.executed: list[str] = []
+            self.closed = False
+
+        async def execute(self, query, *_args):
+            self.executed.append(query)
+            if query == "SELECT fail":
+                raise RuntimeError("migration failure")
+
+        async def fetch(self, _query):
+            return []
+
+        async def close(self):
+            self.closed = True
+
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+    (migrations_dir / "001_fails.sql").write_text("SELECT fail", encoding="utf-8")
+    (migrations_dir / "002_must_not_run.sql").write_text("SELECT skipped", encoding="utf-8")
+    sentinel_path = tmp_path / "migration-ok"
+    connection = FakeConnection()
+
+    monkeypatch.setattr(run_migrations, "MIGRATIONS_DIR", migrations_dir)
+    monkeypatch.setattr(run_migrations, "_SENTINEL_PATH", sentinel_path)
+    monkeypatch.setattr(run_migrations, "_connect", AsyncMock(return_value=connection))
+
+    with pytest.raises(SystemExit, match="Migration 001_fails.sql failed: migration failure"):
+        await run_migrations.main()
+
+    assert "SELECT skipped" not in connection.executed
+    assert sentinel_path.exists() is False
+    assert connection.closed is True
+
+
+def test_alert_index_migration_starts_after_alert_updates_commit():
+    migration_path = Path(run_migrations.MIGRATIONS_DIR) / "119_correlation_dedup_hardening.sql"
+    sql = migration_path.read_text(encoding="utf-8")
+    alert_update = sql.index("UPDATE alerts")
+    first_commit = sql.index("COMMIT;")
+    second_begin = sql.index("BEGIN;", first_commit)
+    alert_index = sql.index("CREATE INDEX IF NOT EXISTS ix_alerts_correlation_no_case_evidence")
+
+    assert alert_update < first_commit < second_begin < alert_index
+    assert sql.count("BEGIN;") == 2
+    assert sql.count("COMMIT;") == 2

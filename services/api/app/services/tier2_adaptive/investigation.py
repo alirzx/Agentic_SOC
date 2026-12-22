@@ -256,7 +256,7 @@ def execute_adaptive_investigation(
     evidence = []
     for step in steps:
         evidence.extend(step.evidence[:3])
-    # Dedup evidence
+    # Hidden dedup occurrences are excluded from independent evidence.
     evidence = list(dict.fromkeys(evidence))[:40]
 
     related = related_alerts or []

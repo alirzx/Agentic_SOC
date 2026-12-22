@@ -169,6 +169,26 @@ enabled for controlled debugging.
 These commands are operator steps unless explicitly recorded in
 `TEST_REPORT.md`; configuration validation alone is not deployment evidence.
 
+## Adding a tenant
+
+Every tenant that should get LLM triage must be in the Gateway client's
+`tenants` list inside `DLP_CLIENTS_JSON`. A tenant that is missing gets
+`privacy.remote.failed error_category=unauthorized_tenant_or_context
+status_code=403` on `create_context`. The auto-triage worker then retries,
+dead-letters every alert of that tenant to `aisoc.alerts.fused.dlq`, and the
+alerts stay in the `ingested` funnel stage.
+
+1. Add the tenant UUID to the client's `tenants` list in the Gateway `.env` and
+   recreate only `privacy-api` (`docker compose up -d --no-deps --no-build privacy-api`).
+2. Replay the dead-lettered alerts from inside the Agents container (dry run first):
+
+```bash
+python -m app.scripts.replay_triage_dlq --tenant <uuid> --since <YYYY-MM-DD> \
+  --error PrivacyConfigurationError
+python -m app.scripts.replay_triage_dlq --tenant <uuid> --since <YYYY-MM-DD> \
+  --error PrivacyConfigurationError --apply
+```
+
 ## Focused tests
 
 ```bash

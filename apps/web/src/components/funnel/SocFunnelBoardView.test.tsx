@@ -18,7 +18,7 @@ import { SocFunnelBoardView } from './SocFunnelBoardView';
 /** Fresh SWR cache per test — otherwise one test's cached board leaks into the next. */
 function renderBoard() {
   return render(
-    <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+    <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0, shouldRetryOnError: false }}>
       <SocFunnelBoardView />
     </SWRConfig>,
   );
@@ -82,6 +82,37 @@ describe('SocFunnelBoardView', () => {
     expect(
       screen.getByRole('link', { name: /Impossible travel from two countries/ }),
     ).toHaveAttribute('href', `/alerts/${ALERT_ID}`);
+  });
+
+  it('shows a useful empty board when no alerts exist in the window', async () => {
+    boardMock.mockResolvedValueOnce({
+      window_hours: 24,
+      alerts_total: 0,
+      stages: [],
+      samples_by_stage: {},
+      ratios: { suppression_rate: 0, ready_for_jira_rate: 0 },
+    });
+
+    renderBoard();
+
+    expect(await screen.findByText('No alerts in the selected window')).toBeInTheDocument();
+  });
+
+  it('shows the API error instead of an empty board', async () => {
+    boardMock.mockReset();
+    boardMock.mockImplementation(() =>
+      Promise.reject(new Error('API 500 /api/v1/soc/funnel/board'))
+    );
+
+    renderBoard();
+
+    await waitFor(
+      () => {
+        expect(screen.getByText(/Failed to load funnel board/)).toBeInTheDocument();
+        expect(screen.getByText(/API 500/)).toBeInTheDocument();
+      },
+      { timeout: 3000 },
+    );
   });
 
   it('offers a way into the analyst queue from the header', async () => {

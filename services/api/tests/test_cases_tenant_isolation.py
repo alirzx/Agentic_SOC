@@ -29,6 +29,7 @@ from app.api.v1.endpoints.cases import (
     UpdateCaseRequest,
     UpdateObservablesRequest,
     UpdateTaskRequest,
+    _append_case_text_search,
     _resolve_case_id,
     add_alerts,
     add_comment,
@@ -37,6 +38,7 @@ from app.api.v1.endpoints.cases import (
     create_task,
     evidence_report,
     get_case,
+    get_case_totals,
     list_cases,
     list_comments,
     list_tasks,
@@ -130,7 +132,7 @@ def _comment_row(**overrides: Any) -> MagicMock:
 def _mk_db(rows: list[Any]) -> MagicMock:
     """Mock DBSession that returns queued rows one execute() at a time."""
     db = MagicMock()
-    db.executed: list[tuple[str, dict[str, Any]]] = []
+    db.executed = []
     iterator = iter(rows)
 
     async def _execute(clause: Any, *args: Any, **kwargs: Any) -> MagicMock:
@@ -222,6 +224,20 @@ async def test_resolve_case_id_cross_tenant_returns_404() -> None:
 # ────────────────────────────────────────────────────────────────────────────
 
 
+def test_list_cases_separates_page_from_totals() -> None:
+    from pathlib import Path
+
+    cases_source = (
+        Path(__file__).resolve().parents[1]
+        / "app/api/v1/endpoints/cases.py"
+    ).read_text(encoding="utf-8")
+
+    list_source = cases_source.split('async def list_cases(', 1)[1].split('async def get_case(', 1)[0]
+    assert 'aggregate_q' not in list_source
+    assert 'status_q' not in list_source
+    assert '@router.get("/totals"' in cases_source
+
+
 @pytest.mark.asyncio
 async def test_list_cases_scopes_by_tenant() -> None:
     user = _user()
@@ -230,21 +246,181 @@ async def test_list_cases_scopes_by_tenant() -> None:
     status_row = MagicMock()
     status_row.status = "new"
     status_row.n = 2
-    alert_count = MagicMock()
-    alert_count.count = 1
+    live_count = MagicMock()
+    live_count.distinct_alerts = 1
+    live_count.occurrences = 1
+    live_count.count = 1
     db = _mk_db([
         [_case_row(title="A"), _case_row(title="B")],
-        [], alert_count,
-        [], alert_count,
+        [],
+        live_count,
+        live_count,
         count_row,
-        [status_row],
     ])
     result = await list_cases(db=db, user=user, status_filter=None, severity=None, assignee=None,
                               creation_method=None, limit=50, offset=0)
     assert len(result.cases) == 2
     assert result.total == 2
-    assert result.status_totals.get("new") == 2
+    assert result.status_totals == {}
+    assert result.alert_total == 0
+    assert result.rule_total == 0
+    assert not any("aggregate" in sql.lower() for sql, _ in db.executed)
     _assert_tenant_scoped(db.executed, user.tenant_id)
+
+
+@pytest.mark.asyncio
+async def test_get_case_totals_is_cached_and_tenant_scoped() -> None:
+    from app.api.v1.endpoints.cases import clear_case_totals_cache
+
+    clear_case_totals_cache()
+    user = _user()
+    status_row = MagicMock()
+    status_row.status = "new"
+    status_row.n = 130
+    alert_row = MagicMock()
+    alert_row.alert_total = 2830
+    rule_row = MagicMock()
+    rule_row.rule_total = 90
+    pending_row = MagicMock()
+    pending_row.triage_pending_alert_total = 7
+    db = _mk_db([[status_row], alert_row, rule_row, pending_row])
+
+    first = await get_case_totals(
+        db=db,
+        user=user,
+        severity=None,
+        assignee=None,
+        search=None,
+        entity_type=None,
+        entity_value=None,
+        creation_method=None,
+        include_merged=False,
+        date_field="updated_at",
+        date_from=datetime(2026, 12, 1, tzinfo=UTC),
+        date_to=datetime(2026, 12, 15, tzinfo=UTC),
+    )
+    second = await get_case_totals(
+        db=db,
+        user=user,
+        severity=None,
+        assignee=None,
+        search=None,
+        entity_type=None,
+        entity_value=None,
+        creation_method=None,
+        include_merged=False,
+        date_field="updated_at",
+        date_from=datetime(2026, 12, 1, tzinfo=UTC),
+        date_to=datetime(2026, 12, 15, tzinfo=UTC),
+    )
+
+    assert first.status_totals == {"new": 130}
+    assert first.alert_total == 2830
+    assert first.rule_total == 90
+    assert first.triage_pending_alert_total == 7
+    assert second == first
+    assert len(db.executed) == 4
+    joined = " ".join(sql.lower() for sql, _ in db.executed)
+    assert "updated_at >= :date_from" in joined
+    assert "updated_at <= :date_to" in joined
+    assert "alerts" in joined
+    assert "triage_pending" in joined
+    _assert_tenant_scoped(db.executed, user.tenant_id)
+
+
+@pytest.mark.asyncio
+async def test_list_cases_rejects_reversed_date_range() -> None:
+    user = _user()
+    db = _mk_db([])
+
+    with pytest.raises(HTTPException) as exc:
+        await list_cases(
+            db=db,
+            user=user,
+            status_filter=None,
+            severity=None,
+            assignee=None,
+            creation_method=None,
+            include_merged=False,
+            date_field="created_at",
+            date_from=datetime(2026, 12, 15, tzinfo=UTC),
+            date_to=datetime(2026, 12, 1, tzinfo=UTC),
+            limit=50,
+            offset=0,
+        )
+
+    assert exc.value.status_code == 422
+
+
+def test_case_text_search_is_shared_by_list_and_totals() -> None:
+    where_clauses: list[str] = ["tenant_id = :tenant_id"]
+    params: dict[str, Any] = {"tenant_id": uuid.uuid4()}
+
+    _append_case_text_search(where_clauses, params, "administrator")
+
+    predicate = " ".join(where_clauses).lower()
+    assert "case_entities" in predicate
+    assert "case_observation_members" in predicate
+    assert "llm_payload::text" in predicate
+    assert params["search"] == "%administrator%"
+    assert params["entity_search"] == "%administrator%"
+
+
+def test_cases_totals_exposes_pending_triage_contract() -> None:
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "app/api/v1/endpoints/cases.py"
+    ).read_text(encoding="utf-8")
+
+    assert "triage_pending_alert_total" in source
+    assert "NULLIF(BTRIM(COALESCE(a.disposition, '')), '') IS NULL" in source
+    assert "a.created_at > now() - make_interval(secs => :triage_grace_seconds)" in source
+
+
+@pytest.mark.asyncio
+async def test_list_cases_sort_defaults_to_updated_at_desc_and_accepts_created_at() -> None:
+    user = _user()
+    db = _mk_db([[], [], [], [], MagicMock(n=0), []])
+
+    await list_cases(db=db, user=user, status_filter=None, severity=None, assignee=None,
+                     creation_method=None, search=None, include_merged=False, limit=20, offset=0,
+                     sort_field="updated_at", sort_direction="desc")
+    sql, _ = db.executed[0]
+    normalized = re.sub(r"\s+", " ", sql).lower()
+    assert "order by updated_at desc, id desc" in normalized
+
+
+@pytest.mark.asyncio
+async def test_list_cases_date_filter_is_tenant_scoped_and_exact() -> None:
+    user = _user()
+    count_row = MagicMock(n=0)
+    db = _mk_db([[], count_row, []])
+
+    await list_cases(
+        db=db,
+        user=user,
+        status_filter=None,
+        severity=None,
+        assignee=None,
+        creation_method=None,
+        include_merged=False,
+        date_field="updated_at",
+        date_from=datetime(2026, 12, 1, tzinfo=UTC),
+        date_to=datetime(2026, 12, 15, tzinfo=UTC),
+        limit=50,
+        offset=0,
+    )
+
+    sql, params = db.executed[0]
+    normalized = re.sub(r"\s+", " ", sql).lower()
+    assert "updated_at >= :date_from" in normalized
+    assert "updated_at <= :date_to" in normalized
+    assert "tenant_id = :tenant_id" in normalized
+    assert params["tenant_id"] == user.tenant_id
+    assert "date_from" in params
+    assert "date_to" in params
 
 
 @pytest.mark.asyncio
@@ -311,6 +487,75 @@ async def test_create_case_binds_tenant_id() -> None:
     assert "insert into aisoc_cases" in normalized
     assert "tenant_id" in normalized
     assert params["tenant_id"] == user.tenant_id
+
+
+@pytest.mark.asyncio
+async def test_create_case_rejects_unclaimable_alert_before_insert() -> None:
+    user = _user()
+    requested_id = uuid.uuid4()
+    missing_db = _mk_db([[]])
+
+    with pytest.raises(HTTPException) as exc:
+        await create_case(
+            body=CreateCaseRequest(
+                title="Manual investigation",
+                severity="high",
+                alert_ids=[requested_id],
+            ),
+            db=missing_db,
+            user=user,
+        )
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["error"] == "alerts_not_claimable"
+    assert exc.value.detail["alert_ids"] == [str(requested_id)]
+    assert missing_db.rollback.await_count == 1
+    assert all(
+        "insert into aisoc_cases" not in sql.lower()
+        for sql, _params in missing_db.executed
+    )
+    _assert_tenant_scoped(missing_db.executed, user.tenant_id)
+
+
+@pytest.mark.asyncio
+async def test_create_case_claims_selected_alerts_in_one_commit() -> None:
+    user = _user()
+    alert_id = uuid.uuid4()
+    case_id = uuid.uuid4()
+    selected_row = MagicMock(
+        id=alert_id,
+        case_id=None,
+        canonical_alert_id=None,
+        funnel_stage="triaged",
+    )
+    created_row = _case_row(id=case_id, alert_ids=[alert_id])
+    db = _mk_db([[selected_row], created_row, [(alert_id,)], []])
+
+    result = await create_case(
+        body=CreateCaseRequest(
+            title="Manual investigation",
+            severity="high",
+            alert_ids=[alert_id],
+        ),
+        db=db,
+        user=user,
+    )
+
+    assert result.id == case_id
+    assert result.alert_ids == [alert_id]
+    assert db.commit.await_count == 1
+    assert db.rollback.await_count == 0
+    claim_sql, claim_params = db.executed[2]
+    normalized_claim = re.sub(r"\s+", " ", claim_sql).lower()
+    assert "update alerts" in normalized_claim
+    assert "attached_via = 'manual'" in normalized_claim
+    assert "correlation_state = 'cased'" in normalized_claim
+    assert "case_id is null" in normalized_claim
+    assert "canonical_alert_id is null" in normalized_claim
+    _insert_sql, insert_params = db.executed[1]
+    assert claim_params["case_id"] == insert_params["id"]
+    assert claim_params["tenant_id"] == user.tenant_id
+    _assert_tenant_scoped(db.executed, user.tenant_id)
 
 
 # ────────────────────────────────────────────────────────────────────────────

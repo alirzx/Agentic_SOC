@@ -1592,6 +1592,17 @@ function RunbookAlertPanel({ alert, onMutate }: { alert: Alert; onMutate: () => 
   const [enriching, setEnriching] = useState(false);
   const [enrichResult, setEnrichResult] = useState<{ status: string; source: string; caveats: string[] } | null>(null);
   const [runbookKey, setRunbookKey] = useState(0);
+  const rulePayload = alert.llmPayload?.rule;
+  const ruleRecord = rulePayload && typeof rulePayload === 'object'
+    ? rulePayload as Record<string, unknown>
+    : null;
+  const missingSplunkRuleContext = alert.connectorType?.toLowerCase() === 'splunk'
+    && (
+      !ruleRecord
+      || typeof ruleRecord.spl !== 'string'
+      || !ruleRecord.spl.trim()
+    );
+  const needsPayloadEnrichment = !alert.llmPayload || missingSplunkRuleContext;
 
   const handleLedgerChanged = useCallback(() => {
     setRunbookKey((n) => n + 1);
@@ -1602,7 +1613,7 @@ function RunbookAlertPanel({ alert, onMutate }: { alert: Alert; onMutate: () => 
     setEnrichResult(null);
     try {
       const result = await request<{ status: string; source: string; caveats: string[] }>(
-        `/api/v1/runbook/alerts/${alert.id}/enrich-payload`,
+        `/api/v1/runbook/alerts/${alert.id}/enrich-payload?force=true`,
         { method: 'POST' },
       );
       setEnrichResult(result);
@@ -1622,13 +1633,15 @@ function RunbookAlertPanel({ alert, onMutate }: { alert: Alert; onMutate: () => 
         onLedgerChanged={handleLedgerChanged}
       />
 
-      {!alert.llmPayload && (
+      {needsPayloadEnrichment && (
         <div className="flex items-start justify-between gap-3 p-3 rounded-lg border border-amber-500/20 bg-amber-500/5">
           <div className="text-xs text-amber-300 leading-relaxed">
-            <span className="font-semibold">LLM payload missing.</span>
-            {' '}This alert was ingested without an enriched evidence envelope
-            {alert.connectorType === 'splunk' ? ' (simple query or custom SPL mode).' : '.'}
-            {' '}Build it now to enable AI investigation.
+            <span className="font-semibold">
+              {missingSplunkRuleContext ? 'Splunk rule context missing.' : 'LLM payload missing.'}
+            </span>
+            {' '}{missingSplunkRuleContext
+              ? 'Refresh the live saved-search definition, templates, and macros.'
+              : 'This alert was ingested without an enriched evidence envelope. Build it now to enable AI investigation.'}
           </div>
           <button
             type="button"
@@ -1641,8 +1654,10 @@ function RunbookAlertPanel({ alert, onMutate }: { alert: Alert; onMutate: () => 
                 <span className="w-3 h-3 border-2 border-amber-300/30 border-t-amber-300 rounded-full animate-spin" />
                 Enriching…
               </span>
+            ) : missingSplunkRuleContext ? (
+              'Refresh LLM Payload'
             ) : (
-              '⚡ Build LLM Payload'
+              'Build LLM Payload'
             )}
           </button>
         </div>

@@ -64,7 +64,27 @@ export interface CandidateCard {
   rules?: Record<string, number>;
 }
 
-export type CandidateEntityKind = 'hosts' | 'users' | 'ips' | 'domains' | 'techniques';
+export type CandidateEntityKind =
+  | 'hosts'
+  | 'users'
+  | 'ips'
+  | 'domains'
+  | 'hashes'
+  | 'process_guids'
+  | 'process_names'
+  | 'urls'
+  | 'files'
+  | 'registry_keys'
+  | 'commands'
+  | 'user_agents'
+  | 'signatures'
+  | 'email_addresses'
+  | 'email_subjects'
+  | 'services'
+  | 'registry_values'
+  | 'cloud_resources'
+  | 'certificates'
+  | 'techniques';
 export type CandidateSort = 'score' | 'recent' | 'alerts';
 
 export interface CandidateMatchedValue {
@@ -102,17 +122,55 @@ export interface CandidateObservation {
   stories?: string[];
   /** Splunk/Lockheed kill-chain phases for this action (engine L2 input). */
   kill_chain?: string[];
+  /** Persisted catalog/normalizer inputs that produced the displayed role label. */
+  normalizer_version?: string;
+  catalog_version?: string;
+  role_family?: string;
+  role_detail?: string;
+  c2_family?: string;
   hosts?: string[];
   users?: string[];
   ips?: string[];
   domains?: string[];
+  hashes?: string[];
+  process_guids?: string[];
+  process_names?: string[];
+  urls?: string[];
+  files?: string[];
+  registry_keys?: string[];
+  commands?: string[];
+  entity_artifacts?: Record<string, string[]>;
   alert_ids?: string[];
   alert_count?: number;
   first_seen?: string | null;
   last_seen?: string | null;
   time_quality?: string | null;
+  /** Absolute Splunk SearchWindows attached as observability evidence only. */
+  search_windows?: CandidateSearchWindow[];
   /** Keys this observation contributed to scoring, strongest first. */
   tokens?: CandidateObservationToken[];
+  /** True when this observation was synthesised from a dedup witness. */
+  is_witness?: boolean;
+  /** Canonical winner of the witness alert (null for normal observations). */
+  canonical_alert_id?: string | null;
+}
+
+export interface CandidateSearchWindow {
+  window_id: string;
+  earliest?: string | null;
+  latest?: string | null;
+  search_time?: string | null;
+  configured_earliest?: string | null;
+  configured_latest?: string | null;
+  source?: string | null;
+  rule_id?: string | null;
+  rule_name?: string | null;
+  duration_seconds?: number;
+  quality?: string | null;
+  specificity?: string | null;
+  normalizer_version?: string | null;
+  /** Always 0 in v1. */
+  score_contribution: number;
 }
 
 /** Which third observation and keys produced an L3 point. */
@@ -140,18 +198,24 @@ export interface CandidateTimelineEvent {
   alert_id: string;
   observation_key?: string | null;
   title?: string | null;
+  rule_name?: string | null;
+  search_name?: string | null;
   /** Analytic name from the alert's `llm_payload.rule.title`, when it differs from `title`. */
   payload_title?: string | null;
   severity?: string | null;
   time?: string | null;
   techniques?: string[];
   /**
-   * Product-funnel stage. `deduplicated` alerts are soft-dedup evidence: they
-   * stay case witnesses and are still scored, but are hidden from `/alerts`,
-   * so the inspect table labels them rather than showing them as ordinary rows.
+   * Product-funnel stage. `deduplicated` alerts are hidden occurrence rows:
+   * they remain linked to a canonical winner but are excluded from Case evidence
+   * and ordinary `/alerts` result lists.
    */
   funnel_stage?: string | null;
   deduplicated?: boolean;
+  /** True when this event is a dedup witness of the Case. */
+  is_witness?: boolean;
+  /** Canonical winner for a soft-deduplicated witness row. */
+  canonical_alert_id?: string | null;
   /** Raw events this alert stands for (exact dedupe). */
   occurrence_count?: number | null;
 }
@@ -167,11 +231,25 @@ export interface CandidateGraphNode {
   /** Kill-chain phases for an observation node. */
   kill_chain?: string[];
   observation_key?: string | null;
-  /**
-   * 1-based attack-path step for observation nodes (time → kill-chain order).
-   * Absent on entity nodes and on older API builds.
-   */
-  path_step?: number | null;
+  /** Display-only keys folded into this node; storage remains per observation. */
+  observation_keys?: string[];
+  /** Display-only count of observations represented by this node. */
+  observation_count?: number;
+  earliest?: string | null;
+  latest?: string | null;
+  search_time?: string | null;
+  configured_earliest?: string | null;
+  configured_latest?: string | null;
+  source?: string | null;
+  rule_id?: string | null;
+  rule_name?: string | null;
+  duration_seconds?: number;
+  quality?: string | null;
+  specificity?: string | null;
+  normalizer_version?: string | null;
+  /** Always 0 for v1: SearchWindows are observed-only. */
+  score_contribution?: number;
+  observations?: string[];
 }
 
 export interface CandidateGraphEdge {
@@ -215,6 +293,11 @@ export interface CandidateGraph {
   theta?: number;
   /** Projection this payload carries; absent on older API builds (→ node). */
   observation_mode?: GraphObservationMode;
+  truncated?: boolean;
+  total_nodes?: number;
+  total_edges?: number;
+  node_limit?: number;
+  edge_limit?: number;
 }
 
 export interface CandidateScoreBreakdown {
@@ -289,8 +372,13 @@ export interface CandidateDetail extends CandidateCard {
    */
   observations?: CandidateObservation[];
   pair_scores?: CandidatePairScore[];
+  pair_payload_truncated?: boolean;
+  pair_payload_total?: number;
+  pair_payload_limit?: number;
   timeline?: CandidateTimelineEvent[];
   graph?: CandidateGraph | null;
+  graph_node?: CandidateGraph | null;
+  graph_edge?: CandidateGraph | null;
   score_breakdown?: CandidateScoreBreakdown | null;
   /** Present when any exclusion/filter narrowed this view. */
   scope?: CandidateScopeEcho | null;
@@ -370,10 +458,9 @@ export function withObservationMode(
 
 export function useCaseCandidateDetail(
   candidateKey: string | null,
-  scope?: AlertScope | null,
-  observationMode?: GraphObservationMode
+  scope?: AlertScope | null
 ) {
-  const search = withObservationMode(buildScopeSearch(scope), observationMode);
+  const search = buildScopeSearch(scope);
   const { data, error, isLoading } = useSWR<CandidateDetail>(
     candidateKey
       ? `/api/v1/cases/candidates/${encodeURIComponent(candidateKey)}${search}`
@@ -398,10 +485,9 @@ export function useCaseCandidateDetail(
  */
 export function useCaseCorrelation(
   caseId: string | null,
-  scope?: AlertScope | null,
-  observationMode?: GraphObservationMode
+  scope?: AlertScope | null
 ) {
-  const search = withObservationMode(buildScopeSearch(scope), observationMode);
+  const search = buildScopeSearch(scope);
   const { data, error, isLoading, mutate } = useSWR<CandidateDetail>(
     caseId ? `/api/v1/cases/${encodeURIComponent(caseId)}/correlation${search}` : null,
     fetcher,

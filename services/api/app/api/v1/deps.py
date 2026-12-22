@@ -21,11 +21,12 @@ activates the RLS policies defined in ``migrations/002_rls.sql``.
         ...
 """
 
+import hmac
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, Security, status
+from fastapi import Depends, Header, HTTPException, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError
 from sqlalchemy import select, update
@@ -38,10 +39,10 @@ from app.api.v1.dev_auth import (
     DEMO_USER_ROLE,
     is_dev_mode,
 )
-from app.core.config import runbook_enabled as runbook_feature_enabled
+from app.core.config import settings, runbook_enabled as runbook_feature_enabled
 from app.core.security import decode_token, has_permission, hash_api_key, session_is_expired
 from app.db.database import get_db
-from app.models.tenant import ApiKey, User
+from app.models.tenant import ApiKey, Tenant, User
 from app.services.workspaces import user_has_membership
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -194,9 +195,29 @@ async def _resolve_api_key(raw_key: str, db: AsyncSession) -> CurrentUser:
     )
 
 
+async def _resolve_active_tenant_hint(
+    db: AsyncSession,
+    x_tenant_id: str | None,
+) -> uuid.UUID | None:
+    if not x_tenant_id:
+        return None
+    try:
+        tenant_id = uuid.UUID(str(x_tenant_id).strip())
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+    tenant = (
+        await db.execute(
+            select(Tenant).where(Tenant.id == tenant_id, Tenant.is_active == True)  # noqa: E712
+        )
+    ).scalar_one_or_none()
+    return tenant.id if tenant is not None else None
+
+
 async def get_current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Security(bearer_scheme)],
     db: AsyncSession = Depends(get_db),
+    x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-Id")] = None,
 ) -> CurrentUser:
     """Resolve Bearer token to CurrentUser.
 
@@ -211,15 +232,18 @@ async def get_current_user(
     """
     if credentials is None:
         if is_dev_mode():
+            tenant_id = await _resolve_active_tenant_hint(db, x_tenant_id)
+            if tenant_id is None:
+                tenant_id = DEMO_TENANT_ID
             demo = CurrentUser(
                 user_id=DEMO_USER_ID,
-                tenant_id=DEMO_TENANT_ID,
+                tenant_id=tenant_id,
                 role=DEMO_USER_ROLE,
                 email=DEMO_USER_EMAIL,
-                home_tenant_id=DEMO_TENANT_ID,
+                home_tenant_id=tenant_id,
                 workspace_selected=True,
             )
-            demo.explicit_workspace = False
+            demo.explicit_workspace = True
             return demo
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -228,6 +252,24 @@ async def get_current_user(
         )
 
     token = credentials.credentials
+
+    internal_token = str(getattr(settings, "AISOC_INTERNAL_TOKEN", "") or "").strip()
+    if internal_token and hmac.compare_digest(token, internal_token):
+        tenant_id = await _resolve_active_tenant_hint(db, x_tenant_id)
+        if tenant_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="X-Tenant-Id is missing or is not an active tenant",
+            )
+        return CurrentUser(
+            user_id=tenant_id,
+            tenant_id=tenant_id,
+            role="api_service",
+            email="service:correlation",
+            scopes=["cases:write:correlation"],
+            home_tenant_id=tenant_id,
+            workspace_selected=True,
+        )
 
     # --- API key path ---
     if token.startswith(_API_KEY_PREFIX):

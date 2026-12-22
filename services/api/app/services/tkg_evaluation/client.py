@@ -95,8 +95,11 @@ class TkgConfig:
     allow_send: bool = False
     #: Optional static bearer (e.g. a console session token). When set, login is skipped.
     bearer_token: str = field(default="", repr=False)
+    #: Optional personal access token used only for the TKG MCP endpoint.
+    mcp_token: str = field(default="", repr=False)
     binding: Binding | None = None
     evaluation_identity: str = "legacy_notable"
+    unavailable_reason: str = ""
 
     @property
     def configured(self) -> bool:
@@ -210,23 +213,35 @@ class TkgClient:
         *,
         json: Any | None = None,
         retry_auth: bool = True,
+        credential_role: str = "reader",
     ) -> Any:
         if self.cfg.binding is not None:
-            from app.db.database import AsyncSessionLocal
             from sqlalchemy import text
 
+            from app.db.database import AsyncSessionLocal
+
             async with AsyncSessionLocal() as db:
-                await db.execute(text("SELECT set_config('app.current_tenant_id', :tenant, true)"),
-                                 {"tenant": str(self.cfg.binding.tenant_id)})
-                active = await db.scalar(text("SELECT enabled FROM workspace_tkg_bindings WHERE id=:id AND tenant_id=:tenant AND evaluation"),
-                                         {"id": self.cfg.binding.id, "tenant":self.cfg.binding.tenant_id})
+                await db.execute(
+                    text("SELECT set_config('app.current_tenant_id', :tenant, true)"),
+                    {"tenant": str(self.cfg.binding.tenant_id)},
+                )
+                active = await db.scalar(
+                    text(
+                        "SELECT enabled FROM workspace_tkg_bindings "
+                        "WHERE id=:id AND tenant_id=:tenant AND evaluation"
+                    ),
+                    {"id": self.cfg.binding.id, "tenant": self.cfg.binding.tenant_id},
+                )
             if not active:
                 raise TkgError(R_TKG_AUTH, "binding unavailable")
         if self.cfg.binding:
             try:
-                token = self.cfg.binding.credential("reader")
+                role = "diagnostics" if credential_role == "mcp" else credential_role
+                token = self.cfg.binding.credential(role)
             except BindingError as exc:
                 raise TkgError(R_TKG_AUTH, str(exc)) from None
+        elif credential_role == "mcp" and self.cfg.mcp_token:
+            token = self.cfg.mcp_token
         else:
             token = self._token or await self._login()
         try:
@@ -238,7 +253,13 @@ class TkgClient:
 
         if response.status_code == 401 and retry_auth and not self.cfg.bearer_token:
             self._token = None
-            return await self._request(method, path, json=json, retry_auth=False)
+            return await self._request(
+                method,
+                path,
+                json=json,
+                retry_auth=False,
+                credential_role=credential_role,
+            )
         if response.status_code >= 400:
             code = _failure_code(response.status_code, path=path)
             detail = f"{method} {path} -> HTTP {response.status_code}"
@@ -292,6 +313,40 @@ class TkgClient:
         result = await self._request("POST", f"/api/v1/kbs/{self.cfg.kb_id}/knowledge/context", json=body)
         return self._validate_read_scope(result, "soorin.knowledge-context.v2")
 
+    async def mcp_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Call a bounded read-only MCP tool and return its JSON-RPC result."""
+
+        if name != "paths_between":
+            raise TkgError("tkg_mcp_tool_not_allowed", f"read tool is not allowed: {name}")
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": dict(arguments)},
+        }
+        response = await self._request(
+            "POST",
+            f"/api/v1/kbs/{self.cfg.kb_id}/mcp",
+            json=payload,
+            credential_role="mcp",
+        )
+        if not isinstance(response, dict):
+            raise TkgError("tkg_mcp_invalid_response", "MCP response is not an object")
+        error = response.get("error")
+        if isinstance(error, dict):
+            raise TkgError(
+                "tkg_mcp_error",
+                str(error.get("message") or "MCP request failed"),
+            )
+        result = response.get("result")
+        if not isinstance(result, dict):
+            raise TkgError("tkg_mcp_invalid_response", "MCP result is missing")
+        if result.get("isError"):
+            content = result.get("content") or []
+            detail = str(content[0].get("text") or "") if content and isinstance(content[0], dict) else ""
+            raise TkgError("tkg_mcp_tool_failed", detail[:300])
+        return result
+
     def _validate_read_scope(self, result, version: str):
         if self.cfg.binding and (
             not isinstance(result, dict)
@@ -315,7 +370,10 @@ class TkgClient:
         """
 
         if self.cfg.binding:
-            raise TkgError(R_TKG_AUTH, "workspace writes require the outbox")
+            try:
+                return str(self.cfg.binding.source_id), self.cfg.binding.credential("ingest")
+            except BindingError as exc:
+                raise TkgError(R_TKG_AUTH, str(exc)) from exc
         listing = await self._request("GET", f"/api/v1/kbs/{self.cfg.kb_id}/sources")
         for source in listing.get("sources") or []:
             if not isinstance(source, dict):

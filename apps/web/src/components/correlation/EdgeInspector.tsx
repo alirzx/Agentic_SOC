@@ -8,7 +8,7 @@
  *
  * * **CORRELATION** — the pair score, its L1/L2/L3 split, the keys that earned
  *   L1 and (when it fired) the third observation that earned L3, plus a plain
- *   “why linked” narrative and each side’s attack-path step / MITRE / titles.
+ *   “why linked” narrative and each side’s role / MITRE / titles.
  * * **key links** (host / user / ip / domain / hash / process / other key) — the
  *   shared value, the weight it added to L1, and every other observation that
  *   touches the same value.
@@ -31,7 +31,6 @@ import {
 import {
   correlationRoleHint,
   formatCorrelationRole,
-  pathStepGlyph,
 } from '@/lib/correlationRole';
 
 /** Plain-English name for an edge class, so the chip is read, not decoded. */
@@ -132,7 +131,6 @@ function EndpointCard({
   const displayLabel = isObservation
     ? formatCorrelationRole(rawRole)
     : (node?.label ?? fallbackId);
-  const step = pathStepGlyph(node?.path_step);
   const techniques = node?.techniques?.length
     ? node.techniques
     : observation?.techniques ?? [];
@@ -147,14 +145,6 @@ function EndpointCard({
         <span className="normal-case tracking-normal text-gray-500">
           {node ? (KIND_LABEL[node.kind] ?? node.kind) : 'node'}
         </span>
-        {step && (
-          <span
-            className="rounded bg-amber-500/15 px-1 py-0.5 font-mono normal-case tracking-normal text-amber-200"
-            title={`Attack-path step ${node?.path_step} (time → kill-chain order)`}
-          >
-            {step} step {node?.path_step}
-          </span>
-        )}
       </p>
       <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-gray-100">
         {meta ? <KindIcon meta={meta} /> : null}
@@ -291,26 +281,8 @@ export function EdgeInspector({
     );
   })();
 
-  const sourceStep = source?.path_step;
-  const targetStep = target?.path_step;
-  const orderedSteps =
-    typeof sourceStep === 'number' &&
-    typeof targetStep === 'number' &&
-    sourceStep > 0 &&
-    targetStep > 0
-      ? sourceStep <= targetStep
-        ? [
-            { step: sourceStep, label: formatCorrelationRole(source?.label) },
-            { step: targetStep, label: formatCorrelationRole(target?.label) },
-          ]
-        : [
-            { step: targetStep, label: formatCorrelationRole(target?.label) },
-            { step: sourceStep, label: formatCorrelationRole(source?.label) },
-          ]
-      : null;
-
   return (
-    <div className="max-h-[360px] overflow-y-auto border-t border-[#374151]/60 bg-dark-70 px-5 py-3">
+    <div className="h-[23vh] overflow-y-auto border-t border-[#374151]/60 bg-dark-70 px-5 py-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
         <span
           className={clsx(
@@ -395,16 +367,6 @@ export function EdgeInspector({
           <p className="mt-0.5 text-[11px] leading-relaxed text-teal-100/90">
             {whyLinkedNarrative(pair)}
           </p>
-          {orderedSteps && (
-            <p className="mt-1.5 text-[11px] text-amber-200/90">
-              Attack path:{' '}
-              <span className="font-mono">{pathStepGlyph(orderedSteps[0].step)}</span>{' '}
-              {orderedSteps[0].label}
-              <span className="mx-1 text-gray-500">→</span>
-              <span className="font-mono">{pathStepGlyph(orderedSteps[1].step)}</span>{' '}
-              {orderedSteps[1].label}
-            </p>
-          )}
         </div>
       )}
 

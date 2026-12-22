@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from uuid import uuid4
 
 from app.services.agentic_funnel import classify_backfill, derive_funnel_stage
 from app.services.funnel_stages import passes_jira_gate
+
+
+def test_backfill_source_has_no_auto_dedupe_dependency():
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "app"
+        / "services"
+        / "agentic_funnel.py"
+    ).read_text(encoding="utf-8")
+
+    assert "dedupe_exact" not in source
+    assert "_AUTO_DEDUPE_INTERVAL_S" not in source
+    assert "_last_auto_dedupe_monotonic" not in source
 
 
 def test_existing_disposition_wins():
@@ -73,6 +87,10 @@ def test_backfill_fp_is_not_jira_eligible():
 
 def test_derive_funnel_stage_legacy_paths():
     assert derive_funnel_stage({"disposition": "false_positive"}) == "suppressed"
+    case_id = uuid4()
+    assert derive_funnel_stage({"case_id": case_id, "disposition": "false_positive"}) == "suppressed"
+    assert derive_funnel_stage({"case_id": case_id, "tags": ["false_positive"]}) == "suppressed"
+    assert derive_funnel_stage({"case_id": case_id, "tags": {"false_positive": True}}) == "suppressed"
     assert derive_funnel_stage({"disposition": "true_positive"}) == "triaged"
     assert derive_funnel_stage({"disposition": None, "status": "investigating"}) == "investigating"
     case_id = uuid4()

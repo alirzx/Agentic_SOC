@@ -7,15 +7,17 @@ that gap on demand.
 
 Two-stage enrichment
 --------------------
-1. **REST lookup** — calls Splunk's ``/saved/searches/{search_name}`` and
-   ``/configs/conf-macros`` endpoints to fetch the rule definition (SPL,
-   description, macros).  Falls through silently if the Splunk instance is
-   unreachable or the search name is unknown.
+1. **Canonical connector payload** — posts the alert stash, tenant ID,
+   connector ID, and rule name to the connectors service.  That service
+   resolves the rule definition (SPL, templates, macros) through its
+   tenant-scoped ``RuleContextTtlLru`` plus the durable
+   ``splunk_rule_context`` table.  No live Splunk REST lookup runs here,
+   so one enrichment never costs a per-alert Splunk search.
 
 2. **Python payload builder** — assembles the ``llm_payload`` dict from the
-   alert's stored fields plus whatever stage-1 returned.  Mirrors the shape
-   ``_MISSION_CONTROL_PIPELINE`` produces, so agents and the workbench handle
-   one schema regardless of the query mode.
+   alert's stored fields, then merges the canonical connector payload into
+   it.  Mirrors the shape ``_MISSION_CONTROL_PIPELINE`` produces, so agents
+   and the workbench handle one schema regardless of the query mode.
 
 The result is written back to ``alerts.llm_payload`` and a
 ``runbook_events`` row of ``kind='llm_payload'`` records what happened.
@@ -34,20 +36,25 @@ Security
 
 from __future__ import annotations
 
+import copy
+import json
 import logging
 import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.alert import Alert
 from app.models.connector import Connector
 from app.security.credential_vault import CredentialVault
 from app.services.runbook.recorder import record_event
+from app.services.splunk_notable import _unwrap_splunk_stash
 
 logger = logging.getLogger(__name__)
 
@@ -60,16 +67,6 @@ _MACRO_SKIP = frozenset({
     "convert_to_epoch", "isnum",
 })
 _MACRO_RE = re.compile(r"`([a-zA-Z0-9_]+)(?:`|\()")
-
-# Same exclusion list as the connector's _ALERT_FIELD_EXCLUDE_RE.
-_ALERT_FIELD_SKIP_RE = re.compile(
-    r"^(_.*|date_.*|info_.*|orig_.*|annotations.*|risk_.*|all_risk_objects|tag.*|source.*|host"
-    r"|index|time|splunk_server|timeendpos|timestartpos|eventtype|search_name|rule_.*|notable_.*"
-    r"|event_id|event_hash|contributing_events_search|entity|entity_type|normalized_risk_object"
-    r"|severity|urgency|status|status_label|owner|disposition|detection_type|security_domain"
-    r"|threat_object|threat_object_type|rule_specific_json|llm_payload|runbook_provenance)$"
-)
-
 
 def _safe(v: Any, max_len: int = 200) -> str:
     return str(v).replace("\r", "").replace("\n", " ")[:max_len]
@@ -124,15 +121,23 @@ async def fetch_rule_details(
     caveats: list[str] = []
     spl: str | None = None
     description: str | None = None
+    title_template: str | None = None
+    description_template: str | None = None
     macros: list[dict[str, Any]] = []
 
     async with httpx.AsyncClient(verify=ssl_verify, timeout=15.0, headers=auth_headers) as client:
-        data = await _splunk_get(client, base_url, f"/servicesNS/-/-/saved/searches/{httpx.URL(path=search_name).path}")
+        data = await _splunk_get(
+            client,
+            base_url,
+            f"/servicesNS/-/-/saved/searches/{quote(search_name, safe='')}",
+        )
         if data:
             entry = (data.get("entry") or [{}])[0]
             content = entry.get("content") or {}
-            spl = content.get("qualifiedSearch") or content.get("search")
+            spl = content.get("search") or content.get("qualifiedSearch")
             description = content.get("description")
+            title_template = content.get("action.notable.param.rule_title")
+            description_template = content.get("action.notable.param.rule_description")
         else:
             caveats.append("saved_search_not_found")
 
@@ -143,7 +148,7 @@ async def fetch_rule_details(
             for ref in refs:
                 mdata = await _splunk_get(
                     client, base_url,
-                    f"/servicesNS/-/-/configs/conf-macros/{httpx.URL(path=ref).path}",
+                    f"/servicesNS/-/-/configs/conf-macros/{quote(ref, safe='')}",
                 )
                 if not mdata:
                     continue
@@ -170,7 +175,14 @@ async def fetch_rule_details(
         else:
             caveats.append("rule_spl_unavailable")
 
-    return {"spl": spl, "description": description, "macros": macros, "caveats": caveats}
+    return {
+        "spl": spl,
+        "title_template": title_template,
+        "description": description,
+        "description_template": description_template,
+        "macros": macros,
+        "caveats": caveats,
+    }
 
 
 # ── Payload builder ───────────────────────────────────────────────────────────
@@ -210,6 +222,55 @@ def _date_context(epoch: float | None) -> dict[str, Any]:
         return {"wday": None, "hour": None, "is_business_hours": "unknown"}
 
 
+_ARRAY_ANNOTATION_FIELDS = frozenset({
+    "data_source",
+    "mitre_attack",
+    "analytic_story",
+    "kill_chain_phases",
+})
+
+
+def _normalize_annotation_list(value: Any) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        items = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                parsed = None
+            if isinstance(parsed, list):
+                items = parsed
+            else:
+                items = text.split(";")
+        else:
+            items = text.split(";")
+    else:
+        items = [value]
+
+    normalized: list[str] = []
+    for item in items:
+        if item is None:
+            continue
+        text = str(item).strip()
+        if text and text not in normalized:
+            normalized.append(text)
+    return normalized or None
+
+
+def _normalize_annotations(annotations: dict[str, Any]) -> dict[str, Any]:
+    normalized = copy.deepcopy(annotations)
+    for key in _ARRAY_ANNOTATION_FIELDS:
+        if key in normalized:
+            normalized[key] = _normalize_annotation_list(normalized[key])
+    return normalized
+
+
 def _annotations_from_raw(alert: Alert) -> dict[str, Any]:
     raw = alert.raw_event if isinstance(alert.raw_event, dict) else {}
     ann: dict[str, Any] = {}
@@ -231,7 +292,7 @@ def _annotations_from_raw(alert: Alert) -> dict[str, Any]:
         ann["mitre_attack"] = alert.mitre_techniques or None
     if not ann.get("analytic_story"):
         ann["analytic_story"] = None
-    return ann
+    return _normalize_annotations(ann)
 
 
 def build_llm_payload(alert: Alert, rule_details: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -244,17 +305,34 @@ def build_llm_payload(alert: Alert, rule_details: dict[str, Any] | None = None) 
     caveats: list[str] = ["built_from_alert_fields"]
     rd = rule_details or {}
 
-    raw = alert.raw_event if isinstance(alert.raw_event, dict) else {}
+    raw = _unwrap_splunk_stash(
+        alert.raw_event if isinstance(alert.raw_event, dict) else {}
+    )
+
+    existing_payload: dict[str, Any] = {}
+    existing = getattr(alert, "llm_payload", None)
+    if isinstance(existing, dict):
+        existing_payload = dict(existing)
+    elif isinstance(existing, str):
+        try:
+            parsed_existing = json.loads(existing)
+            if isinstance(parsed_existing, dict):
+                existing_payload = parsed_existing
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
 
     # Timestamps
     alert_epoch: float | None = alert.created_at.timestamp() if alert.created_at else None
     event_epoch: float | None = alert.event_time.timestamp() if alert.event_time else None
 
-    # Alert fields (non-metadata)
-    alert_fields = {
-        k: v for k, v in raw.items()
-        if v not in (None, "") and not _ALERT_FIELD_SKIP_RE.match(str(k))
-    }
+    # Build rule-specific alert fields directly from the Splunk stash.
+    # This intentionally has no correlation_rule_catalog dependency: any
+    # Splunk notable may come from a server that is not represented by a seed
+    # or runtime catalog row.
+    # alert_fields is deliberately not derived here. Only the connector's
+    # canonical builder owns the human-approved exclusion contract and can
+    # safely distinguish fixed notable metadata from rule-specific fields.
+    alert_fields = {}
 
     src_ip = _first(
         alert_fields.get("src_ip")
@@ -303,25 +381,80 @@ def build_llm_payload(alert: Alert, rule_details: dict[str, Any] | None = None) 
     if not window["earliest"]:
         caveats.append("time_window_unavailable")
 
+    existing_rule = existing_payload.get("rule")
+    existing_rule = existing_rule if isinstance(existing_rule, dict) else {}
+    live_spl = rd.get("spl")
+    effective_spl = live_spl or existing_rule.get("spl")
     if rd.get("caveats"):
         caveats.extend(rd["caveats"])
-    if not rd.get("spl"):
+    if not effective_spl:
         caveats.append("rule_spl_unavailable")
 
     search_name = (
-        alert.rule_name
+        existing_payload.get("rule_name")
+        or alert.rule_name
         or _first(raw.get("search_name") or raw.get("source"))
         or alert.title
     )
-    description = rd.get("description") or _first(raw.get("orig_rule_description"))
+
+    def _replace_rule_token(match: re.Match[str]) -> str:
+        value = _first(raw.get(match.group(1)))
+        return str(value) if value not in (None, "") else match.group(0)
+
+    def _expand_rule_template(template: Any) -> str | None:
+        if template in (None, ""):
+            return None
+        return re.sub(
+            r"\$([A-Za-z_][A-Za-z0-9_.]*)\$",
+            _replace_rule_token,
+            str(template),
+        )
+
+    title_template = (
+        rd.get("title_template")
+        or existing_rule.get("title_template")
+        or _first(raw.get("title_template_raw") or raw.get("orig_rule_title"))
+    )
+    description_template = (
+        rd.get("description_template")
+        or existing_rule.get("description_template")
+        or _first(raw.get("description_template_raw") or raw.get("orig_rule_description"))
+    )
+    expanded_title = _expand_rule_template(title_template)
+    expanded_description = _expand_rule_template(description_template)
+    unresolved_token = re.compile(r"\$[A-Za-z_][A-Za-z0-9_.]*\$")
+
+    resolved_title = existing_rule.get("title")
+    if expanded_title and not unresolved_token.search(expanded_title):
+        resolved_title = expanded_title
+
+    description = existing_rule.get("description") or rd.get("description")
+    if expanded_description and not unresolved_token.search(expanded_description):
+        description = expanded_description
+    description = (
+        description
+        or _first(raw.get("orig_rule_description"))
+        or description_template
+    )
     contributing = _first(raw.get("contributing_events_search"))
     risk_score = (
         alert.priority
         or _first(raw.get("risk_score"))
     )
 
-    return {
-        "alert_id": str(alert.id),
+    live_macros = rd.get("macros")
+    macro_definitions = (
+        live_macros
+        if isinstance(live_macros, list)
+        else existing_rule.get("macro_definitions") or []
+    )
+
+    existing_alert_fields = existing_payload.get("alert_fields")
+    existing_annotations = existing_payload.get("annotations")
+    existing_time_window = existing_payload.get("time_window")
+
+    payload = {
+        "alert_id": existing_payload.get("alert_id") or str(alert.id),
         "alert_time": _iso(alert_epoch),
         "event_time": _iso(event_epoch),
         "event_time_source": event_source,
@@ -346,35 +479,186 @@ def build_llm_payload(alert: Alert, rule_details: dict[str, Any] | None = None) 
         "detection_type": _first(raw.get("detection_type")),
         "security_domain": _first(raw.get("orig_security_domain") or raw.get("security_domain")),
         "investigation_type": _first(raw.get("investigation_type")),
-        "time_window": window,
-        "annotations": annotations,
+        "time_window": existing_time_window if isinstance(existing_time_window, dict) else window,
+        "annotations": _normalize_annotations(
+            existing_annotations if isinstance(existing_annotations, dict) else annotations
+        ),
         "rule": {
-            "title": search_name,
-            "title_template": _first(raw.get("orig_rule_title")),
+            "title": resolved_title or existing_rule.get("title") or None,
+            "title_template": title_template,
             "description": description,
+            "description_template": description_template,
             "risk_message": _first(raw.get("risk_message")),
             "next_steps": _first(raw.get("next_steps")),
-            "spl": rd.get("spl"),
+            "spl": effective_spl,
             "spl_caveat": (
                 "Saved-search definition fetched via REST; *_filter macros not applied."
-                if rd.get("spl") else
+                if live_spl else
                 "Not available — rule definition could not be fetched from Splunk."
+                if not effective_spl else
+                "Saved-search definition preserved from the existing payload."
             ),
-            "macro_definitions": rd.get("macros") or [],
+            "macro_definitions": macro_definitions,
             "macro_definitions_caveat": (
                 "Definitions from conf-macros. category=filter with is_active_filter=yes means "
                 "an allowlist is active."
             ),
         },
         "investigation_hint": contributing,
-        "alert_fields": alert_fields,
+        "alert_fields": existing_alert_fields if isinstance(existing_alert_fields, dict) else alert_fields,
         "_meta": {
-            "provider": "splunk",
             "mode": "enriched_from_api",
             "caveats": caveats,
-            "enriched_at": datetime.now(UTC).isoformat(),
         },
     }
+
+    return payload
+
+
+def _payload_value_missing(value: Any) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
+def _merge_connector_payload(
+    enriched: dict[str, Any],
+    canonical: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge connector-owned fields without discarding live rule metadata.
+
+    Canonical-owned time fields (``alert_time``, ``event_time``,
+    ``event_time_source``, ``date_context``, and ``time_window``) win over
+    the API UTC reconstruction when present and non-empty. Live rule
+    precedence for ``rule`` fields is retained: canonical rule values only
+    fill gaps left by the API-built payload (typically the persisted live
+    rule fetched via REST).
+    """
+    merged = copy.deepcopy(enriched)
+    nested_keys = {"rule", "alert_fields", "annotations", "time_window", "_meta"}
+    # Canonical connector owns these timestamp fields; its timezone-aware
+    # values replace the API UTC reconstruction whenever present.
+    canonical_override_keys = {
+        "alert_time",
+        "event_time",
+        "event_time_source",
+        "date_context",
+    }
+
+    for key, value in canonical.items():
+        if key in nested_keys:
+            continue
+        if key in canonical_override_keys:
+            if not _payload_value_missing(value):
+                merged[key] = copy.deepcopy(value)
+            continue
+        if _payload_value_missing(merged.get(key)) and not _payload_value_missing(value):
+            merged[key] = copy.deepcopy(value)
+
+    enriched_rule = enriched.get("rule")
+    enriched_rule = enriched_rule if isinstance(enriched_rule, dict) else {}
+    canonical_rule = canonical.get("rule")
+    canonical_rule = canonical_rule if isinstance(canonical_rule, dict) else {}
+    rule = copy.deepcopy(enriched_rule)
+    filled_rule_keys: set[str] = set()
+    for key, value in canonical_rule.items():
+        if _payload_value_missing(rule.get(key)) and not _payload_value_missing(value):
+            rule[key] = copy.deepcopy(value)
+            filled_rule_keys.add(key)
+    if "spl" in filled_rule_keys:
+        # The API-built caveat says the SPL is unavailable.  Once canonical
+        # SPL fills the gap, keep the caveat consistent with it.
+        canonical_spl_caveat = canonical_rule.get("spl_caveat")
+        if not _payload_value_missing(canonical_spl_caveat):
+            rule["spl_caveat"] = copy.deepcopy(canonical_spl_caveat)
+        else:
+            rule["spl_caveat"] = (
+                "Saved-search definition resolved from the connector rule-context cache; "
+                "*_filter macros not applied."
+            )
+    if rule or "rule" in merged:
+        merged["rule"] = rule
+
+    enriched_fields = enriched.get("alert_fields")
+    enriched_fields = enriched_fields if isinstance(enriched_fields, dict) else {}
+    canonical_fields = canonical.get("alert_fields")
+    canonical_fields = canonical_fields if isinstance(canonical_fields, dict) else {}
+    if enriched_fields or canonical_fields:
+        alert_fields = copy.deepcopy(enriched_fields)
+        alert_fields.update(copy.deepcopy(canonical_fields))
+        merged["alert_fields"] = alert_fields
+
+    for key in ("annotations", "time_window"):
+        enriched_value = enriched.get(key)
+        enriched_value = enriched_value if isinstance(enriched_value, dict) else {}
+        canonical_value = canonical.get(key)
+        canonical_value = canonical_value if isinstance(canonical_value, dict) else {}
+        value = copy.deepcopy(enriched_value)
+        for nested_key, nested_value in canonical_value.items():
+            current = value.get(nested_key)
+            if key == "time_window":
+                # Canonical time window replaces the API reconstruction
+                # field-by-field whenever the canonical value is present.
+                if not _payload_value_missing(nested_value):
+                    value[nested_key] = copy.deepcopy(nested_value)
+            elif _payload_value_missing(current) and not _payload_value_missing(nested_value):
+                value[nested_key] = copy.deepcopy(nested_value)
+        if key == "time_window" and value.get("source") == "unknown":
+            canonical_source = canonical_value.get("source")
+            if canonical_source not in (None, "", "unknown"):
+                value["source"] = canonical_source
+        if value or key in merged:
+            merged[key] = value
+
+    enriched_meta = enriched.get("_meta")
+    enriched_meta = enriched_meta if isinstance(enriched_meta, dict) else {}
+    canonical_meta = canonical.get("_meta")
+    canonical_meta = canonical_meta if isinstance(canonical_meta, dict) else {}
+    meta = copy.deepcopy(enriched_meta)
+    for key, value in canonical_meta.items():
+        if key != "caveats" and _payload_value_missing(meta.get(key)):
+            meta[key] = copy.deepcopy(value)
+    caveats: list[str] = []
+    for source in (enriched_meta.get("caveats"), canonical_meta.get("caveats")):
+        if not isinstance(source, list):
+            continue
+        for caveat in source:
+            text = str(caveat)
+            if text and text not in caveats:
+                caveats.append(text)
+    if not _payload_value_missing(rule.get("spl")):
+        caveats = [value for value in caveats if value != "rule_spl_unavailable"]
+    time_window = merged.get("time_window")
+    if isinstance(time_window, dict) and (
+        not _payload_value_missing(time_window.get("earliest"))
+        or not _payload_value_missing(time_window.get("latest"))
+    ):
+        caveats = [value for value in caveats if value != "time_window_unavailable"]
+    if caveats or "caveats" in meta:
+        meta["caveats"] = caveats
+    if meta or "_meta" in merged:
+        merged["_meta"] = meta
+
+    merged_annotations = merged.get("annotations")
+    if isinstance(merged_annotations, dict):
+        merged["annotations"] = _normalize_annotations(merged_annotations)
+
+    return merged
+
+
+def _needs_splunk_rule_refresh(payload: Any) -> bool:
+    """Return whether an existing Splunk payload lacks its live rule SPL."""
+    value = payload
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return True
+    if not isinstance(value, dict):
+        return True
+    rule = value.get("rule")
+    if not isinstance(rule, dict):
+        return True
+    spl = rule.get("spl")
+    return not isinstance(spl, str) or not spl.strip()
 
 
 # ── Connector credential lookup ───────────────────────────────────────────────
@@ -389,7 +673,7 @@ async def _get_splunk_connector(
     query = select(Connector).where(
         Connector.tenant_id == tenant_id,
         Connector.connector_type == "splunk",
-        Connector.enabled == True,  # noqa: E712
+        Connector.is_enabled == True,  # noqa: E712
     )
     if connector_id:
         query = query.where(Connector.id == connector_id)
@@ -436,39 +720,71 @@ async def enrich_alert_llm_payload(
         return {"status": "error", "source": None, "llm_payload": None, "caveats": ["alert_not_found"]}
 
     if alert_row.llm_payload and not force:
-        return {
-            "status": "skipped",
-            "source": "already_present",
-            "llm_payload": alert_row.llm_payload,
-            "caveats": [],
-        }
+        is_splunk = str(getattr(alert_row, "connector_type", "") or "").lower() == "splunk"
+        if not is_splunk or not _needs_splunk_rule_refresh(alert_row.llm_payload):
+            return {
+                "status": "skipped",
+                "source": "already_present",
+                "llm_payload": alert_row.llm_payload,
+                "caveats": [],
+            }
 
-    rule_details: dict[str, Any] | None = None
+    # Simple/custom alerts never trigger a per-alert live Splunk REST
+    # lookup from the API. The payload is built from the alert fields (and
+    # any rule already preserved on the existing payload), then merged with
+    # the connector canonical payload below. That request carries the
+    # tenant/connector/rule scope so the connectors service can resolve
+    # the rule through its tenant-scoped RuleContextTtlLru (at most one
+    # scoped database batch per canonical request).
+    rule_details: dict[str, Any] = {}
     source = "alert_fields"
 
-    if alert_row.connector_type == "splunk":
-        connector, auth_config = await _get_splunk_connector(db, tenant_id, connector_id)
-        if connector:
-            base_url = str(auth_config.get("url") or connector.connector_config.get("url") or "").rstrip("/")
-            ssl_verify = bool(connector.connector_config.get("ssl_verify", False))
-            auth_headers = _splunk_auth_headers(auth_config)
-            search_name = (
-                alert_row.rule_name
-                or str((alert_row.raw_event or {}).get("search_name") or "")
-            ).strip()
-            if base_url and search_name:
-                try:
-                    rule_details = await fetch_rule_details(base_url, auth_headers, search_name, ssl_verify)
-                    if rule_details.get("spl"):
-                        source = "splunk_rest"
-                except Exception:  # noqa: BLE001
-                    logger.warning(
-                        "splunk_enrichment.rest_failed alert=%s",
-                        _safe(str(alert_id)),
-                        exc_info=True,
-                    )
-
     payload = build_llm_payload(alert_row, rule_details)
+    stash = _unwrap_splunk_stash(
+        alert_row.raw_event if isinstance(alert_row.raw_event, dict) else {}
+    )
+    if stash:
+        connectors_url = str(getattr(settings, "CONNECTORS_SERVICE_URL", "") or "").rstrip("/")
+        if connectors_url:
+            # Resolve the actual connector scope without any credential or
+            # live Splunk access: prefer the explicit caller scope, then
+            # the connector recorded on the alert itself.
+            resolved_connector_id = connector_id or getattr(alert_row, "connector_id", None)
+            if resolved_connector_id is None and str(getattr(alert_row, "connector_type", "") or "").lower() == "splunk":
+                connector, _auth_config = await _get_splunk_connector(db, tenant_id, None)
+                if connector is not None:
+                    resolved_connector_id = connector.id
+            rule_name = str(
+                getattr(alert_row, "rule_name", None)
+                or stash.get("search_name")
+                or stash.get("source")
+                or ""
+            ).strip()
+            canonical_request: dict[str, Any] = {"row": stash, "query_mode": "custom"}
+            if resolved_connector_id is not None:
+                canonical_request["tenant_id"] = str(tenant_id)
+                canonical_request["connector_id"] = str(resolved_connector_id)
+                if rule_name:
+                    canonical_request["rule_name"] = rule_name
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    response = await client.post(
+                        f"{connectors_url}/api/v1/connectors/splunk/build-llm-payload",
+                        json=canonical_request,
+                    )
+                    response.raise_for_status()
+                    canonical = response.json()
+                    if isinstance(canonical, dict) and isinstance(canonical.get("alert_fields"), dict):
+                        payload = _merge_connector_payload(payload, canonical)
+                        canonical_rule = canonical.get("rule")
+                        canonical_rule = canonical_rule if isinstance(canonical_rule, dict) else {}
+                        if not _payload_value_missing(canonical_rule.get("spl")):
+                            source = "splunk_rest"
+            except Exception:
+                logger.warning(
+                    "splunk_enrichment.canonical_payload_failed alert=%s",
+                    _safe(str(alert_id)),
+                )
 
     # Persist to the alert row.
     try:

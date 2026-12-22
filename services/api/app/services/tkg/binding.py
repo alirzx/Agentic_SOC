@@ -35,6 +35,12 @@ class Binding:
 
     def origin(self) -> str:
         origin = os.getenv("AISOC_TKG_ORIGIN_" + self.instance.upper(), "").rstrip("/")
+        local_development = (
+            self.instance == "local"
+            and os.getenv("ENVIRONMENT", "").strip().lower() == "development"
+        )
+        if not origin and local_development:
+            origin = "http://127.0.0.1:1516"
         url = urlsplit(origin)
         if (
             not url.hostname
@@ -43,7 +49,11 @@ class Binding:
             or url.path
             or url.query
             or url.fragment
-            or not (url.scheme == "https" or origin == "http://soorin-tkg:1516")
+            or not (
+                url.scheme == "https"
+                or origin == "http://soorin-tkg:1516"
+                or (local_development and origin == "http://127.0.0.1:1516")
+            )
         ):
             raise BindingError("instance_origin_invalid")
         return origin

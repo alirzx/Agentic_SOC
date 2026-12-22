@@ -11,6 +11,7 @@ candidates.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from app.services.candidate_discovery import (
@@ -30,6 +31,8 @@ def obs(key: str, **kwargs: Any) -> Observation:
         "users": [],
         "ips": [],
         "domains": [],
+        "first_seen": datetime(2026, 11, 30, 10, 0, tzinfo=UTC),
+        "last_seen": datetime(2026, 11, 30, 10, 30, tzinfo=UTC),
         "time_quality": "first_event",  # rule event time, so context can score
     }
     defaults.update(kwargs)
@@ -110,6 +113,25 @@ def test_matching_role_earns_no_points() -> None:
     assert details[("a", "b")]["l1"] == 2
 
 
+def test_high_degree_host_only_pair_is_vetoed() -> None:
+    tokens = {"host:hub-dc.corp.local"}
+    weights = {"host:hub-dc.corp.local": 2}
+    observations = [
+        obs(
+            f"obs-{index}",
+            tokens=set(tokens),
+            token_weights=dict(weights),
+            stories=["Endpoint"],
+        )
+        for index in range(62)
+    ]
+
+    details, scores = score(*observations)
+
+    assert ("obs-0", "obs-1") not in details
+    assert ("obs-0", "obs-1") not in scores
+
+
 def test_l2_fires_on_a_shared_analytic_story() -> None:
     tokens = {"host:web-01"}
     details, _ = score(
@@ -128,13 +150,13 @@ def test_l2_fires_on_kill_chain_progression() -> None:
     assert details[("a", "b")]["l2"] == 1
 
 
-def test_l2_fires_on_distinct_techniques_over_a_shared_key() -> None:
+def test_l2_does_not_fire_on_distinct_techniques_alone() -> None:
     tokens = {"user:alice"}
     details, _ = score(
         obs("a", tokens=set(tokens), token_weights={"user:alice": 2}, techniques=["T1003.001"]),
         obs("b", tokens=set(tokens), token_weights={"user:alice": 2}, techniques=["T1021.002"]),
     )
-    assert details[("a", "b")]["l2"] == 1
+    assert details[("a", "b")]["l2"] == 0
 
 
 def test_l2_is_not_temporal_proximity() -> None:
@@ -267,6 +289,25 @@ def test_legacy_observation_tokens_are_flagged_estimated() -> None:
     tokens = payload["observations"][0]["tokens"]
     assert tokens[0]["weight"] == 2
     assert tokens[0]["estimated"] is True
+
+
+def test_observation_payload_exposes_label_provenance() -> None:
+    payload = describe(
+        obs(
+            "a",
+            role="credential_access:lsass",
+            role_family="credential_access",
+            role_detail="lsass",
+            catalog_version="security_content:c653da7",
+            normalizer_version="2.4.3",
+        )
+    )
+
+    observation = payload["observations"][0]
+    assert observation["role_family"] == "credential_access"
+    assert observation["role_detail"] == "lsass"
+    assert observation["catalog_version"] == "security_content:c653da7"
+    assert observation["normalizer_version"] == "2.4.3"
 
 
 def test_graph_puts_hash_and_process_guid_keys_on_the_canvas() -> None:

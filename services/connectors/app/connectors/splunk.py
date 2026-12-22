@@ -12,6 +12,7 @@ import ipaddress
 import json
 import os
 import re
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
@@ -210,6 +211,8 @@ _MISSION_CONTROL_PIPELINE = r"""
 | eval llm_payload=json_object(
     "alert_id", notable_id,
     "alert_time", strftime(_time, "%Y-%m-%dT%H:%M:%S%z"),
+    "detected_at", strftime(_time, "%Y-%m-%dT%H:%M:%S%z"),
+    "detected_at_source", "scheduled_search",
     "event_time", strftime(event_epoch, "%Y-%m-%dT%H:%M:%S%z"),
     "event_time_source", event_time_source,
     "date_context", json_object("wday", strftime(event_epoch, "%A"), "hour", tonumber(strftime(event_epoch, "%H")), "is_business_hours", is_business_hours),
@@ -280,10 +283,7 @@ _DEFAULT_NOTABLE_SPL = f"search index={_DEFAULT_INDEX} {_MISSION_CONTROL_PIPELIN
 # dumb — one projection, no joins, no expansion — and the LLM payload is built
 # in Python from the returned columns instead (``_build_llm_payload``), with the
 # fidelity it lost recorded in ``_meta.caveats`` and surfaced on the Runbook.
-_SIMPLE_NOTABLE_SPL = (
-    "search index=notable | table _time source search_name severity host dvc "
-    "dest_port source_guid source_event_id _cd _raw"
-)
+_SIMPLE_NOTABLE_SPL = "search index=notable | table _time _raw"
 
 # ``pipeline`` — always the full Mission Control pipeline (default, unchanged
 #               behaviour for every existing connector instance).
@@ -292,29 +292,6 @@ _SIMPLE_NOTABLE_SPL = (
 # ``simple``   — always the simple query.
 _QUERY_MODES = ("pipeline", "simple", "auto")
 _DEFAULT_PIPELINE_MAX_NOTABLES = 20_000
-
-# Default custom SPL auto-filled when the operator picks simple mode.
-# Richer than _SIMPLE_NOTABLE_SPL (which is the bare internal fallback) — this
-# one extracts the key fields that _build_llm_payload needs, gives each alert a
-# stable notable_id, and keeps annotation fields flat so the enrichment service
-# can read them without extra parsing.
-_DEFAULT_SIMPLE_CUSTOM_SPL = (
-    "search index=notable | extract"
-    " | eval notable_id=coalesce(source_event_id, source_guid, detection_id)"
-    " | table _time notable_id search_name detection_id detection_type"
-    " dvc dest dest_ip dest_port dest_nt_host dest_os dest_owner"
-    " dest_priority dest_category dest_bunit dest_country dest_city dest_mac"
-    " src src_ip src_port host user user_name severity urgency status owner disposition"
-    " security_domain transport is_prohibited orig_rule_title orig_rule_description"
-    " source_event_id source_guid annotations"
-    " annotations_mitre_attack annotations_analytic_story"
-    " annotations_kill_chain_phases annotations_cis20 annotations_nist"
-    " annotations_data_source annotations_type annotations_type_list"
-    " action EventID Image Path ProcessID ImageLoaded ScriptBlockText"
-    " entity entity_type risk_object risk_score normalized_risk_object"
-    " contributing_events_search app authentication_method signature signature_id"
-    " | sort 0 - _time"
-)
 
 #: Fields that name the machine an **event** happened on, in the order the
 #: canonical alert should prefer them. ``host`` is deliberately absent: on a
@@ -333,6 +310,19 @@ def _scalar_text(value: Any) -> str | None:
         return None
     text = str(scalar).strip()
     return text or None
+
+
+def _expand_splunk_tokens(template: str | None, row: dict[str, Any]) -> str | None:
+    """Expand $field$ tokens the same way the full pipeline expandtoken does."""
+    if not isinstance(template, str) or not template:
+        return template
+
+    def _replace(match: re.Match[str]) -> str:
+        field = match.group(1)
+        value = _scalar_text(row.get(field))
+        return value if value is not None else match.group(0)
+
+    return re.sub(r"\$([A-Za-z_][A-Za-z0-9_.]*)\$", _replace, template)
 
 
 def _event_host(row: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -361,6 +351,12 @@ def _as_ip(value: Any) -> str | None:
 # Fields the notable pipeline never puts into ``rule_specific_json`` — the Python
 # payload builder applies the same exclusion so both modes agree on what counts
 # as a rule-specific alert field.
+#
+# HUMAN-APPROVAL GUARD: never add, remove, or infer entries in this list based
+# on AI/agent reasoning alone. These names identify platform-owned Splunk notable
+# metadata. A field can be rule-specific in one correlation search and metadata
+# in another (for example, src_ip is not universally fixed), so unverified edits
+# can silently corrupt alert_fields. Every change requires explicit user review.
 _ALERT_FIELD_EXCLUDE_RE = re.compile(
     r"^(_.*|date_.*"
     r"|extracted_source|extracted_linecount|linecount|extracted_eventtype|extracted_host"
@@ -390,6 +386,13 @@ _ANNOTATION_FIELDS: dict[str, str] = {
     "type": "annotations_type",
     "type_list": "annotations_type_list",
 }
+_ANNOTATION_ARRAY_FIELDS: frozenset[str] = frozenset({
+    "mitre_attack",
+    "analytic_story",
+    "kill_chain_phases",
+    "cve",
+    "data_source",
+})
 _MITRE_TECH_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b", re.IGNORECASE)
 
 # Default scheduler cadence for Splunk (30 minutes).
@@ -407,6 +410,35 @@ def _first_scalar(value: Any) -> Any:
             return item
         return None
     return value
+
+
+_NUMERIC_ALERT_FIELDS = frozenset({
+    "count",
+    "finding_count",
+    "dest_port",
+    "src_port",
+    "risk_score",
+})
+
+
+def _canonical_scalar(field_name: str, value: Any) -> Any:
+    """Normalize known numeric Splunk fields without guessing about arbitrary text."""
+    scalar = _first_scalar(value)
+    if scalar is None:
+        return None
+    if field_name not in _NUMERIC_ALERT_FIELDS:
+        return scalar
+    if isinstance(scalar, (int, float, bool)):
+        return scalar
+    text = str(scalar).strip()
+    try:
+        if re.fullmatch(r"[-+]?\d+", text):
+            return int(text)
+        if re.fullmatch(r"[-+]?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?", text):
+            return float(text)
+    except (TypeError, ValueError, OverflowError):
+        return scalar
+    return scalar
 
 
 def _map_severity(raw: Any) -> str:
@@ -446,14 +478,25 @@ def _normalize_custom_spl(custom: str) -> str:
     return f"search {stripped}"
 
 
-_RAW_KV_RE = re.compile(r'([A-Za-z_][\w.]*)="([^"]*)"')
+_RAW_KV_RE = re.compile(r'([A-Za-z_][\w.]*)="((?:\\.|[^"\\])*)"')
 
 
 def _parse_stash_raw(raw_text: str) -> dict[str, str]:
     """Extract ``key=\"value\"`` pairs from an ES notable stash ``_raw`` line."""
     if not raw_text:
         return {}
-    return dict(_RAW_KV_RE.findall(raw_text))
+    return {
+        str(key): _decode_splunk_stash_value(str(value))
+        for key, value in _RAW_KV_RE.findall(raw_text)
+    }
+
+
+def _decode_splunk_stash_value(value: str) -> str:
+    """Decode escaped quotes and backslashes in an ES notable stash value."""
+    decoded = value.replace(r'\"', '"')
+    while r"\\" in decoded:
+        decoded = decoded.replace(r"\\", "\\")
+    return decoded
 
 
 def _enrich_notable_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -470,32 +513,49 @@ def _spl_quote(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def mission_control_spl(filters: str = "", *, limit: int | None = None) -> str:
-    """Fired notables from ``index=notable`` as an LLM-ready enriched payload."""
+def mission_control_spl(
+    filters: str = "",
+    *,
+    limit: int | None = None,
+    index: str = _DEFAULT_INDEX,
+) -> str:
+    """Fired notables as an LLM-ready enriched payload."""
     extra = f" {filters.strip()}" if filters.strip() else ""
-    spl = f"search index={_DEFAULT_INDEX}{extra} {_MISSION_CONTROL_PIPELINE}"
+    spl = f"search index={index}{extra} {_MISSION_CONTROL_PIPELINE}"
     if limit is not None:
         # Insert head before the final sort to avoid processing the entire result set
         spl = spl.replace("| sort 0 - _time", f"| head {int(limit)} | sort 0 - _time")
     return spl
 
 
-# Per-poll rule enrichment budget. Two REST calls per distinct rule is cheap
-# for a handful of rules and pathological for a correlation-search estate, so
-# the connector enriches a small set and records that it skipped the rest.
-_MAX_RULE_ENRICH = 10
-_MAX_MACROS_PER_RULE = 8
 _MACRO_REF_RE = re.compile(r"`([a-zA-Z0-9_]+)(?:`|\()")
+_MACRO_FILTER_IGNORE_RE = re.compile(
+    r"^(security_content_summariesonly|security_content_ctime|drop_dm_object_name|"
+    r"get_correlations|get_risk_severity|summariesonly|notable|risk_notable|"
+    r"get_event_id|get_rule_id|detectable_name|uptime2string|convert_to_epoch|isnum)$"
+)
+
+
+_SEARCH_INDEX_RE = re.compile(r"^(\s*(?:search\s+)?index=)([^\s|]+)", re.IGNORECASE)
+
+
+def _search_index(spl: str) -> str | None:
+    match = _SEARCH_INDEX_RE.search(spl or "")
+    return match.group(2).strip('"\'') if match else None
 
 
 def _is_platform_default_spl(spl: str) -> bool:
-    """True when the configured SPL is the shipped pipeline, not operator work.
+    """True for the shipped pipeline, including an operator-changed base index.
 
     ``custom_search`` is pre-filled with the platform default by the connector
-    schema, so treating every non-empty value as "operator authored" would make
-    ``query_mode`` unreachable on every freshly-created instance.
+    schema. An index-only edit must remain mode-managed so auto mode and fallback
+    can still generate the matching low-memory query.
     """
-    return " ".join((spl or "").split()) == " ".join(_DEFAULT_NOTABLE_SPL.split())
+    candidate = spl or ""
+    index = _search_index(candidate)
+    if index:
+        candidate = _SEARCH_INDEX_RE.sub(r"\1notable", candidate, count=1)
+    return " ".join(candidate.split()) == " ".join(_DEFAULT_NOTABLE_SPL.split())
 
 
 def _is_replaceable_notable_search(spl: str) -> bool:
@@ -595,22 +655,66 @@ def _epoch(value: Any) -> float | None:
         return None
 
 
-def _iso(moment: float | None) -> str | None:
-    """ISO-8601 (UTC) for an epoch value, or ``None``."""
+def _parse_datetime(value: Any) -> datetime | None:
+    """Parse an epoch or ISO-8601 Splunk timestamp without guessing its timezone."""
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        return None
+
+    epoch = _epoch(text)
+    if epoch is not None:
+        try:
+            return datetime.fromtimestamp(epoch, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    normalized = text[:-1] + "+00:00" if text.upper().endswith("Z") else text
+    try:
+        return datetime.fromisoformat(normalized)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _timezone_from_row(row: dict[str, Any]):
+    """Infer the event timezone from an explicit offset in Splunk's timestamp fields."""
+    for field in ("_time", "alert_time", "event_time", "firstTime", "lastTime"):
+        value = row.get(field)
+        text = str(value).strip() if value is not None else ""
+        if not text:
+            continue
+        if _epoch(text) is not None:
+            continue
+        parsed = _parse_datetime(text)
+        if parsed is not None and parsed.tzinfo is not None:
+            return parsed.tzinfo
+    return UTC
+
+
+def _format_datetime(moment: datetime, timezone: Any) -> str:
+    """Format a datetime with a Splunk-style compact UTC offset."""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone)
+    else:
+        moment = moment.astimezone(timezone)
+    return moment.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _iso(moment: float | None, timezone: Any = UTC) -> str | None:
+    """Format an epoch in the supplied timezone, or ``None``."""
     if moment is None:
         return None
     try:
-        return datetime.fromtimestamp(moment, tz=UTC).isoformat()
+        return _format_datetime(datetime.fromtimestamp(moment, tz=timezone), timezone)
     except (OverflowError, OSError, ValueError):
         return None
 
 
-def _date_context(moment: float | None) -> dict[str, Any]:
-    """Hour / weekday / business-hours context, computed the same way the SPL does."""
+def _date_context(moment: float | None, timezone: Any = UTC) -> dict[str, Any]:
+    """Hour / weekday / business-hours context, computed in the event timezone."""
     if moment is None:
         return {}
     try:
-        stamp = datetime.fromtimestamp(moment, tz=UTC)
+        stamp = datetime.fromtimestamp(moment, tz=timezone)
     except (OverflowError, OSError, ValueError):
         return {}
     return {
@@ -631,15 +735,24 @@ def _stable_external_id(row: dict[str, Any]) -> str:
         "notable_id",
         "source_guid",
         "source_event_id",
+        "event_id",
+    ):
+        value = row.get(key)
+        if value not in (None, ""):
+            return str(_first_scalar(value))
+    orig_sid = _first_scalar(row.get("orig_sid"))
+    orig_rid = _first_scalar(row.get("orig_rid"))
+    if orig_sid not in (None, "") and orig_rid not in (None, ""):
+        return f"{orig_sid}@@{orig_rid}"
+    for key in (
         "detection_id",
         "orig_sid",
-        "event_id",
         "Notable Name",
         "notable_name",
     ):
         value = row.get(key)
         if value not in (None, ""):
-            return str(value)
+            return str(_first_scalar(value))
     cd = row.get("_cd")
     if cd not in (None, ""):
         return str(cd)
@@ -787,8 +900,6 @@ class SplunkConnector(BaseConnector):
                     help_text=(
                         "Ad-hoc SPL posted to /services/search/jobs on every poll. "
                         "Leave blank to use a Saved Search Name or the platform default. "
-                        "When query_mode=simple the form pre-fills this with the recommended "
-                        "simple projection — edit as needed. "
                         "Use | rest … only for the ES rule catalog (definitions, not incidents)."
                     ),
                 ),
@@ -881,6 +992,21 @@ class SplunkConnector(BaseConnector):
         # exactly what it ingests today unless an operator flips this on.
         self._fallback_to_simple = _coerce_bool(fallback_to_simple_on_failure, default=False)
         self._enable_rule_enrichment = _coerce_bool(enable_rule_enrichment, default=True)
+        self._checkpoint_scope = hashlib.sha256(
+            json.dumps(
+                {
+                    "custom_search": self._custom_search,
+                    "earliest_time": self._earliest_time,
+                    "query_mode": self._query_mode,
+                    "saved_search": self._saved_search,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()[:24]
+        self._rule_context_loader: (
+            Callable[[list[str]], Awaitable[dict[str, dict[str, Any]]]] | None
+        ) = None
         # Flow provenance for the current poll; attached to every normalized
         # event so the Runbook can state which mode produced the alert.
         self._poll_provenance: dict[str, Any] | None = None
@@ -888,6 +1014,10 @@ class SplunkConnector(BaseConnector):
     def set_checkpoint(self, checkpoint: dict[str, Any] | None) -> None:
         """Seed the poll with the last-accepted checkpoint (scheduler-owned)."""
         if not isinstance(checkpoint, dict):
+            self._checkpoint = None
+            return
+        stored_scope = str(checkpoint.get("scope") or "")
+        if stored_scope and stored_scope != self._checkpoint_scope:
             self._checkpoint = None
             return
         seen_raw = checkpoint.get("seen")
@@ -899,6 +1029,7 @@ class SplunkConnector(BaseConnector):
                 "time": str(checkpoint.get("time") or ""),
                 "id": str(checkpoint.get("id") or ""),
                 "seen": seen,
+                "scope": stored_scope or self._checkpoint_scope,
             }
         else:
             self._checkpoint = None
@@ -906,6 +1037,13 @@ class SplunkConnector(BaseConnector):
     def get_checkpoint(self) -> dict[str, Any] | None:
         """Return the advanced checkpoint after a fetch, or None if unchanged."""
         return self._next_checkpoint
+
+    def set_rule_context_loader(
+        self,
+        loader: Callable[[list[str]], Awaitable[dict[str, dict[str, Any]]]] | None,
+    ) -> None:
+        """Inject the scheduler-owned durable Splunk rule-context loader."""
+        self._rule_context_loader = loader
 
     def _auth(self) -> tuple[str, str] | None:
         if self._username and self._password:
@@ -1007,19 +1145,23 @@ class SplunkConnector(BaseConnector):
         custom = self._custom_search
         if custom and not _is_replaceable_notable_search(custom) and not _is_platform_default_spl(custom):
             search = _normalize_custom_spl(custom)
-            self._poll_provenance = {
-                "source": self.connector_id,
-                "query_mode": "custom",
-                "reason": "operator_configured",
-                "llm_payload_source": None,
-            }
-            return await self._run_adhoc(
+            rows = await self._run_adhoc(
                 client, search, earliest, oneshot=_should_oneshot(search)
             )
+            await self._attach_rule_context(client, rows)
+            self._poll_provenance = self._provenance(
+                mode="custom", reason="operator_configured", volume=None
+            )
+            return rows
 
         mode, reason, volume = await self._select_query_mode(client, earliest)
         if mode == "simple":
-            rows = await self._run_adhoc(client, _SIMPLE_NOTABLE_SPL, earliest, oneshot=False)
+            rows = await self._run_adhoc(
+                client,
+                f"search index={self._notable_index()} | table _time _raw",
+                earliest,
+                oneshot=False,
+            )
             await self._attach_rule_context(client, rows)
             self._poll_provenance = self._provenance(
                 mode="simple", reason=reason, volume=volume
@@ -1037,7 +1179,12 @@ class SplunkConnector(BaseConnector):
                 error_type=type(exc).__name__,
                 error=detail,
             )
-            rows = await self._run_adhoc(client, _SIMPLE_NOTABLE_SPL, earliest, oneshot=False)
+            rows = await self._run_adhoc(
+                client,
+                f"search index={self._notable_index()} | table _time _raw",
+                earliest,
+                oneshot=False,
+            )
             await self._attach_rule_context(client, rows)
             self._poll_provenance = self._provenance(
                 mode="simple",
@@ -1096,7 +1243,12 @@ class SplunkConnector(BaseConnector):
         if ss.startswith("index=") and ss[len("index=") :].strip() not in ("", "notable", _DEFAULT_INDEX):
             index = ss[len("index=") :].strip()
             return await self._run_adhoc(client, f"search index={index}", earliest, oneshot=False)
-        return await self._run_adhoc(client, mission_control_spl(), earliest, oneshot=False)
+        return await self._run_adhoc(
+            client,
+            mission_control_spl(index=self._notable_index()),
+            earliest,
+            oneshot=False,
+        )
 
     async def _select_query_mode(
         self, client: httpx.AsyncClient, earliest: str
@@ -1117,7 +1269,10 @@ class SplunkConnector(BaseConnector):
         return "pipeline", "auto_below_threshold", volume
 
     def _notable_index(self) -> str:
-        """Index the notable search targets, honouring an ``index=`` shorthand."""
+        """Index the managed query targets, honouring full-query index edits."""
+        custom_index = _search_index(self._custom_search)
+        if custom_index:
+            return custom_index
         saved = self._saved_search
         if saved.startswith("index="):
             candidate = saved[len("index=") :].strip()
@@ -1152,119 +1307,211 @@ class SplunkConnector(BaseConnector):
     async def _attach_rule_context(
         self, client: httpx.AsyncClient, rows: list[dict[str, Any]]
     ) -> None:
-        """Recover rule SPL + macros for a simple-mode poll (bounded).
-
-        The pipeline gets these through ``| rest`` joins; doing that per poll is
-        what breaks high-volume instances, so this fetches them for a small
-        number of distinct rules and records the skip otherwise.
-        """
-        if not rows:
-            return
-        if not self._enable_rule_enrichment:
+        """Join durable saved-search context onto every lightweight row."""
+        del client
+        if not rows or not self._enable_rule_enrichment:
             return
 
         names: list[str] = []
         for row in rows:
-            name = _first_scalar(row.get("search_name") or row.get("source"))
-            if name and str(name) not in names:
-                names.append(str(name))
+            enriched = _enrich_notable_row(row)
+            name = _first_scalar(enriched.get("search_name") or enriched.get("source"))
+            normalized = str(name).strip() if name not in (None, "") else ""
+            if normalized and normalized not in names:
+                names.append(normalized)
 
-        if len(names) > _MAX_RULE_ENRICH:
-            for row in rows:
-                row["_rule_context"] = {"skipped": "too_many_rules"}
-            return
-
-        cache: dict[str, dict[str, Any]] = {}
-        for name in names:
-            cache[name] = await self._fetch_rule_context(client, name)
+        contexts: dict[str, dict[str, Any]] = {}
+        if self._rule_context_loader is not None and names:
+            try:
+                loaded = await self._rule_context_loader(names)
+                contexts = {
+                    str(key).strip().casefold(): value
+                    for key, value in loaded.items()
+                    if isinstance(value, dict)
+                }
+            except Exception as exc:  # noqa: BLE001 - enrichment is fail-soft
+                logger.info(
+                    "splunk.rule_context_load_failed",
+                    error_type=type(exc).__name__,
+                    detail=str(exc).replace("\r", "").replace("\n", " ")[:200],
+                )
 
         for row in rows:
-            name = _first_scalar(row.get("search_name") or row.get("source"))
-            context = cache.get(str(name)) if name else None
-            if context:
-                row["_rule_context"] = context
+            enriched = _enrich_notable_row(row)
+            name = _first_scalar(enriched.get("search_name") or enriched.get("source"))
+            if not name:
+                row["_rule_context"] = {"lookup_miss": "search_name_unavailable"}
+                continue
+            context = contexts.get(str(name).strip().casefold())
+            row["_rule_context"] = (
+                dict(context)
+                if context
+                else {"lookup_miss": str(name)}
+            )
 
-    async def _fetch_rule_context(self, client: httpx.AsyncClient, name: str) -> dict[str, Any]:
-        """Fetch one saved search's SPL (+ its macros) from the REST catalog."""
-        context: dict[str, Any] = {}
-        try:
-            resp = await client.get(
-                f"{self._base_url}/servicesNS/-/-/saved/searches/{quote(name, safe='')}",
+    async def fetch_rule_context_entries(self) -> list[dict[str, Any]]:
+        """Fetch one complete live snapshot for durable rule-context sync."""
+        async with httpx.AsyncClient(**self._client_kwargs(timeout=90.0)) as client:
+            saved_resp = await client.get(
+                f"{self._base_url}/servicesNS/-/-/saved/searches",
                 headers=self._headers(),
-                params={"output_mode": "json"},
+                params={"output_mode": "json", "count": 0},
             )
-            resp.raise_for_status()
-            entries = resp.json().get("entry") or []
-            content = (entries[0].get("content") if entries else None) or {}
-        except Exception as exc:  # noqa: BLE001 — enrichment is best-effort
-            logger.info(
-                "splunk.rule_context_failed",
-                rule=str(name).replace("\r", " ").replace("\n", " ")[:120],
-                error_type=type(exc).__name__,
-            )
-            return {}
+            saved_resp.raise_for_status()
+            saved_entries = saved_resp.json().get("entry") or []
 
-        spl = content.get("search")
-        if isinstance(spl, str) and spl.strip():
-            context["spl"] = spl
-            context["earliest"] = content.get("dispatch.earliest_time")
-            context["latest"] = content.get("dispatch.latest_time")
-            template = content.get("action.notable.param.rule_title")
-            if isinstance(template, str) and template.strip():
-                context["title_template"] = template
-            macros = self._macro_refs(spl)
-            if macros:
-                context["macros"] = await self._fetch_macros(client, macros)
-        return context
+            contexts: dict[str, dict[str, Any]] = {}
+            macro_names: set[str] = set()
+            for raw_entry in saved_entries:
+                if not isinstance(raw_entry, dict):
+                    continue
+                content = raw_entry.get("content")
+                content = content if isinstance(content, dict) else {}
+                enabled = str(
+                    content.get("action.correlationsearch.enabled") or ""
+                ).strip().lower()
+                disabled = str(content.get("disabled") or "0").strip().lower()
+                has_correlation_action = any(
+                    key in content
+                    for key in (
+                        "action.correlationsearch.annotations",
+                        "action.notable.param.rule_title",
+                        "action.notable.param.rule_description",
+                    )
+                )
+                if enabled not in {"1", "true", "yes", "enabled"} and not has_correlation_action:
+                    continue
+                is_enabled = (
+                    enabled in {"1", "true", "yes", "enabled"}
+                    and disabled in {"0", "false", "no", ""}
+                )
+
+                name = str(raw_entry.get("name") or content.get("title") or "").strip()
+                if not name:
+                    continue
+                spl = str(
+                    content.get("search") or content.get("qualifiedSearch") or ""
+                ).strip()
+                refs = [
+                    ref
+                    for ref in self._macro_refs(spl)
+                    if not _MACRO_FILTER_IGNORE_RE.match(ref)
+                ]
+                macro_names.update(refs)
+
+                annotations = content.get("action.correlationsearch.annotations")
+                if isinstance(annotations, str):
+                    try:
+                        annotations = json.loads(annotations)
+                    except (TypeError, ValueError):
+                        annotations = {}
+                annotations = annotations if isinstance(annotations, dict) else {}
+                rule_id = annotations.get("rule_id") or annotations.get("ruleId")
+                if rule_id in (None, ""):
+                    match = re.search(
+                        r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+                        spl,
+                    )
+                    rule_id = match.group(0) if match else None
+                rule_id = str(rule_id).strip() if rule_id not in (None, "") else None
+                output_fields = self._catalog_output_fields(spl)
+                field_kinds = self._catalog_field_kinds(output_fields)
+                security_domain = annotations.get("security_domain")
+                contexts[name.casefold()] = {
+                    "rule_name": name,
+                    "search_name": name,
+                    "content_name": str(
+                        content.get("action.notable.param.rule_title") or name
+                    ).strip(),
+                    "spl": spl or None,
+                    "earliest": content.get("dispatch.earliest_time"),
+                    "latest": content.get("dispatch.latest_time"),
+                    "title_template": content.get("action.notable.param.rule_title"),
+                    "description_template": content.get(
+                        "action.notable.param.rule_description"
+                    ),
+                    "description": content.get("description"),
+                    "is_enabled": is_enabled,
+                    "cron_schedule": content.get("cron_schedule"),
+                    "macro_refs": refs,
+                    "rule_id": rule_id,
+                    "security_domain": (
+                        str(security_domain).strip() if security_domain else None
+                    ),
+                    "output_fields": output_fields,
+                    "field_kinds": field_kinds,
+                    "observation_shape": self._catalog_observation_shape(output_fields),
+                    "observation_key_columns": self._catalog_key_columns(
+                        output_fields, field_kinds
+                    ),
+                    "key_columns_by_kind": self._catalog_key_columns_by_kind(field_kinds),
+                }
+
+            macro_catalog: dict[str, dict[str, Any]] = {}
+            if macro_names:
+                macro_resp = await client.get(
+                    f"{self._base_url}/servicesNS/-/-/configs/conf-macros",
+                    headers=self._headers(),
+                    params={"output_mode": "json", "count": 0},
+                )
+                macro_resp.raise_for_status()
+                for raw_macro in macro_resp.json().get("entry") or []:
+                    if not isinstance(raw_macro, dict):
+                        continue
+                    name = str(raw_macro.get("name") or "").strip()
+                    content = raw_macro.get("content")
+                    content = content if isinstance(content, dict) else {}
+                    if name:
+                        macro_catalog[name.casefold()] = {
+                            "name": name,
+                            "definition": content.get("definition") or "(not found)",
+                            "description": content.get("description"),
+                        }
+
+            entries: list[dict[str, Any]] = []
+            for context in contexts.values():
+                macros: list[dict[str, Any]] = []
+                for ref in context.pop("macro_refs"):
+                    macro = macro_catalog.get(ref.casefold())
+                    definition = str((macro or {}).get("definition") or "(not found)")
+                    if ref.endswith("_filter"):
+                        category = "filter"
+                    elif re.match(
+                        r"^(sysmon|win_eventlog|linux_.*|macos_.*|.*_index)$",
+                        ref,
+                    ):
+                        category = "data_source"
+                    elif ref.startswith("process_"):
+                        category = "process_match"
+                    elif re.fullmatch(r"[0-9.]+", definition):
+                        category = "config"
+                    else:
+                        category = "other"
+                    macros.append({
+                        "name": ref,
+                        "category": category,
+                        "is_active_filter": (
+                            "yes"
+                            if category == "filter"
+                            and definition not in {"search *", "(not found)", ""}
+                            else "no"
+                        ),
+                        "definition": definition,
+                        "description": (macro or {}).get("description"),
+                    })
+                context["macros"] = macros
+                entries.append(context)
+            return entries
 
     @staticmethod
     def _macro_refs(spl: str) -> list[str]:
-        """Backtick macro references in a rule's SPL, de-duplicated and capped."""
+        """Return all distinct backtick macro references in a rule SPL."""
         seen: list[str] = []
         for match in _MACRO_REF_RE.findall(spl or ""):
             if match and match not in seen:
                 seen.append(match)
-            if len(seen) >= _MAX_MACROS_PER_RULE:
-                break
         return seen
-
-    async def _fetch_macros(self, client: httpx.AsyncClient, names: list[str]) -> list[dict[str, Any]]:
-        """Fetch macro definitions; unreadable macros are reported, not guessed."""
-        out: list[dict[str, Any]] = []
-        for name in names:
-            try:
-                resp = await client.get(
-                    f"{self._base_url}/servicesNS/-/-/configs/conf-macros/{quote(name, safe='')}",
-                    headers=self._headers(),
-                    params={"output_mode": "json"},
-                )
-                resp.raise_for_status()
-                entries = resp.json().get("entry") or []
-                content = (entries[0].get("content") if entries else None) or {}
-                definition = content.get("definition")
-                if not isinstance(definition, str) or not definition.strip():
-                    definition = "(not found)"
-                out.append(
-                    {
-                        "name": name,
-                        "category": "filter" if name.endswith("_filter") else "other",
-                        "definition": definition,
-                        "description": content.get("description"),
-                        "is_active_filter": (
-                            "yes"
-                            if name.endswith("_filter") and definition not in ("search *", "(not found)")
-                            else "no"
-                        ),
-                    }
-                )
-            except Exception as exc:  # noqa: BLE001 — one macro must not fail the poll
-                logger.info(
-                    "splunk.macro_fetch_failed",
-                    macro=str(name).replace("\r", " ").replace("\n", " ")[:120],
-                    error_type=type(exc).__name__,
-                )
-                out.append({"name": name, "category": "other", "definition": "(not found)"})
-        return out
 
     async def _dispatch_saved(
         self, client: httpx.AsyncClient, name: str, earliest: str
@@ -1347,9 +1594,14 @@ class SplunkConnector(BaseConnector):
                 headers=self._headers(),
                 params={"output_mode": "json"},
             )
-            state = resp.json().get("entry", [{}])[0].get("content", {}).get("dispatchState", "")
-            if state in ("DONE", "FAILED", "PAUSED"):
+            resp.raise_for_status()
+            state = str(
+                resp.json().get("entry", [{}])[0].get("content", {}).get("dispatchState", "")
+            ).upper()
+            if state == "DONE":
                 return state
+            if state in {"FAILED", "PAUSED"}:
+                raise RuntimeError(f"splunk search job {sid} ended in state {state}")
             await asyncio.sleep(_JOB_POLL_INTERVAL_S)
         # Surface timeout to the scheduler so the poll is recorded as a failure
         # instead of shipping a silent empty/partial result and looking "synced".
@@ -1433,10 +1685,12 @@ class SplunkConnector(BaseConnector):
         merged_seen = merged_seen[-_CHECKPOINT_SEEN_CAP:]
         last = fresh[-1]
         last_time = self._event_time(last) if has_timed_rows else str(cp.get("time") or "")
+        last_id = self._event_tiebreak(last)
         self._next_checkpoint = {
             "time": last_time,
-            "id": self._event_tiebreak(last),
-            "seen": merged_seen,
+            "id": last_id,
+            "seen": [last_id] if has_timed_rows else merged_seen,
+            "scope": self._checkpoint_scope,
         }
         return fresh
 
@@ -1513,41 +1767,118 @@ class SplunkConnector(BaseConnector):
 
     def _annotations_from_row(self, row: dict[str, Any]) -> dict[str, Any]:
         """Normalise notable annotations into the payload's fixed key set."""
+
+        def _normalise_value(key: str, value: Any) -> Any:
+            if isinstance(value, (list, tuple, set)):
+                items: list[str] = []
+                for item in value:
+                    if item is None:
+                        continue
+                    text = str(item).strip()
+                    if text and text not in items:
+                        items.append(text)
+                return items or None
+
+            if isinstance(value, str):
+                text = value.strip()
+                if not text:
+                    return None
+                if text.startswith("["):
+                    try:
+                        parsed = json.loads(text)
+                    except (TypeError, ValueError):
+                        parsed = None
+                    if isinstance(parsed, list):
+                        return _normalise_value(key, parsed)
+                if key in _ANNOTATION_ARRAY_FIELDS:
+                    items = [item.strip() for item in text.split(";") if item.strip()]
+                    return items or None
+                return text
+
+            return value
+
         out: dict[str, Any] = dict.fromkeys(_ANNOTATION_FIELDS)
         for key, column in _ANNOTATION_FIELDS.items():
-            value = row.get(column)
-            if value in (None, ""):
-                continue
-            out[key] = list(value) if isinstance(value, (list, tuple)) else str(value)
+            for candidate in (column, f"annotations.{key}"):
+                value = row.get(candidate)
+                if value not in (None, ""):
+                    out[key] = _normalise_value(key, value)
+                    break
 
-        if not any(out.values()):
-            blob = row.get("annotations")
-            parsed: Any = blob
-            if isinstance(blob, str) and blob.strip().startswith("{"):
-                try:
-                    parsed = json.loads(blob)
-                except (TypeError, ValueError):
-                    parsed = None
-            if isinstance(parsed, dict):
-                for key, value in parsed.items():
-                    if key in out and value not in (None, ""):
-                        out[key] = value
+        blob = row.get("annotations")
+        parsed: Any = blob
+        if isinstance(blob, str) and blob.strip().startswith("{"):
+            try:
+                parsed = json.loads(blob)
+            except (TypeError, ValueError):
+                parsed = None
+        if isinstance(parsed, dict):
+            for key, value in parsed.items():
+                if key in out and out[key] in (None, "") and value not in (None, ""):
+                    out[key] = _normalise_value(key, value)
         return out
 
     @staticmethod
     def _time_window(row: dict[str, Any]) -> dict[str, Any]:
-        """The notable's declared search window, or an explicit ``unknown``."""
+        """Absolute Splunk window plus display-only configured expressions."""
+        timezone = _timezone_from_row(row)
         earliest = _epoch(row.get("info_min_time"))
         latest = _epoch(row.get("info_max_time"))
         search = _epoch(row.get("info_search_time"))
+
+        configured_earliest = _scalar_text(row.get("rule_earliest"))
+        configured_latest = _scalar_text(row.get("rule_latest"))
+
         if earliest is not None and earliest > 0 and latest is not None and latest > 0:
+            duration = max(0, int(latest - earliest))
+            if duration <= 300:
+                specificity = "instant"
+            elif duration <= 3600:
+                specificity = "narrow"
+            elif duration <= 7200:
+                specificity = "standard"
+            elif duration <= 86400:
+                specificity = "broad"
+            else:
+                specificity = "excessive"
+            quality = "valid" if latest > earliest else "invalid"
             return {
-                "earliest": _iso(earliest),
-                "latest": _iso(latest),
-                "search_time": _iso(search),
+                "earliest": _iso(earliest, timezone),
+                "latest": _iso(latest, timezone),
+                "search_time": _iso(search, timezone),
+                "configured_earliest": configured_earliest,
+                "configured_latest": configured_latest,
                 "source": "notable_info",
+                "duration_seconds": duration,
+                "quality": quality,
+                "specificity": specificity,
+                "score_contribution": 0,
             }
-        return {"earliest": None, "latest": None, "search_time": _iso(search), "source": "unknown"}
+
+        return {
+            "earliest": None,
+            "latest": None,
+            "search_time": _iso(search, timezone),
+            "configured_earliest": configured_earliest,
+            "configured_latest": configured_latest,
+            "source": "unknown",
+            "duration_seconds": 0,
+            "quality": "missing",
+            "specificity": "instant",
+            "score_contribution": 0,
+        }
+
+    @staticmethod
+    def _alert_time(row: dict[str, Any]) -> str | None:
+        """Return the notable alert timestamp while preserving its source offset."""
+        value = _first_scalar(row.get("_time"))
+        parsed = _parse_datetime(value)
+        if parsed is None:
+            return None
+        timezone = _timezone_from_row(row)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone)
+        return _format_datetime(parsed, timezone)
 
     @staticmethod
     def _event_datetime(row: dict[str, Any]) -> tuple[float | None, str]:
@@ -1559,16 +1890,15 @@ class SplunkConnector(BaseConnector):
         real first-event stamp — WAF and web-attack notables routinely omit
         ``firstTime`` while embedding attacker IPs in rule-specific fields.
         """
+        timezone = _timezone_from_row(row)
         first_time = _first_scalar(row.get("firstTime"))
-        if isinstance(first_time, str) and first_time.strip():
-            for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S"):
-                try:
-                    parsed = datetime.strptime(first_time.strip(), fmt)
-                    if parsed.tzinfo is None:
-                        parsed = parsed.replace(tzinfo=UTC)
-                    return parsed.timestamp(), "first_event"
-                except ValueError:
-                    continue
+        parsed = _parse_datetime(first_time)
+        if parsed is not None:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone)
+            else:
+                timezone = parsed.tzinfo
+            return parsed.timestamp(), "first_event"
 
         event_epoch = _epoch(row.get("event_epoch"))
         if event_epoch is not None:
@@ -1597,7 +1927,256 @@ class SplunkConnector(BaseConnector):
                 if candidate is not None:
                     return candidate, "first_event"
 
-        return _epoch(row.get("_time")), "alert_time_fallback"
+        parsed = _parse_datetime(row.get("_time"))
+        if parsed is None:
+            return None, "alert_time_fallback"
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone)
+        return parsed.timestamp(), "alert_time_fallback"
+
+    @staticmethod
+    def _catalog_output_fields(spl: str) -> list[str]:
+        """Best-effort output-field extraction for custom rules not in the seed."""
+        fields: set[str] = set()
+        for table_match in re.findall(r"(?:^|\|)\s*table\s+([^|]+)", spl, flags=re.IGNORECASE):
+            for field in table_match.split():
+                cleaned = re.sub(r"^[^A-Za-z0-9_.{}\-]+|[^A-Za-z0-9_.{}\-]+$", "", field)
+                if cleaned and cleaned not in {"_time", "_raw"}:
+                    fields.add(cleaned)
+        for alias_match in re.findall(
+            r"(?:values|count|dc|avg|sum|min|max|first|last)\s*\([^)]*\)\s+as\s+([A-Za-z0-9_.{}\-]+)",
+            spl,
+            flags=re.IGNORECASE,
+        ):
+            fields.add(alias_match)
+        by_match = re.findall(r"(?:^|\|)\s*(?:stats|chart)\b[^|]*\bby\s+([^|]+)", spl, flags=re.IGNORECASE)
+        for by_fields in by_match:
+            for field in re.split(r"[\s,]+", by_fields):
+                cleaned = re.sub(r"^[^A-Za-z0-9_.{}\-]+|[^A-Za-z0-9_.{}\-]+$", "", field)
+                if cleaned:
+                    fields.add(cleaned)
+        return sorted(fields)
+
+    async def fetch_rule_catalog_entries(self) -> list[dict[str, Any]]:
+        """Fetch every enabled Enterprise Security correlation search."""
+        entries: dict[str, dict[str, Any]] = {}
+        try:
+            async with httpx.AsyncClient(**self._client_kwargs(timeout=90.0)) as client:
+                resp = await client.get(
+                    f"{self._base_url}/servicesNS/-/-/saved/searches",
+                    headers=self._headers(),
+                    params={"output_mode": "json", "count": 0},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:  # noqa: BLE001 — catalog sync is best-effort
+            logger.warning(
+                "splunk.full_rule_catalog_failed",
+                error_type=type(exc).__name__,
+            )
+            return []
+
+        for raw_entry in data.get("entry") or []:
+            if not isinstance(raw_entry, dict):
+                continue
+            content = raw_entry.get("content")
+            content = content if isinstance(content, dict) else {}
+            enabled = str(content.get("action.correlationsearch.enabled") or "").strip().lower()
+            if enabled not in {"1", "true", "yes", "enabled"}:
+                continue
+
+            name = str(raw_entry.get("name") or content.get("title") or "").strip()
+            if not name:
+                continue
+            spl = str(content.get("search") or "").strip()
+
+            annotations = content.get("action.correlationsearch.annotations")
+            if isinstance(annotations, str):
+                try:
+                    annotations = json.loads(annotations)
+                except (TypeError, ValueError):
+                    annotations = {}
+            annotations = annotations if isinstance(annotations, dict) else {}
+
+            rule_id = annotations.get("rule_id") or annotations.get("ruleId")
+            rule_id = str(rule_id).strip() if rule_id not in (None, "") else None
+            if rule_id is None:
+                match = re.search(
+                    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+                    spl,
+                )
+                rule_id = match.group(0) if match else None
+
+            security_domain = annotations.get("security_domain")
+            security_domain = str(security_domain).strip() if security_domain else None
+            output_fields = self._catalog_output_fields(spl)
+
+            entry = entries.setdefault(name.lower(), {
+                "rule_name": name,
+                "content_name": str(content.get("action.notable.param.rule_title") or name).strip(),
+                "rule_id": rule_id,
+                "security_domain": security_domain,
+                "output_fields": set(),
+                "field_kinds": {},
+                "observation_shape": "generic",
+                "observation_key_columns": [],
+                "key_columns_by_kind": {},
+            })
+            if entry["rule_id"] is None and rule_id:
+                entry["rule_id"] = rule_id
+            if entry["security_domain"] is None and security_domain:
+                entry["security_domain"] = security_domain
+            entry["output_fields"].update(output_fields)
+
+        out: list[dict[str, Any]] = []
+        for entry in entries.values():
+            fields = sorted(entry["output_fields"])
+            field_kinds = self._catalog_field_kinds(fields)
+            key_columns = self._catalog_key_columns(fields, field_kinds)
+            entry["output_fields"] = fields
+            entry["field_kinds"] = field_kinds
+            entry["observation_shape"] = self._catalog_observation_shape(fields)
+            entry["observation_key_columns"] = key_columns
+            entry["key_columns_by_kind"] = self._catalog_key_columns_by_kind(field_kinds)
+            out.append(entry)
+        return out
+
+    @staticmethod
+    def _catalog_field_kinds(fields: list[str]) -> dict[str, str]:
+        host_fields = {"dest", "dvc", "host", "hostname", "computer", "computername", "workstation", "endpoint", "server", "node", "asset", "cluster_name", "pod", "pod_name", "container_name"}
+        user_fields = {"user", "user_id", "username", "user_name", "account", "account_name", "src_user", "subject_user"}
+        process_fields = {"Image", "image", "process", "process_name", "process_exec", "process_path", "parent_process", "parent_process_name", "parent_process_exec", "parent_process_path", "original_file_name"}
+        guid_fields = {"process_guid", "parent_process_guid", "process_id", "parent_process_id", "source_guid"}
+        ip_fields = {"src", "src_ip", "dest_ip", "ip", "source_ip", "destination_ip", "answer"}
+        domain_fields = {"domain", "query", "hostname_domain", "url_domain"}
+        hash_fields = {"file_hash", "process_hash", "sha256", "md5", "hash"}
+        file_fields = {"file", "file_name", "file_path", "TargetFilename", "object"}
+        url_fields = {"url", "uri", "http_url"}
+        signature_fields = {"signature", "signature_id", "rule", "detection_name"}
+
+        kinds: dict[str, str] = {}
+        for field in fields:
+            lower = field.lower()
+            kind = None
+            if field in host_fields or lower in {name.lower() for name in host_fields}:
+                kind = "host"
+            elif field in user_fields or lower in {name.lower() for name in user_fields}:
+                kind = "user"
+            elif field in process_fields or lower in {name.lower() for name in process_fields}:
+                kind = "process_name"
+            elif field in guid_fields or lower in {name.lower() for name in guid_fields}:
+                kind = "process_guid"
+            elif field in ip_fields or lower in {name.lower() for name in ip_fields}:
+                kind = "ip"
+            elif field in domain_fields:
+                kind = "domain"
+            elif field in hash_fields:
+                kind = "hash"
+            elif field in file_fields:
+                kind = "file"
+            elif field in url_fields:
+                kind = "url"
+            elif field in signature_fields:
+                kind = "signature"
+            if kind:
+                kinds[field] = kind
+        return kinds
+
+    @staticmethod
+    def _catalog_observation_shape(fields: list[str]) -> str:
+        names = set(fields)
+        if names & {"process_name", "process_exec", "process_path", "Image", "parent_process", "process_guid"}:
+            return "process_exec"
+        if names & {"src", "src_ip", "dest", "dest_ip", "transport", "dest_port", "protocol"}:
+            return "network_flow"
+        if names & {"file_name", "file_path", "file_hash", "TargetFilename"}:
+            return "file_identity"
+        if names & {"user", "user_id", "src_user", "account", "username"}:
+            return "account_activity"
+        if names & {"dest", "dvc", "host", "hostname"}:
+            return "host_activity"
+        return "generic"
+
+    @staticmethod
+    def _catalog_key_columns(fields: list[str], field_kinds: dict[str, str]) -> list[str]:
+        kind_priority = {"host": 0, "process_guid": 1, "process_name": 2, "user": 3, "ip": 4, "domain": 5}
+        keys = [field for field in fields if field in field_kinds]
+        return sorted(keys, key=lambda field: (kind_priority.get(field_kinds[field], 99), fields.index(field)))[:8]
+
+    @staticmethod
+    def _catalog_key_columns_by_kind(field_kinds: dict[str, str]) -> dict[str, list[str]]:
+        by_kind: dict[str, list[str]] = {}
+        for field, kind in field_kinds.items():
+            by_kind.setdefault(kind, []).append(field)
+        return by_kind
+
+    def collect_rule_catalog_entries(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Build tenant-ready runtime catalog entries from actual Splunk rows."""
+        entries: dict[str, dict[str, Any]] = {}
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            raw = event.get("raw_event")
+            row = raw if isinstance(raw, dict) else event
+            payload = event.get("llm_payload")
+            if payload is None:
+                payload = row.get("llm_payload")
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except (TypeError, ValueError):
+                    payload = None
+            payload = payload if isinstance(payload, dict) else {}
+
+            rule_name = _first_scalar(
+                row.get("search_name")
+                or payload.get("rule_name")
+                or event.get("title")
+            )
+            if rule_name is None:
+                continue
+            name = str(rule_name).strip()
+            if not name:
+                continue
+
+            rule_id_value = _first_scalar(
+                row.get("detection_id")
+                or row.get("rule_id")
+                or payload.get("rule_id")
+            )
+            rule_id = str(rule_id_value).strip() if rule_id_value not in (None, "") else None
+
+            alert_fields = payload.get("alert_fields")
+            if not isinstance(alert_fields, dict):
+                alert_fields = {}
+            output_fields = sorted(
+                str(field)
+                for field in alert_fields
+                if str(field)
+                and not _ALERT_FIELD_EXCLUDE_RE.match(str(field))
+            )
+
+            security_domain = payload.get("security_domain")
+            if security_domain in (None, ""):
+                security_domain = _first_scalar(row.get("security_domain") or row.get("orig_security_domain"))
+
+            entry_key = name.lower()
+            entry = entries.setdefault(entry_key, {
+                "rule_name": name,
+                "content_name": name,
+                "rule_id": rule_id,
+                "security_domain": str(security_domain).strip() if security_domain else None,
+                "output_fields": set(),
+            })
+            if entry["rule_id"] is None and rule_id:
+                entry["rule_id"] = rule_id
+            entry["output_fields"].update(output_fields)
+
+        out: list[dict[str, Any]] = []
+        for entry in entries.values():
+            entry["output_fields"] = sorted(entry["output_fields"])
+            out.append(entry)
+        return out
 
     def _build_llm_payload(self, row: dict[str, Any]) -> dict[str, Any]:
         """Assemble the LLM evidence payload from the returned columns.
@@ -1607,6 +2186,7 @@ class SplunkConnector(BaseConnector):
         row. Anything the simple projection cannot provide stays ``None`` and is
         named in ``_meta.caveats`` — the builder never invents a value.
         """
+        row = _enrich_notable_row(row)
         context = row.get("_rule_context") if isinstance(row.get("_rule_context"), dict) else {}
         caveats: list[str] = ["simple_query_projection"]
         if context.get("skipped"):
@@ -1614,29 +2194,60 @@ class SplunkConnector(BaseConnector):
         if not context.get("spl"):
             caveats.append("rule_spl_unavailable")
 
-        title_raw = _first_scalar(row.get("search_name") or row.get("orig_rule_title") or row.get("source"))
-        title = str(title_raw) if title_raw is not None else ""
-        template = context.get("title_template") or _first_scalar(row.get("orig_rule_title")) or title
-        description = _first_scalar(row.get("orig_rule_description"))
+        title_name_value = _first_scalar(row.get("search_name") or row.get("source"))
+        rule_name = str(title_name_value) if title_name_value is not None else ""
+
+        title_template = (
+            context.get("title_template")
+            or _first_scalar(row.get("title_template_raw"))
+            or _first_scalar(row.get("orig_rule_title") or row.get("rule_title") or context.get("title"))
+        )
+        resolved_title = _expand_splunk_tokens(
+            str(title_template) if title_template is not None else None,
+            row,
+        )
+        title = resolved_title
+
+        description_template = (
+            context.get("description_template")
+            or _first_scalar(row.get("description_template_raw"))
+            or _first_scalar(row.get("orig_rule_description") or row.get("rule_description"))
+            or context.get("description")
+        )
+        description = _expand_splunk_tokens(
+            str(description_template) if description_template is not None else None,
+            row,
+        )
 
         annotations = self._annotations_from_row(row)
         if any(annotations.values()):
             caveats.append("annotations_from_flattened_fields")
 
         alert_fields = {
-            str(key): value
+            str(key): _canonical_scalar(str(key), value)
             for key, value in row.items()
-            if value not in (None, "") and not _ALERT_FIELD_EXCLUDE_RE.match(str(key))
+            if value not in (None, "")
+            and _first_scalar(value) not in (None, "")
+            and not _ALERT_FIELD_EXCLUDE_RE.match(str(key))
         }
 
+        timezone = _timezone_from_row(row)
         event_epoch, event_source = self._event_datetime(row)
-        window = self._time_window(row)
+        diagnostic_window = self._time_window(row)
+        window = {
+            "earliest": diagnostic_window.get("earliest"),
+            "latest": diagnostic_window.get("latest"),
+            "search_time": diagnostic_window.get("search_time"),
+            "source": diagnostic_window.get("source"),
+        }
         if window.get("earliest") is None and window.get("latest") is None:
             caveats.append("time_window_unavailable")
 
-        event_host_field, event_host = _event_host(row)
+        _, event_host = _event_host(row)
         if event_host is None:
             caveats.append("event_host_unavailable")
+
+        detected_at = self._alert_time(row)
 
         # Promote network entities out of alert_fields so Tier-2 pivot,
         # correlation extract, and the investigation rail see top-level IPs
@@ -1662,37 +2273,55 @@ class SplunkConnector(BaseConnector):
             or row.get("dest")
         )
         entity = _scalar_text(row.get("entity")) or event_host or dest_ip or src_ip
-
         return {
-            "alert_id": _first_scalar(
-                row.get("source_guid") or row.get("source_event_id") or row.get("notable_id")
-            ),
-            "alert_time": _iso(_epoch(row.get("_time"))),
-            "event_time": _iso(event_epoch),
+            "alert_id": _first_scalar(row.get("notable_id"))
+            or _stable_external_id(row),
+            "alert_time": detected_at,
+            "detected_at": detected_at,
+            "detected_at_source": "scheduled_search",
+            "event_time": _iso(event_epoch, timezone),
             "event_time_source": event_source,
-            "date_context": _date_context(event_epoch),
-            "rule_name": title,
+            "date_context": (
+                {
+                    **_date_context(event_epoch, timezone),
+                    "is_business_hours": (
+                        "unknown"
+                        if event_source != "first_event" or event_epoch is None
+                        else (
+                            "yes"
+                            if 8 <= datetime.fromtimestamp(event_epoch, tz=timezone).hour < 18
+                            and datetime.fromtimestamp(event_epoch, tz=timezone).strftime("%A")
+                            in {"Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"}
+                            else "no"
+                        )
+                    ),
+                }
+                if event_epoch is not None
+                else {}
+            ),
+            "rule_name": rule_name,
             "severity": _map_severity(row.get("severity") or row.get("urgency")),
-            "finding_count": row.get("count"),
-            "risk_score": row.get("risk_score"),
-            "risk_object": row.get("risk_object"),
-            "risk_object_type": row.get("risk_object_type"),
+            "finding_count": _canonical_scalar("finding_count", row.get("count")),
+            "risk_score": _canonical_scalar("risk_score", row.get("risk_score")),
+            "risk_object": _first_scalar(row.get("risk_object")),
+            "risk_object_type": _first_scalar(row.get("risk_object_type")),
             # host is index/search-head metadata on ES notable rows. Prefer the
             # actual event host without falling back to it for that field.
-            "entity": entity,
-            "entity_type": row.get("entity_type")
+            "entity": _scalar_text(row.get("entity")) or entity,
+            "entity_type": _first_scalar(row.get("entity_type"))
             or ("ip" if entity and entity in {src_ip, dest_ip} else None),
             "src_ip": src_ip,
             "dest_ip": dest_ip,
-            "detection_type": row.get("detection_type"),
-            "security_domain": row.get("orig_security_domain") or row.get("security_domain"),
-            "investigation_type": row.get("investigation_type"),
+            "detection_type": _first_scalar(row.get("detection_type")),
+            "security_domain": _first_scalar(row.get("orig_security_domain") or row.get("security_domain")),
+            "investigation_type": _first_scalar(row.get("investigation_type")),
             "time_window": window,
             "annotations": annotations,
             "rule": {
                 "title": title,
-                "title_template": str(template) if template else None,
+                "title_template": str(title_template) if title_template else None,
                 "description": str(description) if description else None,
+                "description_template": str(description_template) if description_template else None,
                 "risk_message": row.get("risk_message"),
                 "next_steps": row.get("next_steps"),
                 "spl": context.get("spl"),
@@ -1703,17 +2332,17 @@ class SplunkConnector(BaseConnector):
                     else "Not available: the simple query does not fetch the saved-search definition."
                 ),
                 "macro_definitions": context.get("macros") or [],
+                "macro_definitions_caveat": (
+                    "Current definitions from conf-macros. category=filter with is_active_filter=yes "
+                    "means an allowlist is active. category=data_source shows detection scope. "
+                    "category=process_match shows exact process matching. category=config shows threshold values."
+                ),
             },
-            "investigation_hint": row.get("contributing_events_search"),
+            "investigation_hint": _first_scalar(row.get("contributing_events_search")),
             "alert_fields": alert_fields,
             "_meta": {
-                "provider": "splunk",
                 "mode": "simple",
                 "caveats": caveats,
-                "event_host": event_host,
-                "event_host_field": event_host_field,
-                "indexer_host": _scalar_text(row.get("host")) or _scalar_text(row.get("splunk_server")),
-                "host_source": "alert_field" if event_host else "unknown",
             },
         }
 
@@ -1736,10 +2365,50 @@ class SplunkConnector(BaseConnector):
         has_payload = isinstance(existing, dict) or (
             isinstance(existing, str) and existing.strip().startswith("{")
         )
-        if not has_payload and mode == "simple":
-            # Only the simple projection has a known column set. An operator's
-            # free-form custom SPL is left alone rather than dressed up in a
-            # payload shape it may not honour.
+        if has_payload:
+            existing_payload: dict[str, Any] | None = None
+            if isinstance(existing, dict):
+                existing_payload = existing
+            elif isinstance(existing, str):
+                # Preserve the historical wire form verbatim. Rule context is
+                # already represented by the full-pipeline payload or must be
+                # applied to an explicit dict payload.
+                existing_payload = None
+
+            context = row.get("_rule_context")
+            context = context if isinstance(context, dict) else {}
+            if existing_payload is not None:
+                existing_rule = existing_payload.get("rule")
+                existing_rule = existing_rule if isinstance(existing_rule, dict) else {}
+
+                title_template = context.get("title_template") or existing_rule.get("title_template")
+                description_template = context.get("description_template") or existing_rule.get("description_template")
+                spl = context.get("spl") or existing_rule.get("spl")
+                macros = context.get("macros") or existing_rule.get("macro_definitions") or []
+
+                existing_rule["title_template"] = title_template
+                existing_rule["description_template"] = description_template
+                existing_rule["spl"] = spl
+                existing_rule["spl_caveat"] = (
+                    "Saved-search definition fetched from the REST catalog; *_filter macros are not applied to the returned results."
+                    if spl
+                    else "Not available: the simple query does not fetch the saved-search definition."
+                )
+                existing_rule["macro_definitions"] = macros
+                existing_rule["macro_definitions_caveat"] = (
+                    "Current definitions from conf-macros. category=filter with is_active_filter=yes means "
+                    "an allowlist is active. category=data_source shows detection scope. "
+                    "category=process_match shows exact process matching. category=config shows threshold values."
+                )
+                existing_payload["rule"] = existing_rule
+
+                existing_payload["rule_name"] = existing_payload.get("rule_name") or _first_scalar(row.get("search_name") or row.get("source"))
+                row["llm_payload"] = existing_payload
+        if not has_payload and mode in {"simple", "custom"}:
+            # Custom SPL and simple projection both need a canonical payload.
+            # Their raw `_raw` stash still carries the rule-specific fields;
+            # `_build_llm_payload` normalizes those fields and excludes fixed
+            # Splunk metadata through `_ALERT_FIELD_EXCLUDE_RE`.
             row["llm_payload"] = self._build_llm_payload(row)
 
         if provenance:
@@ -1768,8 +2437,11 @@ class SplunkConnector(BaseConnector):
             }
 
         row = _enrich_notable_row(raw)
-        self._attach_flow_metadata(row)
         external_id = _stable_external_id(row)
+        mode = str((self._poll_provenance or {}).get("query_mode") or "")
+        if mode in {"simple", "custom"}:
+            row["notable_id"] = external_id
+        self._attach_flow_metadata(row)
         # Splunk multivalue fields (e.g. duplicated search_name) must be
         # unwrapped — otherwise title becomes a JSON/list string in Postgres
         # and the Cases/Alerts UI shows ``['Rule', 'Rule']``.

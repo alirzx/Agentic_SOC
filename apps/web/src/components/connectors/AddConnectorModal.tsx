@@ -48,25 +48,6 @@ import {
   type TroubleshootResponse,
 } from '@/lib/api';
 
-// Default simple-mode SPL for Splunk connectors — auto-filled when the
-// operator switches query_mode to "simple".
-const SPLUNK_SIMPLE_DEFAULT_SPL =
-  'search index=notable | extract' +
-  ' | eval notable_id=coalesce(source_event_id, source_guid, detection_id)' +
-  ' | table _time notable_id search_name detection_id detection_type' +
-  ' dvc dest dest_ip dest_port dest_nt_host dest_os dest_owner' +
-  ' dest_priority dest_category dest_bunit dest_country dest_city dest_mac' +
-  ' src src_ip src_port host user user_name severity urgency status owner disposition' +
-  ' security_domain transport is_prohibited orig_rule_title orig_rule_description' +
-  ' source_event_id source_guid annotations' +
-  ' annotations_mitre_attack annotations_analytic_story' +
-  ' annotations_kill_chain_phases annotations_cis20 annotations_nist' +
-  ' annotations_data_source annotations_type annotations_type_list' +
-  ' action EventID Image Path ProcessID ImageLoaded ScriptBlockText' +
-  ' entity entity_type risk_object risk_score normalized_risk_object' +
-  ' contributing_events_search app authentication_method signature signature_id' +
-  ' | sort 0 - _time';
-
 // ─── Field rendering helpers ────────────────────────────────────────────────
 
 /**
@@ -948,13 +929,23 @@ function OAuthAppRegistrationForm({
 interface ConfigStepProps {
   entry: ConnectorCatalogEntry;
   values: Record<string, string | number | boolean>;
-  setValues: (next: Record<string, string | number | boolean>) => void;
+  setValues: React.Dispatch<React.SetStateAction<Record<string, string | number | boolean>>>;
   instanceName: string;
   setInstanceName: (next: string) => void;
   /** Last test result, so we can render the AI troubleshooter inline. */
   testResult: ConnectorTestResult | null;
   /** Edit mode: secret fields stay optional and show a keep-existing hint. */
   isEditMode?: boolean;
+}
+
+export function shouldFetchSplunkQueryDefault(
+  isSplunk: boolean,
+  userModeChanged: boolean,
+  mode: string,
+): boolean {
+  return isSplunk
+    && userModeChanged
+    && (mode === 'pipeline' || mode === 'simple' || mode === 'auto');
 }
 
 function ConfigStep({
@@ -967,23 +958,41 @@ function ConfigStep({
   isEditMode = false,
 }: ConfigStepProps) {
   const isSplunk = entry.connector_id === 'splunk';
+  const userModeChangedRef = useRef(false);
 
   const updateField = useCallback((name: string, next: string | number | boolean) => {
-    // Build the base update then apply Splunk-specific cross-field logic.
-    const updated: Record<string, string | number | boolean> = { ...values, [name]: next };
-    if (isSplunk && name === 'query_mode' && next === 'simple') {
-      const current = String(values.custom_search ?? '').trim();
-      const pipelineDefault = String(
-        entry.fields.find((f) => f.name === 'custom_search')?.default ?? '',
-      ).trim();
-      if (!current || current === pipelineDefault) {
-        updated.custom_search = SPLUNK_SIMPLE_DEFAULT_SPL;
-      }
+    if (isSplunk && name === 'query_mode') {
+      userModeChangedRef.current = true;
     }
-    setValues(updated);
-  }, [isSplunk, values, entry.fields, setValues]);
+    setValues((current) => ({ ...current, [name]: next }));
+  }, [isSplunk, setValues]);
 
   const currentQueryMode = isSplunk ? String(values.query_mode ?? 'pipeline') : null;
+
+  useEffect(() => {
+    if (!currentQueryMode) return;
+    const rawMode = currentQueryMode.toLowerCase();
+    if (!shouldFetchSplunkQueryDefault(isSplunk, userModeChangedRef.current, rawMode)) return;
+    const mode = rawMode as 'pipeline' | 'simple' | 'auto';
+
+    let cancelled = false;
+    void connectorsApi.splunkQueryDefault(mode).then((result) => {
+      if (cancelled) return;
+      setValues((current) => {
+        if (String(current.query_mode ?? '').toLowerCase() !== mode) return current;
+        return { ...current, custom_search: result.custom_search };
+      });
+    }).catch((err) => {
+      if (!cancelled) {
+        toast.error(err instanceof Error ? err.message : 'Failed to load Splunk query');
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isSplunk, currentQueryMode, setValues]);
+
   const queryModeBadge: Record<string, { label: string; color: string }> = {
     pipeline: { label: 'Pipeline mode', color: 'text-blue-400 bg-blue-500/10' },
     simple: { label: 'Simple mode — LLM payload built in code', color: 'text-amber-400 bg-amber-500/10' },
@@ -1157,7 +1166,7 @@ function VerifyStep({
         const res = await connectorsApi.lastEvent(connector.id);
         if (cancelled) return;
         setPollError(null);
-        if (res.last_event_at) {
+        if (res.last_event_at || (res.data_flowing && res.events_ingested > 0)) {
           setLastEvent(res);
           // Stop both timers — we're done. The user can dismiss whenever
           // they're ready.
@@ -1190,7 +1199,10 @@ function VerifyStep({
     };
   }, [connector.id]);
 
-  const arrived = Boolean(lastEvent?.last_event_at);
+  const arrived = Boolean(
+    lastEvent?.last_event_at
+      || (lastEvent?.data_flowing && (lastEvent.events_ingested ?? 0) > 0)
+  );
   const timedOut = !arrived && elapsed >= MAX_ELAPSED_SEC;
 
   return (
@@ -1246,11 +1258,7 @@ function VerifyStep({
 
             {arrived && lastEvent?.last_event_at && (
               <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-xs">
-                <dt className="text-gray-500">First event</dt>
-                <dd className="text-gray-200 font-mono">
-                  {new Date(lastEvent.last_event_at).toLocaleString()}
-                </dd>
-                {lastEvent.last_event_kind && (
+                {lastEvent?.last_event_kind && (
                   <>
                     <dt className="text-gray-500">Kind</dt>
                     <dd className="text-gray-200 font-mono">{lastEvent.last_event_kind}</dd>

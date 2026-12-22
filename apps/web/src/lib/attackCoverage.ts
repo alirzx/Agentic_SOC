@@ -22,7 +22,8 @@ const NAME_BY_ID = new Map(ATTACK_CATALOG.map((technique) => [technique.id, tech
 export function techniqueName(id: string): string | null {
   const trimmed = (id || '').trim();
   if (!trimmed) return null;
-  return NAME_BY_ID.get(trimmed) ?? NAME_BY_ID.get(trimmed.split('.')[0]) ?? null;
+  const upper = trimmed.toUpperCase();
+  return NAME_BY_ID.get(upper) ?? NAME_BY_ID.get(upper.split('.')[0]) ?? null;
 }
 
 export interface TechniqueChip {

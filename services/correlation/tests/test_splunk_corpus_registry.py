@@ -3,16 +3,9 @@ import json
 import re
 from pathlib import Path
 
-from app.normalizer.extract_keys import extract_keys
+from tests.conftest import extract_with_schema
 
-CORPUS = (
-    Path(__file__).resolve().parents[3]
-    / "docs"
-    / "plans"
-    / "case"
-    / "all-in-one-2"
-    / "llm_payload_only.json"
-)
+CORPUS = Path(__file__).parent / "fixtures" / "alerts_2026_11_08.json"
 
 SEED_MIGRATION = (
     Path(__file__).resolve().parents[2] / "api" / "migrations" / "090_correlation_rule_identity_maps.sql"
@@ -63,16 +56,7 @@ IDENTITY_MAP = {
 
 
 def _corpus_payloads():
-    with CORPUS.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            payload = row.get("llm_payload")
-            if isinstance(payload, str):
-                yield json.loads(payload)
-            elif isinstance(payload, dict):
-                yield payload
+    yield from json.loads(CORPUS.read_text(encoding="utf-8"))
 
 
 def _reject_duplicate_keys(pairs):
@@ -126,16 +110,15 @@ def test_seeded_global_map_keeps_dest_as_a_host_field():
     assert "dest" in identity_map["host_fields"]
 
 
-def test_seeded_global_map_recovers_victim_hosts_from_the_corpus():
-    """The seed must actually yield hosts; the previous override produced almost none."""
-    identity_map = _global_escu_seed()
+def test_catalog_schema_recovers_victim_hosts_from_the_corpus():
+    """The current catalog path must recover event hosts without indexer leakage."""
     total = 0
     with_hosts = 0
     indexer_values: set[str] = set()
 
     for payload in _corpus_payloads():
         total += 1
-        keys = extract_keys(payload, identity_map=identity_map)
+        keys = extract_with_schema(payload)
         if keys.hosts:
             with_hosts += 1
         for host in keys.hosts:
@@ -160,17 +143,16 @@ def test_seeded_global_map_recovers_victim_hosts_from_the_corpus():
                 elif value is not None:
                     indexer_values.add(str(value).strip().lower())
 
-    assert total == 664
-    # Measured with the corrected seed: 479 of 664 payloads yield an event host.
-    assert with_hosts >= 470, f"seeded map only produced hosts for {with_hosts}/{total} payloads"
+    assert total == 166
+    assert with_hosts == 138, f"catalog path produced hosts for {with_hosts}/{total} payloads"
 
 
-def test_registry_normalizer_passes_all_real_corpus_payloads():
+def test_catalog_normalizer_passes_all_real_corpus_payloads():
     assert CORPUS.exists(), CORPUS
 
     count = 0
     for payload in _corpus_payloads():
-        keys = extract_keys(payload, identity_map=IDENTITY_MAP)
+        keys = extract_with_schema(payload)
 
         for host in keys.hosts:
             try:
@@ -197,4 +179,4 @@ def test_registry_normalizer_passes_all_real_corpus_payloads():
 
         count += 1
 
-    assert count == 664
+    assert count == 166

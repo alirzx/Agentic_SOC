@@ -18,6 +18,7 @@ from app.services.tkg.worker import backfill, deliver, receipt_state, refresh_re
 from app.services.tkg_evaluation.sender import RecordError
 
 MIGRATION = Path(__file__).resolve().parents[3] / "migrations/094_workspace_tkg.sql"
+CORRELATION_SCOPE_MIGRATION = MIGRATION.with_name("123_tkg_correlation_scope.sql")
 DEMO = UUID("00000000-0000-0000-0000-000000000001")
 CAO = UUID("00000000-0000-4000-8000-000000000002")  # synthetic second workspace
 
@@ -269,6 +270,17 @@ async def test_worker_receipt_recovery_and_disable(store):
     assert await conn.fetchval("SELECT state FROM tkg_alert_deliveries") == "bound"
 
 
+def test_correlation_scope_migration_contract():
+    source = CORRELATION_SCOPE_MIGRATION.read_text()
+    assert "delivery_scope" in source
+    assert "canonical_alert_id" in source
+    assert "'case_id', a.case_id" in source
+    assert "'correlation_observation_ids'" in source
+    assert "AFTER UPDATE OF case_id, canonical_alert_id, funnel_stage, correlation_state" in source
+    assert "delivery_scope = 'canonical'" in source
+    assert "delivery_scope = 'all'" in source
+
+
 def test_quarantine_reasons():
     b = Binding(uuid4(), DEMO, "fixture", uuid4(), uuid4(), "blue", "splunk", "splunk-blue", uuid4())
     for change, error in [
@@ -282,6 +294,54 @@ def test_quarantine_reasons():
         with pytest.raises(RecordError, match=error):
             freeze(row, b)
     assert receipt_state("submitted", "terminal_failure") == "quarantined"
+
+
+def test_freeze_deduplicates_case_equivalent_process_fields():
+    b = Binding(uuid4(), DEMO, "fixture", uuid4(), uuid4(), "blue", "splunk", "splunk-blue", uuid4())
+    row = payload(b)
+    process = r"C:\Windows\System32\WHOAMI.EXE"
+    row["llm_payload"]["alert_fields"] = {
+        "process": process,
+        "process_path": process.lower(),
+        "command_line": "whoami /all",
+    }
+
+    record = json.loads(freeze(row, b))["record"]
+
+    assert record["llm_payload"]["alert_fields"] == {
+        "process_path": process.lower(),
+        "command_line": "whoami /all",
+    }
+    assert row["llm_payload"]["alert_fields"]["process"] == process
+
+
+def test_freeze_preserves_case_and_canonical_context():
+    b = Binding(uuid4(), DEMO, "fixture", uuid4(), uuid4(), "blue", "splunk", "splunk-blue", uuid4())
+    row = payload(b)
+    case_id = uuid4()
+    canonical_id = uuid4()
+    row.update(
+        {
+            "case_id": str(case_id),
+            "canonical_alert_id": str(canonical_id),
+            "occurrence_count": 7,
+            "funnel_stage": "deduplicated",
+            "correlation_state": "cased",
+            "normalizer_version": "2.4.0",
+            "affected_hosts": ["win-dc-01.corp.local"],
+            "affected_users": ["administrator"],
+            "affected_ips": ["10.0.0.8"],
+        }
+    )
+
+    record = json.loads(freeze(row, b))["record"]
+
+    assert record["case_id"] == str(case_id)
+    assert record["canonical_alert_id"] == str(canonical_id)
+    assert record["occurrence_count"] == 7
+    assert record["is_canonical"] is False
+    assert record["affected_hosts"] == ["win-dc-01.corp.local"]
+    assert record["correlation_state"] == "cased"
 
 
 @pytest.mark.asyncio

@@ -71,14 +71,34 @@ export function useTkgEvaluation(caseId: string | null, workspace: string) {
    * how much of it is done.
    */
   const run = useCallback(
-    async (engineVerdict?: string | null, refresh = false) => {
+    async (
+      engineVerdict?: string | null,
+      refresh = false,
+      deliveryScope: 'canonical' | 'all' = 'canonical'
+    ) => {
       if (!caseId || polling.current) return null;
       const controller = new AbortController();
       polling.current = controller;
       setRunning(true);
       setRunError(null);
       try {
-        let snapshot = await caseTkgApi.startRun(caseId, engineVerdict, refresh);
+        if (deliveryScope === 'all') {
+          const syncResult = await caseTkgApi.sync(caseId, {
+            dryRun: false,
+            deliveryScope: 'all',
+            limit: 2000,
+            delayS: 0,
+          });
+          if (!syncResult.ok) {
+            throw new Error(syncResult.detail ?? syncResult.reason ?? 'TKG all-alert send failed');
+          }
+        }
+        let snapshot = await caseTkgApi.startRun(
+          caseId,
+          engineVerdict,
+          refresh,
+          deliveryScope === 'canonical'
+        );
         if (controller.signal.aborted) return null;
         runIdRef.current = snapshot.run_id;
         setLive(snapshot);

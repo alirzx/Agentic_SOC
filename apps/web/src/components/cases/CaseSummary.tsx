@@ -61,7 +61,7 @@ export function CaseSummary({
       {liveFacts.length > 0 && (
         <div
           className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400"
-          title="Counted live from the alerts store: canonical case members and the rules they carry. Deduplicated copies are evidence in the correlation graph, not separate members."
+          title="Counted live from canonical case members and the rules they carry. Deduplicated copies are hidden occurrences, not separate members or evidence."
         >
           {liveFacts.map((fact, index) => (
             <span key={fact} className="inline-flex items-center gap-2">

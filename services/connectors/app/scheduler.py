@@ -49,6 +49,7 @@ Design rationale
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import uuid
@@ -56,6 +57,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.connectors import CONNECTOR_REGISTRY
@@ -69,6 +71,11 @@ from app.db.connector_repo import (
     record_schema_drift,
 )
 from app.db.engine import get_engine
+from app.db.splunk_rule_context_repo import (
+    latest_rule_context_refresh,
+    load_rule_contexts,
+    replace_rule_context_snapshot,
+)
 from app.ingest_client import IngestClient, IngestClientError
 from app.pipeline import (
     apply_filter_rules,
@@ -93,6 +100,12 @@ _DEFAULT_POLL_INTERVAL_S = 300
 # either the source API (too short) or render polling pointless (too long).
 _MIN_POLL_INTERVAL_S = 30
 _MAX_POLL_INTERVAL_S = 86400  # 24 hours
+# One cadence for both Splunk catalog reads: the correlation-rule catalog
+# (``rule_catalog`` rows) and the saved-search rule context (SPL, macros,
+# correlation annotations). One REST fetch feeds both, and on big deployments
+# it is expensive: 2000+ saved searches plus conf-macros. A manual Sync and
+# connector creation still force an immediate refresh.
+_SPLUNK_CATALOG_REFRESH_TTL_S = 24 * 60 * 60
 
 # Workstream 5: backfill-on-outage tunables.
 #
@@ -118,6 +131,18 @@ _MAX_BACKFILL_LOOKBACK_S = 24 * 60 * 60  # 24 hours
 # between the last successful poll and ``last_outage_at`` (which is set
 # at *first failed* poll, not at the last successful one).
 _BACKFILL_LOOKBACK_BUFFER_S = 5 * 60
+
+
+def _canonical_splunk_rule_name(rule_name: Any) -> str:
+    """Return the catalog spelling for a Splunk correlation-search name."""
+    text = " ".join(str(rule_name or "").strip().strip("\"'`").split())
+    lowered = text.lower()
+    if lowered.startswith("escu - "):
+        text = text[len("escu - ") :]
+    if text.lower().endswith(" - rule"):
+        text = text[: -len(" - rule")]
+    core = text.strip()
+    return f"ESCU - {core} - Rule" if core else ""
 
 
 def _coerce_poll_interval(connector_config: Any) -> int:
@@ -163,6 +188,7 @@ class ConnectorScheduler:
         # can detect when an instance's poll interval / config changed and
         # need its job rescheduled, vs leaving an unchanged job alone.
         self._known_signatures: dict[str, str] = {}
+        self._rule_catalog_refreshed_at: dict[str, datetime] = {}
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -356,6 +382,350 @@ class ConnectorScheduler:
         interval = _coerce_poll_interval(inst.connector_config)
         return f"{inst.connector_type}|{interval}"
 
+    async def _prepare_splunk_rule_context(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        connector_id: uuid.UUID,
+        connector: Any,
+        force: bool,
+    ) -> list[dict[str, Any]] | None:
+        """Attach the durable loader and refresh a stale live snapshot."""
+        setter = getattr(connector, "set_rule_context_loader", None)
+        if callable(setter):
+            async def _load_rule_names(rule_names: list[str]) -> dict[str, dict[str, Any]]:
+                if self._engine is None:
+                    return {}
+                async with self._engine.begin() as connection:
+                    return await load_rule_contexts(
+                        connection,
+                        tenant_id=tenant_id,
+                        connector_id=connector_id,
+                        rule_names=rule_names,
+                    )
+
+            setter(_load_rule_names)
+
+        if self._engine is None:
+            return None
+
+        try:
+            async with self._engine.begin() as connection:
+                refreshed_at, rule_count = await latest_rule_context_refresh(
+                    connection,
+                    tenant_id=tenant_id,
+                    connector_id=connector_id,
+                )
+        except Exception:  # noqa: BLE001 - persistence must not block polling
+            logger.exception(
+                "connector.scheduler.rule_context_freshness_failed id=%s",
+                connector_id,
+            )
+            refreshed_at, rule_count = None, 0
+
+        now = datetime.now(UTC)
+        if refreshed_at is not None and refreshed_at.tzinfo is None:
+            refreshed_at = refreshed_at.replace(tzinfo=UTC)
+        refresh_due = (
+            force
+            or refreshed_at is None
+            or rule_count == 0
+            or (now - refreshed_at.astimezone(UTC)).total_seconds()
+            >= _SPLUNK_CATALOG_REFRESH_TTL_S
+        )
+        if not refresh_due:
+            return None
+
+        fetch_snapshot = getattr(connector, "fetch_rule_context_entries", None)
+        if not callable(fetch_snapshot):
+            return None
+        try:
+            snapshot = await fetch_snapshot()
+        except Exception:  # noqa: BLE001 - retain the previous durable snapshot
+            logger.exception(
+                "connector.scheduler.rule_context_refresh_failed id=%s",
+                connector_id,
+            )
+            return None
+        if not isinstance(snapshot, list):
+            logger.warning(
+                "connector.scheduler.rule_context_refresh_invalid id=%s",
+                connector_id,
+            )
+            return None
+
+        try:
+            async with self._engine.begin() as connection:
+                persisted = await replace_rule_context_snapshot(
+                    connection,
+                    tenant_id=tenant_id,
+                    connector_id=connector_id,
+                    entries=snapshot,
+                    refreshed_at=now,
+                )
+        except Exception:  # noqa: BLE001 - alert polling continues on old data
+            logger.exception(
+                "connector.scheduler.rule_context_persist_failed id=%s",
+                connector_id,
+            )
+            return None
+
+        logger.info(
+            "connector.scheduler.rule_context_refreshed id=%s tenant=%s entries=%d",
+            connector_id,
+            tenant_id,
+            persisted,
+        )
+        return snapshot
+
+    async def _refresh_splunk_rule_catalog(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        connector_id: uuid.UUID,
+        connector: Any,
+        normalized: list[dict[str, Any]],
+        force: bool = False,
+        live_entries: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Sync tenant correlation catalog entries discovered through Splunk REST.
+
+        Input: one or more enabled saved/correlation searches from the live Splunk
+        catalog, plus the matching global seed row for this tenant when rule_name
+        exists in ``097_correlation_rule_catalog_seed.sql``.
+
+        Output: one tenant-scoped runtime row per rule. Live values are retained;
+        missing output_fields and schema metadata are filled from the global seed.
+        """
+        if self._engine is None or connector is None:
+            return
+
+        full_catalog = getattr(connector, "fetch_rule_catalog_entries", None)
+        collector = getattr(connector, "collect_rule_catalog_entries", None)
+
+        now = datetime.now(UTC)
+        key = str(connector_id)
+        prior = self._rule_catalog_refreshed_at.get(key)
+        if not force and prior is not None:
+            age = (now - prior).total_seconds()
+            if age >= 0 and age < _SPLUNK_CATALOG_REFRESH_TTL_S:
+                return
+
+        try:
+            if live_entries is not None:
+                entries = live_entries
+            elif callable(full_catalog):
+                entries = await full_catalog()
+            else:
+                entries = collector(normalized) if callable(collector) else []
+        except Exception:
+            logger.exception(
+                "connector.scheduler.rule_catalog_collect_failed id=%s",
+                connector_id,
+            )
+            return
+        if not entries:
+            return
+
+        upsert = text(
+            """
+            -- Input parameters: live rule_name/output_fields plus derived live
+            -- field_kinds, observation_shape, observation_key_columns and
+            -- key_columns_by_kind. The LEFT JOIN supplies the authoritative global
+            -- seed metadata for known ESCU rules; live values remain the fallback
+            -- for custom rules that have no matching global seed row.
+            -- Output: a tenant-scoped row whose live fields are unioned with the seed,
+            -- while seed observation keys and shapes are preserved for known rules.
+            INSERT INTO correlation_rule_catalog (
+                id, rule_name, content_name, rule_id, category, asset_type,
+                security_domain, rule_type, status, data_models, output_fields,
+                output_fields_known, field_kinds, observation_shape,
+                observation_key_columns, key_columns_by_kind, entity_field,
+                entity_type, threat_object_fields, threat_object_types,
+                detection_file, search_hash, catalog_version, tenant_id, scope,
+                role_family, role_detail, c2_family, schema_hash, source_version,
+                replacement_allowed, donor_rule_ids, source, derived_from,
+                learned_at, created_at, updated_at
+            )
+            SELECT
+                CAST(:id AS uuid), CAST(:rule_name AS varchar), CAST(:content_name AS varchar),
+                COALESCE(CAST(:rule_id AS varchar), global_row.rule_id),
+                global_row.category, global_row.asset_type,
+                COALESCE(CAST(:security_domain AS varchar), global_row.security_domain),
+                global_row.rule_type, global_row.status,
+                COALESCE(global_row.data_models, '[]'::jsonb),
+                COALESCE(
+                    CASE
+                         WHEN CAST(:output_fields AS jsonb) = '[]'::jsonb
+                         THEN COALESCE(global_row.output_fields, '[]'::jsonb)
+                         ELSE COALESCE((
+                             SELECT jsonb_agg(DISTINCT field_name ORDER BY field_name)
+                               FROM (
+                                   SELECT jsonb_array_elements_text(COALESCE(global_row.output_fields, '[]'::jsonb)) AS field_name
+                                   UNION
+                                   SELECT jsonb_array_elements_text(COALESCE(CAST(:output_fields AS jsonb), '[]'::jsonb)) AS field_name
+                               ) AS merged_fields
+                         ), '[]'::jsonb)
+                    END,
+                    '[]'::jsonb
+                ),
+                CASE
+                     WHEN CAST(:output_fields AS jsonb) = '[]'::jsonb
+                     THEN COALESCE(global_row.output_fields_known, FALSE)
+                     ELSE TRUE
+                END,
+                COALESCE(global_row.field_kinds, '{}'::jsonb)
+                || CAST(:field_kinds AS jsonb),
+                CASE
+                     WHEN global_row.observation_shape IS NOT NULL
+                          AND global_row.observation_shape <> 'generic'
+                     THEN global_row.observation_shape
+                     WHEN CAST(:observation_shape AS varchar) IN ('', 'generic')
+                     THEN COALESCE(global_row.observation_shape, 'generic')
+                     ELSE CAST(:observation_shape AS varchar)
+                END,
+                CASE
+                     WHEN COALESCE(global_row.observation_key_columns, '[]'::jsonb) <> '[]'::jsonb
+                     THEN global_row.observation_key_columns
+                     WHEN CAST(:observation_key_columns AS jsonb) = '[]'::jsonb
+                     THEN '[]'::jsonb
+                     ELSE CAST(:observation_key_columns AS jsonb)
+                END,
+                CASE
+                     WHEN COALESCE(global_row.key_columns_by_kind, '{}'::jsonb) <> '{}'::jsonb
+                     THEN global_row.key_columns_by_kind
+                     WHEN CAST(:key_columns_by_kind AS jsonb) = '{}'::jsonb
+                     THEN '{}'::jsonb
+                     ELSE CAST(:key_columns_by_kind AS jsonb)
+                END,
+                global_row.entity_field, global_row.entity_type,
+                COALESCE(global_row.threat_object_fields, '[]'::jsonb),
+                COALESCE(global_row.threat_object_types, '{}'::jsonb),
+                global_row.detection_file, global_row.search_hash,
+                COALESCE(global_row.catalog_version, 'runtime'),
+                CAST(:tenant_id AS uuid), 'tenant',
+                global_row.role_family, global_row.role_detail, global_row.c2_family,
+                COALESCE(global_row.schema_hash, repeat('0', 64)),
+                COALESCE(global_row.source_version, 'runtime'),
+                FALSE, '[]'::jsonb, 'runtime', 'alert_fields',
+                now(), now(), now()
+            FROM (SELECT 1) AS base
+            LEFT JOIN LATERAL (
+                SELECT seed.*
+                  FROM correlation_rule_catalog seed
+                 WHERE seed.tenant_id IS NULL
+                   AND seed.scope = 'global'
+                   AND seed.rule_name IN (
+                        CAST(:rule_name AS varchar),
+                        CAST(:canonical_rule_name AS varchar)
+                   )
+                 ORDER BY
+                       (seed.rule_name = CAST(:rule_name AS varchar)) DESC,
+                       seed.rule_name
+                 LIMIT 1
+            ) AS global_row ON TRUE
+            ON CONFLICT (tenant_id, rule_name)
+                WHERE tenant_id IS NOT NULL
+            DO UPDATE SET
+                content_name = COALESCE(EXCLUDED.content_name, correlation_rule_catalog.content_name),
+                rule_id = COALESCE(EXCLUDED.rule_id, correlation_rule_catalog.rule_id),
+                category = COALESCE(EXCLUDED.category, correlation_rule_catalog.category),
+                asset_type = COALESCE(EXCLUDED.asset_type, correlation_rule_catalog.asset_type),
+                security_domain = COALESCE(EXCLUDED.security_domain, correlation_rule_catalog.security_domain),
+                rule_type = COALESCE(EXCLUDED.rule_type, correlation_rule_catalog.rule_type),
+                status = COALESCE(EXCLUDED.status, correlation_rule_catalog.status),
+                data_models = EXCLUDED.data_models,
+                output_fields = COALESCE((
+                    SELECT jsonb_agg(DISTINCT field_name ORDER BY field_name)
+                      FROM (
+                          SELECT jsonb_array_elements_text(COALESCE(correlation_rule_catalog.output_fields, '[]'::jsonb)) AS field_name
+                          UNION
+                          SELECT jsonb_array_elements_text(COALESCE(EXCLUDED.output_fields, '[]'::jsonb)) AS field_name
+                      ) AS merged_output_fields
+                ), '[]'::jsonb),
+                output_fields_known = EXCLUDED.output_fields_known,
+                field_kinds = EXCLUDED.field_kinds,
+                observation_shape = EXCLUDED.observation_shape,
+                observation_key_columns = EXCLUDED.observation_key_columns,
+                key_columns_by_kind = EXCLUDED.key_columns_by_kind,
+                entity_field = COALESCE(EXCLUDED.entity_field, correlation_rule_catalog.entity_field),
+                entity_type = COALESCE(EXCLUDED.entity_type, correlation_rule_catalog.entity_type),
+                threat_object_fields = EXCLUDED.threat_object_fields,
+                threat_object_types = EXCLUDED.threat_object_types,
+                detection_file = COALESCE(EXCLUDED.detection_file, correlation_rule_catalog.detection_file),
+                search_hash = COALESCE(EXCLUDED.search_hash, correlation_rule_catalog.search_hash),
+                catalog_version = COALESCE(EXCLUDED.catalog_version, correlation_rule_catalog.catalog_version),
+                role_family = CASE
+                    WHEN correlation_rule_catalog.scope = 'operator'
+                    THEN correlation_rule_catalog.role_family
+                    ELSE COALESCE(EXCLUDED.role_family, correlation_rule_catalog.role_family)
+                END,
+                role_detail = CASE
+                    WHEN correlation_rule_catalog.scope = 'operator'
+                    THEN correlation_rule_catalog.role_detail
+                    ELSE COALESCE(EXCLUDED.role_detail, correlation_rule_catalog.role_detail)
+                END,
+                c2_family = CASE
+                    WHEN correlation_rule_catalog.scope = 'operator'
+                    THEN correlation_rule_catalog.c2_family
+                    ELSE COALESCE(EXCLUDED.c2_family, correlation_rule_catalog.c2_family)
+                END,
+                schema_hash = CASE
+                    WHEN correlation_rule_catalog.scope = 'operator'
+                    THEN correlation_rule_catalog.schema_hash
+                    ELSE COALESCE(NULLIF(EXCLUDED.schema_hash, repeat('0', 64)), correlation_rule_catalog.schema_hash)
+                END,
+                source_version = COALESCE(EXCLUDED.source_version, correlation_rule_catalog.source_version),
+                updated_at = now(),
+                learned_at = now()
+            """
+        )
+
+        try:
+            async with self._engine.begin() as conn:
+                for entry in entries:
+                    name = str(entry.get("rule_name") or "").strip()
+                    if not name:
+                        continue
+                    stable_id = uuid.uuid5(
+                        uuid.NAMESPACE_URL,
+                        f"aisoc:splunk:tenant:{tenant_id}:rule:{name}",
+                    )
+                    # Live REST-derived output_fields and schema hints become SQL
+                    # parameters. Any empty hint is treated as "use the seed".
+                    output_fields = entry.get("output_fields") or []
+                    params = {
+                        "id": str(stable_id),
+                        "rule_name": name,
+                        "canonical_rule_name": _canonical_splunk_rule_name(name),
+                        "content_name": str(entry.get("content_name") or name),
+                        "rule_id": entry.get("rule_id"),
+                        "security_domain": entry.get("security_domain"),
+                        "output_fields": json.dumps(output_fields, ensure_ascii=False),
+                        "output_fields_known": bool(output_fields),
+                        "field_kinds": json.dumps(entry.get("field_kinds") or {}, ensure_ascii=False),
+                        "observation_shape": str(entry.get("observation_shape") or ""),
+                        "observation_key_columns": json.dumps(entry.get("observation_key_columns") or [], ensure_ascii=False),
+                        "key_columns_by_kind": json.dumps(entry.get("key_columns_by_kind") or {}, ensure_ascii=False),
+                        "tenant_id": tenant_id,
+                    }
+                    await conn.execute(upsert, params)
+        except Exception:
+            logger.exception(
+                "connector.scheduler.rule_catalog_refresh_failed id=%s tenant=%s",
+                connector_id,
+                tenant_id,
+            )
+            return
+
+        self._rule_catalog_refreshed_at[key] = now
+        logger.info(
+            "connector.scheduler.rule_catalog_refreshed id=%s tenant=%s entries=%d",
+            connector_id,
+            tenant_id,
+            len(entries),
+        )
+
     # ------------------------------------------------------------------ polling
 
     async def _poll_one(
@@ -363,6 +733,7 @@ class ConnectorScheduler:
         *,
         connector_id: uuid.UUID,
         backfill_seconds: int | None = None,
+        force_catalog_refresh: bool = False,
     ) -> None:
         """Single-connector poll cycle.
 
@@ -452,6 +823,15 @@ class ConnectorScheduler:
             await self._record_failure(target.id)
             return
 
+        splunk_context_snapshot: list[dict[str, Any]] | None = None
+        if target.connector_type == "splunk":
+            splunk_context_snapshot = await self._prepare_splunk_rule_context(
+                tenant_id=target.tenant_id,
+                connector_id=target.id,
+                connector=connector,
+                force=force_catalog_refresh,
+            )
+
         # Seed the connector's ingest checkpoint (#529) if it supports one, so a
         # restart resumes from the last-accepted event instead of re-scanning.
         # If ``checkpoint`` was wiped but ``last_sync`` remains (common after
@@ -510,6 +890,16 @@ class ConnectorScheduler:
         # in fetch_alerts, but we double-tap so a connector that returns
         # raw events still produces consistent shapes downstream.
         normalized = [_safe_normalize(connector, e) for e in raw_events]
+
+        if target.connector_type != "splunk" or splunk_context_snapshot is not None:
+            await self._refresh_splunk_rule_catalog(
+                tenant_id=target.tenant_id,
+                connector_id=target.id,
+                connector=connector,
+                normalized=normalized,
+                force=force_catalog_refresh,
+                live_entries=splunk_context_snapshot,
+            )
 
         # ---- Security Data Pipeline: pre-ingest filter rules ----
         #
@@ -861,7 +1251,12 @@ def _extract_last_event_at(events: list[dict[str, Any]]) -> datetime | None:
     for event in events:
         if not isinstance(event, dict):
             continue
-        raw = event.get("@timestamp") or event.get("timestamp")
+        raw = (
+            event.get("@timestamp")
+            or event.get("timestamp")
+            or event.get("created_at")
+            or event.get("_time")
+        )
         parsed: datetime | None = None
         if isinstance(raw, datetime):
             parsed = raw
