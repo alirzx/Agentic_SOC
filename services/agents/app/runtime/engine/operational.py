@@ -1,13 +1,14 @@
 """Single protected turn. Only SOC can invoke the original provider client."""
 
 import asyncio
+import json
 import os
 from uuid import UUID, uuid4
 
 import httpx
 
 from .audit import emit
-from .dispatch import ExecutionError, current
+from .dispatch import SERVICE, ExecutionError, current
 from .settings import RuntimeSettings
 from .v2 import PROFILES, VERSION, Attempt, Identity, Message, Options, Result, Usage
 
@@ -59,7 +60,9 @@ async def execute(config, profile, body, guidance, invoke):
     called = False
     try:
         if (
-            not guidance
+            not config.operational
+            or config.select(profile) != "hermes"
+            or not guidance
             or body["messages"][0]["content"] != guidance
             or not body["model"]
             or body.keys() - {"messages", "model", "temperature", "max_tokens"}
@@ -89,7 +92,14 @@ async def execute(config, profile, body, guidance, invoke):
                 limits=httpx.Limits(max_connections=2),
             ) as client,
         ):
-            caps = (await client.get("/v1/capabilities")).raise_for_status().json()
+            async with client.stream("GET", "/v1/capabilities") as discovery:
+                discovery.raise_for_status()
+                data = bytearray()
+                async for chunk in discovery.aiter_bytes():
+                    if len(data) + len(chunk) > 65536:
+                        raise ValueError
+                    data.extend(chunk)
+                caps = json.loads(data)
             if (
                 "soc" in caps
                 or caps.get("auth") != {"type": "bearer", "required": True}
@@ -103,14 +113,18 @@ async def execute(config, profile, body, guidance, invoke):
                 chunks = stream.aiter_bytes()
                 signal = bytearray()
                 while len(signal) < 37:
-                    signal.extend(await anext(chunks))
+                    part = await anext(chunks)
+                    if len(part) + len(signal) > 37:
+                        raise ValueError
+                    signal.extend(part)
                 if signal != (str(request.attempt_id) + "\n").encode():
                     raise ValueError
                 called = True
                 response = await invoke()
                 expected = completion(request, response)
-                if (await client.post("/v1/soc/result", content=expected.model_dump_json())).status_code != 204:
-                    raise ValueError
+                async with client.stream("POST", "/v1/soc/result", content=expected.model_dump_json()) as receipt:
+                    if receipt.status_code != 204:
+                        raise ValueError
                 final = bytearray()
                 async for chunk in chunks:
                     final.extend(chunk)
@@ -119,11 +133,11 @@ async def execute(config, profile, body, guidance, invoke):
                 if Result.model_validate_json(bytes(final)) != expected:
                     raise ValueError
     except asyncio.CancelledError:
-        emit("soc", "cancelled", identity=request, error="cancelled")
+        emit(SERVICE, "cancelled", identity=request, error="cancelled")
         raise
     except Exception:
         code = "unknown_completion" if called else "engine_denied"
-        emit("soc", "failed", identity=request, error=code)
+        emit(SERVICE, "failed", identity=request, error=code)
         raise ExecutionError(code) from None
-    emit("soc", "completed", identity=request, usage=expected.usage)
+    emit(SERVICE, "completed", identity=request, usage=expected.usage)
     return response

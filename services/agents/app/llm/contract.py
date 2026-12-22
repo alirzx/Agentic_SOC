@@ -531,6 +531,7 @@ async def safe_ainvoke(
     # Only cache plain calls (no per-call kwargs like temperature overrides).
     use_cache = (
         scoped is None
+        and not isinstance(getattr(llm, "_soc_workspace", None), str)
         and _RESPONSE_CACHE_ENABLED
         and not bool(getattr(gateway, "is_remote", False))
         and bool(model)
@@ -578,17 +579,24 @@ async def safe_ainvoke(
         route = operational.selected("auto", gateway.tenant_id, gateway.is_remote)
         if not route:
             raise ExecutionError("expired_scope")
+
         async def invoke():
             response = await llm.ainvoke(provider_messages)
             if callable(reconcile_usage):
                 reconcile_usage(response)
-            record_llm_call(response, model=model, latency_ms=(time.monotonic() - t0) * 1000)
+            try:
+                record_llm_call(response, model=model, latency_ms=(time.monotonic() - t0) * 1000)
+            except Exception:
+                pass  # Cost telemetry is best effort, as in the native path.
             return response
 
         result = await operational.execute(route, "auto", {
             "messages": normalized, "model": model, "temperature": llm.temperature, "max_tokens": llm.max_tokens,
         }, PRIVACY_SYSTEM_GUIDANCE, invoke)
-        return await gateway.decode_response(result)
+        _trace(PROVIDER_RESPONSE, result, gateway=gateway, model=model, path="ainvoke", provider_called=True)
+        restored = await gateway.decode_response(result)
+        _trace(LOCAL_RESPONSE, restored, gateway=gateway, model=model, path="ainvoke", provider_called=True)
+        return restored
     else:
         result = await llm.ainvoke(provider_messages, **provider_kwargs)
     if callable(reconcile_usage):

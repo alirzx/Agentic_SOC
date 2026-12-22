@@ -127,7 +127,7 @@ def make_chat_model(
     if api_key:
         params["api_key"] = api_key
     params.update(kwargs)
-    if workload == "auto":
+    if workload == "auto" and os.getenv("AISOC_RUNTIME_OPERATIONAL", "").strip().lower() in {"true", "1", "on", "yes", "y", "t"}:
         from app.privacy.context import current_privacy_gateway
         from app.runtime.engine.operational import selected
 
