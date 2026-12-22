@@ -300,3 +300,28 @@ async def test_runtime_api_loopback(enabled, monkeypatch):
             assert run.events[-1].usage.output_tokens == 2
             assert run.events[-1].state == "completed" and not provider.posts
     assert enabled.calls[-1] == "DELETE /v1/contexts/ctx_synthetic"
+
+
+@pytest.mark.asyncio
+async def test_operational_route_after_projection(enabled, monkeypatch, tmp_path):
+    from app._vendor.engine import operational
+
+    monkeypatch.setenv("AISOC_LLM_PRIVACY_REQUIRED", "1")
+    monkeypatch.setenv("AISOC_RUNTIME_OPERATIONAL", "true")
+    monkeypatch.setenv("AISOC_RUNTIME_ROUTES", '{"api":"hermes"}')
+    monkeypatch.setenv("AISOC_RUNTIME_WORKSPACES", f'["{TENANT}"]')
+    monkeypatch.setenv("AISOC_RUNTIME_KEY_FILE", str(tmp_path / "engine"))
+    monkeypatch.setenv("AISOC_RUNTIME_HERMES_ENABLED", "true")
+    provider = ProviderStub()
+
+    async def relay(config, profile, body, guidance, invoke):
+        assert not provider.posts
+        assert profile == "api" and ALIAS in str(body) and "alice" not in str(body)
+        assert body["messages"][0]["content"] == guidance
+        assert enabled.calls == ["/v1/contexts", "/v1/encode"]
+        return await invoke()
+
+    monkeypatch.setattr(operational, "execute", relay)
+    result = await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT, workload="api")
+    assert len(provider.posts) == 1 and "alice" in result.text
+    assert enabled.calls[-1].startswith("DELETE")
