@@ -79,6 +79,7 @@ END $$;
 CREATE TRIGGER tkg_source_owner BEFORE INSERT ON workspace_tkg_bindings
 FOR EACH ROW EXECUTE FUNCTION tkg_ensure_source_owner();
 ALTER TABLE workspace_tkg_bindings ADD COLUMN reconciled_active boolean,
+    ADD COLUMN credential_generation bytea,
     ADD COLUMN retired boolean NOT NULL DEFAULT false,
     ADD CONSTRAINT tkg_retired_disabled CHECK(NOT retired OR (NOT enabled AND NOT auto_ingest));
 CREATE TABLE workspace_tkg_backfill (

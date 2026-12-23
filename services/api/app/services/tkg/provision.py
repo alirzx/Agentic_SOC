@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -161,6 +162,9 @@ class Provisioner:
             )
         reader = await self.reader(tenant, kb, owner["id"])
         diagnostics = await self.diagnostics(tenant, kb, owner["id"])
+        # A rotated PAT may span multiple refresh pages. Fence readiness
+        # on the exact pair validated above, including after a worker crash.
+        generation = hashlib.sha256(f"{reader}\n{diagnostics}".encode("ascii")).digest()
         # One bounded connector page per reconciliation. Existing legacy source IDs are retained.
         connectors = await conn.fetch(
             """SELECT c.id FROM connectors c
@@ -207,9 +211,11 @@ class Provisioner:
             (b.enabled AND COALESCE(c.is_enabled,false)) AS active FROM workspace_tkg_bindings b
             LEFT JOIN connectors c ON (c.tenant_id,c.id)=(b.tenant_id,b.connector_id)
             WHERE b.tenant_id=$1 AND b.kb_id=$2 AND b.connector_id IS NOT NULL
-            ORDER BY (b.reconciled_active IS DISTINCT FROM (b.enabled AND COALESCE(c.is_enabled,false))) DESC,b.updated_at,b.id LIMIT 8""",
+            ORDER BY (b.reconciled_active IS DISTINCT FROM (b.enabled AND COALESCE(c.is_enabled,false))) DESC,
+                     (b.credential_generation IS DISTINCT FROM $3::bytea) DESC,b.updated_at,b.id LIMIT 8""",
             tenant,
             kb,
+            generation,
         )
         for binding in managed:
             response = await self.request(
@@ -228,13 +234,18 @@ class Provisioner:
             if binding["active"]:
                 publish(self.secret("ingest", tenant, binding["id"]), response["ingest_token"])
                 publish(self.secret("reader", tenant, binding["id"]), reader)
-            await conn.execute("UPDATE workspace_tkg_bindings SET reconciled_active=$2 WHERE id=$1", binding["id"], binding["active"])
+            await conn.execute(
+                "UPDATE workspace_tkg_bindings SET reconciled_active=$2,credential_generation=$3 WHERE id=$1",
+                binding["id"], binding["active"], generation,
+            )
         pending = len(connectors) > 1 or await conn.fetchval(
             """SELECT EXISTS(SELECT FROM workspace_tkg_bindings b
             LEFT JOIN connectors c ON (c.tenant_id,c.id)=(b.tenant_id,b.connector_id)
-            WHERE b.tenant_id=$1 AND b.connector_id IS NOT NULL AND b.reconciled_active IS DISTINCT FROM
-                (b.enabled AND COALESCE(c.is_enabled,false)))""",
+            WHERE b.tenant_id=$1 AND b.connector_id IS NOT NULL AND
+                (b.credential_generation IS DISTINCT FROM $2::bytea OR
+                 b.reconciled_active IS DISTINCT FROM (b.enabled AND COALESCE(c.is_enabled,false))))""",
             tenant,
+            generation,
         )
         await conn.execute("UPDATE workspace_tkg_kbs SET ready=$2 WHERE id=$1", owner["id"], not pending)
         return pending

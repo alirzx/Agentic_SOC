@@ -55,15 +55,19 @@ async def test_provision_restart_and_source_lifecycle(tmp_path, monkeypatch):
     key.write_text("test-only")
     owners, sources, active = {}, {}, {}
     failed = False
+    rotated = False
 
     def remote(req):
         nonlocal failed
         parts = req.url.path.split("/")
         if parts[-1] == "tokens":
             info = json.loads(req.content)
-            return httpx.Response(200, json={"token": info["scope"], "info": dict(info, expires_at="2030")})
+            return httpx.Response(200, json={"token": info["scope"] + ("-new" if rotated else ""), "info": dict(info, expires_at="2030")})
         if parts[-1] == "credential":
-            return httpx.Response(200, json={"kb_id": parts[-3], "scope": req.headers["authorization"].split()[1]})
+            token = req.headers["authorization"].split()[1]
+            if rotated and not token.endswith("-new"):
+                return httpx.Response(401)
+            return httpx.Response(200, json={"kb_id": parts[-3], "scope": token.removesuffix("-new")})
         if parts[-2] == "kbs":
             tenant = UUID(parts[-1])
             kb = owners.setdefault(tenant, uuid4())
@@ -120,6 +124,19 @@ async def test_provision_restart_and_source_lifecycle(tmp_path, monkeypatch):
         await conn.execute("DELETE FROM connectors WHERE id=$1", d)
         assert await run(a) == "ready"
         assert not active[d]
+        # Rotate both PATs across more bindings than fit in one refresh page.
+        extra = [uuid4() for _ in range(9)]
+        for connector in extra:
+            await conn.execute("INSERT INTO connectors(id,tenant_id) VALUES($1,$2)", connector, a)
+            assert await run(a) == "ready"
+        rotated = True
+        assert await run(a) == "pending"
+        assert not await conn.fetchval("SELECT ready FROM workspace_tkg_kbs WHERE tenant_id=$1", a)
+        assert await run(a) == "ready"
+        for connector in extra:
+            assert (tmp_path / "reader" / str(a) / str(sources[connector])).read_text() == "read-new"
+        for connector in [c, d, *extra]:
+            assert (tmp_path / "diagnostics" / str(a) / str(sources[connector])).read_text() == "receipt_status-new"
         await conn.execute("SET ROLE aisoc_tkg_provisioner")
         await conn.execute("SELECT set_config('app.current_tenant_id',$1,false)", str(b))
         assert await conn.fetchval("SELECT count(*) FROM workspace_tkg_kbs") == 1
