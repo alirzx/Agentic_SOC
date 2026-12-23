@@ -231,3 +231,21 @@ async def test_graph_rejects_oversized_and_untyped_upstream_responses(monkeypatc
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
             with pytest.raises(GraphError, match=code):
                 await GraphGateway(client).read(binding, Operation.KB)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["pending", "provisioning", "retry_scheduled", "failed", "conflict", "disabled", "ready"])
+async def test_workspace_owner_without_sources(monkeypatch, state):
+    monkeypatch.setenv("AISOC_TKG_GRAPH_ENABLED", "true")
+    monkeypatch.setenv("AISOC_TKG_GRAPH_WORKSPACE_KB_ENABLED", "true")
+    for tenant in (uuid4(), uuid4()):
+        db = AsyncMock()
+        user = SimpleNamespace(tenant_id=tenant, explicit_workspace=True, scopes=None, require_permission_db=AsyncMock())
+        owner = dict(state=state, ready=state == "ready", id=uuid4(), kb_id=uuid4(), instance="lab", tkg_tenant=str(tenant))
+        db.execute.return_value = Mock(mappings=Mock(return_value=Mock(first=Mock(return_value=owner))))
+        result = await graph_access(user, db, tenant)
+        assert db.execute.await_args.args[1] == {"tenant": tenant}
+        if state == "ready":
+            assert result.binding.kb_id == owner["kb_id"] and result.binding.source_id is None
+        else:
+            assert result.error.code == "provisioning_" + state and result.binding is None

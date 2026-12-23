@@ -78,7 +78,10 @@ async def test_delete_connector_dependencies_is_tenant_scoped() -> None:
 
     await _delete_connector_dependencies(db, tenant_id, connector_id)
 
-    assert db.execute.await_count == 4
+    assert db.execute.await_count == 2
+    assert {str(call.args[0]).split()[2] for call in db.execute.await_args_list} == {
+        "oauth_states", "splunk_rule_context",
+    }
     for call in db.execute.await_args_list:
         params = call.args[1]
         assert params == {"tenant_id": tenant_id, "connector_id": connector_id}

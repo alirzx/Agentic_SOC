@@ -34,7 +34,9 @@ CLAIM = """
 SELECT d.id AS delivery, d.alert_row_id, d.snapshot, d.payload, d.attempts, d.normalizer_deferrals, b.*
 FROM tkg_alert_deliveries d JOIN workspace_tkg_bindings b
  ON (d.binding_id,d.tenant_id)=(b.id,b.tenant_id)
-WHERE b.enabled AND d.state IN ('not_submitted','retry_scheduled','submitting')
+WHERE b.enabled AND EXISTS(SELECT 1 FROM tenants t WHERE t.id=b.tenant_id AND t.is_active)
+ AND (b.connector_id IS NULL OR EXISTS(SELECT 1 FROM connectors c WHERE c.tenant_id=b.tenant_id AND c.id=b.connector_id AND c.is_enabled))
+ AND d.state IN ('not_submitted','retry_scheduled','submitting')
  AND (b.normalizer_retry_after IS NULL OR b.normalizer_retry_after <= now())
  AND d.next_attempt <= now()
 ORDER BY d.next_attempt,d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
@@ -163,6 +165,8 @@ async def deliver(conn, http, settings=None, *, derived_lane=False):
     settings = settings or WorkerSettings()
     table = derived.TABLE if derived_lane else "tkg_alert_deliveries"
     active_binding = "b.enabled AND b.derived_knowledge" if derived_lane else "b.enabled"
+    active_binding += """ AND EXISTS(SELECT 1 FROM tenants t WHERE t.id=b.tenant_id AND t.is_active)
+      AND (b.connector_id IS NULL OR EXISTS(SELECT 1 FROM connectors c WHERE c.tenant_id=b.tenant_id AND c.id=b.connector_id AND c.is_enabled))"""
     async with conn.transaction():
         row = await conn.fetchrow(derived.CLAIM if derived_lane else CLAIM)
         if row is None:

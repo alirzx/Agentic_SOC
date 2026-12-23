@@ -31,6 +31,12 @@ type EvidenceSelection = { kind: 'facts' | 'derived' | 'violations'; id: string;
 type ProofResponse = { evidence?: GraphEvidence[]; proof?: { steps: GraphProofStep[] } | null; steps?: GraphProofStep[] | null };
 
 const states: Record<string, string> = {
+  provisioning_pending: 'Knowledge base provisioning is pending.',
+  provisioning_provisioning: 'Your workspace knowledge base is being provisioned.',
+  provisioning_retry_scheduled: 'Knowledge provisioning is temporarily unavailable. A retry is scheduled.',
+  provisioning_failed: 'Knowledge provisioning failed. Contact an administrator.',
+  provisioning_conflict: 'Knowledge base ownership requires administrator reconciliation.',
+  provisioning_disabled: 'Knowledge access is disabled for this workspace.',
   binding_not_configured: 'No knowledge base is configured for this workspace.',
   binding_disabled: 'The graph binding is disabled for this workspace.',
   binding_changed: 'The workspace graph binding changed. Loading its current graph.',
@@ -60,7 +66,8 @@ function accessLost(error: unknown) {
   if (!(error instanceof ApiError)) return false;
   const code = gatewayCode(error);
   return error.status === 401 || (error.status === 403 && code !== 'graph_proofs_disabled') ||
-    ['binding_changed', 'binding_not_configured', 'binding_ambiguous', 'binding_selection_invalid',
+    ['provisioning_pending', 'provisioning_provisioning', 'provisioning_retry_scheduled', 'provisioning_failed', 'provisioning_conflict', 'provisioning_disabled',
+      'binding_changed', 'binding_not_configured', 'binding_ambiguous', 'binding_selection_invalid',
       'binding_configuration_invalid', 'graph_configuration_invalid', 'reader_unavailable', 'reader_rejected',
       'upstream_scope_mismatch'].includes(code ?? '');
 }

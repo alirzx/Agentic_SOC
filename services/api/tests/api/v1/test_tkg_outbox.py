@@ -33,12 +33,17 @@ async def store(tmp_path, monkeypatch):
     await conn.execute(f"CREATE SCHEMA {schema}")
     try:
         await conn.execute(f"SET search_path TO {schema},public")
-        await conn.execute("""CREATE TABLE tenants(id uuid PRIMARY KEY);
-            CREATE TABLE connectors(id uuid PRIMARY KEY,tenant_id uuid REFERENCES tenants);
+        await conn.execute("""CREATE TABLE tenants(id uuid PRIMARY KEY,is_active boolean DEFAULT true);
+            CREATE TABLE connectors(id uuid PRIMARY KEY,tenant_id uuid REFERENCES tenants,is_enabled boolean DEFAULT true);
             CREATE TABLE alerts(id uuid PRIMARY KEY,tenant_id uuid REFERENCES tenants,
               connector_id uuid,connector_type text,llm_payload jsonb,source_event_ids jsonb,
-              raw_event jsonb,rule_id text,rule_name text,ocsf_class_uid int,status text,title text);""")
+              raw_event jsonb,rule_id text,rule_name text,ocsf_class_uid int,status text,title text,
+              canonical_alert_id uuid,case_id uuid,funnel_stage text,correlation_state text,
+              normalizer_version text,affected_hosts text[],affected_users text[],affected_ips text[],
+              occurrence_count int,disposition text);
+            CREATE TABLE correlation_observations(tenant_id uuid,observation_key text,alert_ids uuid[]);""")
         await conn.execute(MIGRATION.read_text())
+        await conn.execute("ALTER TABLE workspace_tkg_bindings ADD COLUMN retired boolean DEFAULT false")
         await conn.execute(MIGRATION.with_name("095_tkg_receipt_reconciliation.sql").read_text())
         # The alert-only fixture omits the independent derived lane from migration 098.
         await conn.execute("CREATE TABLE tkg_knowledge_deliveries(id uuid PRIMARY KEY)")
@@ -172,10 +177,11 @@ async def test_forward_projection_keeps_existing_and_backfilled_snapshots_on_ori
     role_aware = await insert(conn, demo, 'closed')
     await conn.execute('UPDATE workspace_tkg_bindings SET auto_ingest=false WHERE id=$1', demo.id)
     historical = await insert(conn, demo, 'closed')
+    await conn.execute(CORRELATION_SCOPE_MIGRATION.read_text())
     await backfill(conn, Namespace(workspace=demo.tenant_id, connector=demo.connector_id, after=None,
                                    batch=100, rate=100000, apply=True))
     items = await conn.fetch("SELECT alert_row_id,snapshot->>'producer_projection_version' AS version FROM tkg_alert_deliveries")
-    assert {row['alert_row_id']: row['version'] for row in items} == {old: None, historical: None, current: '2', role_aware: '3'}
+    assert {row['alert_row_id']: row['version'] for row in items} == {old: None, historical: '3', current: '2', role_aware: '3'}
     await conn.execute("UPDATE tkg_alert_deliveries SET snapshot=NULL WHERE alert_row_id=$1", role_aware)
     assert await conn.fetchval(
         "SELECT producer_projection_version FROM tkg_alert_deliveries WHERE alert_row_id=$1", role_aware,
@@ -203,6 +209,7 @@ async def test_durability_scope_replay_and_backfill(store):
     await conn.execute("UPDATE workspace_tkg_bindings SET auto_ingest=false WHERE id=$1", demo.id)
     old = await insert(conn, demo, "closed")
     args = Namespace(workspace=demo.tenant_id, connector=demo.connector_id, after=None, batch=100, rate=100000, apply=False)
+    await conn.execute(CORRELATION_SCOPE_MIGRATION.read_text())
     await backfill(conn, args)
     assert await conn.fetchval("SELECT count(*) FROM tkg_alert_deliveries") == 7
     args.apply = True
@@ -378,8 +385,8 @@ async def test_production_migration_chain_and_application_role():
                 async with conn.transaction():
                     await conn.execute("UPDATE workspace_tkg_bindings SET kb_id=$1 WHERE id=$2", uuid4(), binding)
             await conn.execute("SET LOCAL ROLE aisoc_app")
-            insert_sql = """INSERT INTO alerts(id,tenant_id,connector_id,connector_type,title,status,llm_payload)
-                VALUES ($1,$2,$3,'splunk','Fixture','closed',$4) ON CONFLICT (id) DO NOTHING"""
+            insert_sql = """INSERT INTO alerts(id,tenant_id,connector_id,connector_type,title,status,llm_payload,correlation_state)
+                VALUES ($1,$2,$3,'splunk','Fixture','closed',$4,'cased') ON CONFLICT (id) DO NOTHING"""
             body = json.dumps({"alert_id": "N-fixture", "event_time": "2026-11-01T10:00:00Z", "rule_name": "Fixture"})
             with pytest.raises(RuntimeError, match="rollback"):
                 async with conn.transaction():

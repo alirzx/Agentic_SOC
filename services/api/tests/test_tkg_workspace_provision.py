@@ -1,0 +1,87 @@
+import json
+from uuid import uuid4
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from app.services.tkg.provision import Conflict, Provisioner, publish, read_secret
+
+
+def test_atomic_credential_publication(tmp_path):
+    path = tmp_path / "reader" / str(uuid4()) / str(uuid4())
+    publish(path, "synthetic-reader-one")
+    assert read_secret(path) == "synthetic-reader-one"
+    publish(path, "synthetic-reader-two")
+    assert read_secret(path) == "synthetic-reader-two"
+    assert path.stat().st_mode & 0o007 == 0
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.asyncio
+async def test_provisioner_retries_remote_identity_and_publishes_one_reader(tmp_path):
+    workspace, tenant, kb = uuid4(), uuid4(), uuid4()
+    key = tmp_path / "admin"
+    key.write_text("synthetic-admin")
+    seen = []
+
+    def upstream(req):
+        path = req.url.path
+        seen.append((req.method, path))
+        if path.endswith(f"/soc/kbs/{tenant}"):
+            assert req.headers["authorization"] == "Bearer synthetic-admin"
+            return httpx.Response(200, json={"workspace_id": str(tenant), "kb_id": str(kb), "tenant_id": str(tenant)})
+        if path.endswith("/me/tokens"):
+            return httpx.Response(
+                200, json={"token": "synthetic-reader", "info": {"scope": "read", "expires_at": "2030", "kb_ids": [str(kb)]}}
+            )
+        if path.endswith(f"/kbs/{kb}/soc/credential"):
+            assert req.headers["authorization"] == "Bearer synthetic-reader"
+            return httpx.Response(200, json={"kb_id": str(kb), "scope": "read"})
+        raise AssertionError(path)
+
+    async with httpx.AsyncClient(base_url="https://fixture.invalid", transport=httpx.MockTransport(upstream)) as client:
+        p = Provisioner(client, workspace, key, tmp_path / "secrets")
+        for _ in range(2):
+            result = await p.request("PUT", f"/workspaces/{workspace}/soc/kbs/{tenant}", {"name": "same"})
+            assert result["kb_id"] == str(kb)
+            assert await p.reader(tenant, kb, kb) == "synthetic-reader"
+        assert seen.count(("POST", "/api/v1/me/tokens")) == 1
+
+
+@pytest.mark.asyncio
+async def test_conflicting_workspace_never_calls_remote(tmp_path):
+    conn = AsyncMock()
+    conn.fetch.return_value = [{"canonical": False}, {"canonical": False}]
+    worker = Provisioner(AsyncMock(), uuid4(), tmp_path / "admin", tmp_path)
+    with pytest.raises(Conflict):
+        await worker.reconcile(conn, uuid4(), "duplicate name")
+    worker.http.stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role,scope", [("reader", "read"), ("diagnostics", "receipt_status")])
+async def test_expired_pat_replaced_only_after_exact_scope_validation(tmp_path, role, scope):
+    tenant, kb = uuid4(), uuid4()
+    key = tmp_path / "admin"
+    key.write_text("test-only")
+    path = tmp_path / role / str(tenant) / str(kb)
+    publish(path, "expired")
+    wrong = True
+
+    def upstream(req):
+        if req.method == "POST":
+            assert json.loads(req.content)["scope"] == scope
+            return httpx.Response(200, json={"token": "replacement", "info": {"scope": scope, "kb_ids": [str(kb)], "expires_at": "2030"}})
+        if req.headers["authorization"] == "Bearer expired":
+            return httpx.Response(401)
+        return httpx.Response(200, json={"kb_id": str(uuid4() if wrong else kb), "scope": scope})
+
+    async with httpx.AsyncClient(base_url="https://fixture.invalid", transport=httpx.MockTransport(upstream)) as client:
+        p = Provisioner(client, uuid4(), key, tmp_path)
+        with pytest.raises(Conflict):
+            await p.credential(tenant, kb, kb, role, scope)
+        assert read_secret(path) == "expired"
+        wrong = False
+        assert await p.credential(tenant, kb, kb, role, scope) == "replacement"
+        assert read_secret(path) == "replacement"

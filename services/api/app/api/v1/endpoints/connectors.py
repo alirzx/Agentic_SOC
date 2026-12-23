@@ -1162,27 +1162,8 @@ async def update_connector_capabilities(
 
 async def _delete_connector_dependencies(db: DBSession, tenant_id: uuid.UUID, connector_id: uuid.UUID) -> None:
     """Remove connector-owned rows that block or delay a connector DELETE."""
-    await db.execute(
-        text("""
-            DELETE FROM tkg_alert_deliveries
-            WHERE tenant_id = :tenant_id
-              AND binding_id IN (
-                  SELECT id
-                  FROM workspace_tkg_bindings
-                  WHERE tenant_id = :tenant_id
-                    AND connector_id = :connector_id
-              )
-        """),
-        {"tenant_id": tenant_id, "connector_id": connector_id},
-    )
-    await db.execute(
-        text("""
-            DELETE FROM workspace_tkg_bindings
-            WHERE tenant_id = :tenant_id
-              AND connector_id = :connector_id
-        """),
-        {"tenant_id": tenant_id, "connector_id": connector_id},
-    )
+    # Migration 137 retires the connector's immutable source ownership in
+    # the DELETE transaction and preserves historical delivery and receipt rows.
     await db.execute(
         text("""
             DELETE FROM oauth_states

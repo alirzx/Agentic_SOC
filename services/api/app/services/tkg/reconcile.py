@@ -23,7 +23,7 @@ WITH due AS (
     SELECT d.id FROM tkg_alert_deliveries d JOIN workspace_tkg_bindings b
       ON (b.id,b.tenant_id)=(d.binding_id,d.tenant_id)
     WHERE d.state='pending_materialization' AND d.receipt_id IS NOT NULL
-      AND d.reconcile_after <= now() AND b.enabled AND d.id <> ALL($3::uuid[])
+      AND d.reconcile_after <= now() AND (b.enabled OR b.retired) AND d.id <> ALL($3::uuid[])
     ORDER BY d.reconcile_after,d.id
     LIMIT $1 FOR UPDATE OF d SKIP LOCKED
 )
@@ -65,8 +65,8 @@ async def fetch_status(pool, http, row, settings, *, derived_lane=False):
     table = derived.TABLE if derived_lane else "tkg_alert_deliveries"
     async with pool.acquire() as conn:
         binding_row = await conn.fetchrow(
-            """SELECT id,tenant_id,instance,kb_id,source_id,tkg_tenant,source_system,source_instance,connector_id,enabled
-               FROM workspace_tkg_bindings WHERE tenant_id=$1 AND id=$2 AND enabled""",
+            """SELECT id,tenant_id,instance,kb_id,source_id,tkg_tenant,source_system,source_instance,connector_id,(enabled OR retired) AS enabled
+               FROM workspace_tkg_bindings WHERE tenant_id=$1 AND id=$2 AND (enabled OR retired)""",
             row["tenant_id"], row["binding_id"],
         )
     if binding_row is None:
@@ -105,7 +105,7 @@ async def fetch_status(pool, http, row, settings, *, derived_lane=False):
                 WHERE id=$1 AND state='pending_materialization' AND reconcile_fence=$8
                   AND EXISTS (SELECT 1 FROM workspace_tkg_bindings b
                     WHERE b.id={table}.binding_id AND b.tenant_id={table}.tenant_id
-                      AND b.enabled)""",
+                      AND (b.enabled OR b.retired))""",
             row["id"], state, status, processing, code, failures, delay, row["reconcile_fence"],
         )
     logger.log(
