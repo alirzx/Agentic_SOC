@@ -2,6 +2,8 @@
 
 This workflow targets the existing `aisoc-demo` Compose project and preserves its PostgreSQL, Redis, Kafka and ZooKeeper containers, named volumes, and independently deployed `soorin-privacy-v2` production Gateway.
 
+For A05.1 and A05.2 use the [three-repository release manifest](A05-release.md) first. The RC route list and rollout below describe the previous candidate.
+
 ## A05-RC selective candidate
 
 This section takes precedence over the broad build and Web rebuild examples below for this candidate. Only source and local mocked behavior have been qualified. No production credentials, registry digest, deployment or provider acceptance are implied. Use the [engineering checkpoint](../engineering/hermes-integration-v1/A04-operations.md#a05-rc-checkpoint) and the two feature checkouts. Confirm both full SHAs against the release record and both remotes. Preserve existing private configuration and inventory running image IDs, including enabled TKG workers and any previous engine.
@@ -26,7 +28,7 @@ bash scripts/server55_soc_build.sh config
 bash scripts/server55_soc_build.sh build-candidate
 ```
 
-The helper uses project aisoc-demo and its existing SOC_COMPOSE_ENV and SOC_RUNTIME_OVERRIDE paths. The private override remains last after the demo, privacy network and CA, TKG network and optional CA, and hermes-production overlays. Never add hermes-runtime or hermes-evaluation to this stack. The candidate command checks the project, networks and mounts, enforces revision tags and inactive routes, probes Debian, snapshots running images, then builds Agents and API serially. Verify the two new local IDs. Sync and Reconcile reference the exact API image. AISOC_TAG also affects unrelated definitions, so never issue a blanket Compose up or pull. No DLP, TKG application, Web, data store or broker rebuild is required for this patch.
+The helper uses project aisoc-demo and its existing SOC_COMPOSE_ENV and SOC_RUNTIME_OVERRIDE paths. The private override remains last after the demo, privacy network and CA, TKG network and optional CA, and hermes-production overlays. Never add hermes-runtime or hermes-evaluation to this stack. The candidate command checks the project, networks and mounts, enforces revision tags and inactive routes, probes Debian, snapshots running images, then builds Agents, API and Web serially. Verify the three new local IDs. Sync and Reconcile reference the exact API image. AISOC_TAG also affects unrelated definitions, so never issue a blanket Compose up or pull. The coordinated release also needs the separate TKG app build.
 
 ### Rendered network and configuration policy
 

@@ -1,5 +1,7 @@
 # A04 operations and release controls
 
+Current candidate scope is in [A05 workloads](A05-workloads.md) and the [release manifest](../../deployment/A05-release.md). Earlier checkpoints below are historical.
+
 See [qualification results](A04.md) for run IDs and gate scope. This is a local test procedure. No production changes were made.
 
 ## Host inference

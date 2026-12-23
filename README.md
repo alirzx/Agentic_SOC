@@ -137,9 +137,9 @@ flowchart LR
   Budget --> Provider --> Decode[DLP decode] --> Result[Local validated output]
 ```
 
-### Unified execution runtime (A05-RC)
+### Unified execution runtime (A05.1 and A05.2)
 
-Native remains the default. The [Server 55 candidate](docs/deployment/SERVER55_SOC_BUILD.md#a05-rc-selective-candidate) adds separately authorized Hermes routes for selected workspaces. Live acceptance is pending.
+Native remains the default. The [Server 55 candidate](docs/deployment/A05-release.md) adds separately authorized Hermes routes for selected workspaces. Live acceptance is pending.
 
 ```mermaid
 flowchart LR
