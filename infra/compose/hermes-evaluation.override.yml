@@ -1,0 +1,41 @@
+# Opt-in overlay for the repository root compose file. No operational routing.
+services:
+  agents:
+    networks:
+      - engine_eval
+    environment:
+      SOC_ENGINE_URL: http://agent-engine:8097
+      SOC_ENGINE_KEY_FILE: /run/secrets/engine_key
+    secrets:
+      - engine_key
+  agent-engine:
+    image: soc-hermes-engine:0.1.0
+    pull_policy: never
+    profiles: [hermes-eval]
+    user: "10001:10001"
+    networks: [engine_eval]
+    environment:
+      SOC_ENGINE_BIND: 0.0.0.0
+      SOC_ENGINE_KEY_FILE: /run/secrets/engine_key
+      CUDA_VISIBLE_DEVICES: ""
+    secrets: [engine_key]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 1.0
+    mem_limit: 1g
+    pids_limit: 64
+    init: true
+    healthcheck:
+      test: ["CMD", "/opt/hermes/.venv/bin/python", "-B", "-m", "soc_engine.ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+networks:
+  engine_eval:
+    internal: true
+secrets:
+  engine_key:
+    file: ${SOC_ENGINE_KEY_FILE:?supply an independent fixture key file}

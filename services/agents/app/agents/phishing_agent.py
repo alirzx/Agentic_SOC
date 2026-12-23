@@ -186,7 +186,7 @@ async def run_phishing(
     bundle_lines = bundle.prompt_context_lines() if bundle is not None else []
     prompt_context = base_context + (("\n" + "\n".join(bundle_lines)) if bundle_lines else "")
 
-    llm = make_chat_model("investigation", temperature=0.0, max_tokens=768)
+    llm = make_chat_model("investigation", workload="phishing", temperature=0.0, max_tokens=768)
 
     t0 = time.monotonic()
     try:
@@ -199,7 +199,7 @@ async def run_phishing(
         )
         result = _parse_response(response.content)
     except Exception as exc:
-        logger.error("Phishing agent LLM call failed", error=str(exc))
+        logger.error("Phishing agent LLM call failed", error_type=type(exc).__name__)
         state.add_finding(f"Phishing analysis LLM error: {exc}")
         return state
 

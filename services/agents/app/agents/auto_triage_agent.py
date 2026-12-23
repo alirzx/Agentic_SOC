@@ -255,7 +255,7 @@ async def run_auto_triage(state: InvestigationState) -> InvestigationState:
     composed_context = compose_auto_triage_context(state, nonce=nonce)
     alert_context = composed_context.text
 
-    llm = make_chat_model("triage", temperature=0.0, max_tokens=512)
+    llm = make_chat_model("triage", workload="auto", temperature=0.0, max_tokens=512)
 
     t0 = time.monotonic()
     try:

@@ -20,7 +20,7 @@ class Binding:
     tenant_id: UUID
     instance: str
     kb_id: UUID
-    source_id: UUID
+    source_id: UUID | None
     tkg_tenant: str
     source_system: str
     source_instance: str

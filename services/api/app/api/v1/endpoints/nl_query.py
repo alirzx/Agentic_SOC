@@ -246,7 +246,7 @@ async def _enhance_via_api_privacy(nl: NLQuery, *, api_key: str, tenant_id: str,
         async with httpx.AsyncClient(timeout=30) as provider:
             response = await safe_chat_post(
                 provider, url, headers={"Authorization": f"Bearer {api_key}"},
-                body=body, tenant_id=tenant_id,
+                body=body, workload="api_nl", tenant_id=tenant_id,
             )
             response.raise_for_status()
             parsed = json.loads(response.json()["choices"][0]["message"]["content"])

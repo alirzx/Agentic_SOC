@@ -217,14 +217,9 @@ def binding(tmp_path, monkeypatch):
     return b
 
 
-@pytest.mark.asyncio
-async def test_historical_loop_and_dlp(binding, privacy_enabled, monkeypatch):
-    b = binding
+def historical_peer(b, events, private):
     root, peer, fact = map(str, (uid(7), uid(8), uid(9)))
     semantic_doc, semantic_chunk = map(str, (uid(30), uid(31)))
-    private = "endpoint01.corp.synthetic.test"
-    events = []
-
     def serve(req):
         assert req.headers["Authorization"] == "Bearer fixture-pat"
         path = req.url.path
@@ -257,7 +252,9 @@ async def test_historical_loop_and_dlp(binding, privacy_enabled, monkeypatch):
                 tenant_id="blue",
                 retrieval_status="partial",
                 requested_entity=root,
-                facts=[dict(id=fact, subject=private, other_type="Host", other_name=private)],
+                facts=[dict(id=fact, subject=private, other_type="Host", other_name=private,
+                            valid_from="2025-01-02T03:04:05+00:00", recorded_at="2025-01-03T03:04:05+00:00")],
+                evidence_references=[dict(fact_id=fact, document_id=str(uid(21)), chunk_id=str(uid(22)))],
                 limitations=["fixture"],
             )
         elif path.endswith("/search"):
@@ -296,6 +293,19 @@ async def test_historical_loop_and_dlp(binding, privacy_enabled, monkeypatch):
                 )
             doc = {"jsonrpc": "2.0", "id": body["id"], "result": result}
         return httpx.Response(200, json=doc)
+
+    return serve
+
+
+@pytest.mark.asyncio
+async def test_historical_loop_and_dlp(binding, privacy_enabled, monkeypatch):
+    b = binding
+    root, peer, fact = map(str, (uid(7), uid(8), uid(9)))
+    semantic_doc, semantic_chunk = map(str, (uid(30), uid(31)))
+    private = "endpoint01.corp.synthetic.test"
+    events = []
+
+    serve = historical_peer(b, events, private)
 
     class Planner:
         model = "gpt-4o-mini"

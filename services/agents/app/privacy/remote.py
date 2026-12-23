@@ -552,7 +552,7 @@ class RemotePrivacyBackend:
                         status_code=status,
                         attempts=attempt,
                     )
-                    raise RemotePrivacyError(category, status_code=status) from exc
+                    raise RemotePrivacyError(category, status_code=status) from None
                 await asyncio.sleep(0.05 * attempt)
         raise RemotePrivacyError("gateway_client_error") from last
 

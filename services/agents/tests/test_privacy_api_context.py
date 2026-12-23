@@ -148,7 +148,8 @@ async def test_copilot_conversations_are_tenant_owned(privacy_api, monkeypatch) 
     tenant_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
     copilot._CONVERSATIONS.clear()
 
-    async def reply(_conversation, _message, _tenant_id=None):
+    async def reply(_conversation, _message, _tenant_id=None, *, context=None):
+        assert context is None and _tenant_id == TENANT
         return "synthetic isolated reply"
 
     monkeypatch.setattr(copilot, "_get_openai_reply", reply)

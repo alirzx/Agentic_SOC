@@ -38,6 +38,7 @@ class GraphSettings(BaseSettings):
 
     enabled: bool = False
     proofs_enabled: bool = False
+    workspace_kb_enabled: bool = False
     bindings: dict[UUID, UUID] = Field(default_factory=dict)
     refresh_seconds: int = Field(default=20, ge=10, le=120)
 
@@ -128,6 +129,30 @@ async def graph_access(
         access.error = GraphError(403, "graph_disabled")
         return access
     selected = settings.bindings.get(user.tenant_id)
+    if settings.workspace_kb_enabled:
+        ownership = (await db.execute(text("""SELECT k.*,p.state FROM workspace_tkg_provisioning p
+            LEFT JOIN workspace_tkg_kbs k ON k.tenant_id=p.tenant_id AND k.canonical
+            WHERE p.tenant_id=:tenant"""), {"tenant": user.tenant_id})).mappings().first()
+        if not ownership:
+            access.error = GraphError(503, "provisioning_pending")
+            return access
+        if ownership["state"] in {"conflict", "disabled"}:
+            access.error = GraphError(409 if ownership["state"] == "conflict" else 403,
+                                      "provisioning_" + ownership["state"])
+            return access
+        if not ownership["ready"] or not ownership["id"]:
+            state = ownership["state"] if ownership["state"] != "ready" else "failed"
+            access.error = GraphError(503, "provisioning_" + state)
+            return access
+        if selected is None:
+            access.binding = Binding(id=ownership["id"], tenant_id=user.tenant_id,
+                instance=ownership["instance"], kb_id=ownership["kb_id"], source_id=None,
+                tkg_tenant=ownership["tkg_tenant"], source_system="soc", source_instance=str(user.tenant_id),
+                connector_id=None)
+            if expected_binding is not None and expected_binding != binding_generation(access.binding):
+                access.error = GraphError(409, "binding_changed")
+            return access
+
     rows = (
         await db.execute(
             text("""SELECT id, tenant_id, instance, kb_id, source_id, tkg_tenant,

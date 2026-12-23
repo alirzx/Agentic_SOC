@@ -162,7 +162,7 @@ async def _generate_queries(hypothesis: str, mitre: str | None, tenant_id: str) 
                     "temperature": 0.2,
                     "response_format": {"type": "json_object"},
                 },
-                tenant_id=tenant_id,
+                workload="api_hunt", tenant_id=tenant_id,
             )
         resp.raise_for_status()
         return json.loads(resp.json()["choices"][0]["message"]["content"])

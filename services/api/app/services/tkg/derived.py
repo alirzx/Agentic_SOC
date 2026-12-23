@@ -15,7 +15,10 @@ CLAIM = """
 SELECT d.id AS delivery,d.record_kind,d.record_id,d.part,d.snapshot,d.payload,d.attempts,d.normalizer_deferrals,b.*
 FROM tkg_knowledge_deliveries d JOIN workspace_tkg_bindings b
  ON (d.tenant_id,d.binding_id)=(b.tenant_id,b.id)
-WHERE b.enabled AND b.derived_knowledge AND d.state IN ('not_submitted','retry_scheduled','submitting')
+WHERE b.enabled AND b.derived_knowledge
+ AND EXISTS(SELECT 1 FROM tenants t WHERE t.id=b.tenant_id AND t.is_active)
+ AND (b.connector_id IS NULL OR EXISTS(SELECT 1 FROM connectors c WHERE c.tenant_id=b.tenant_id AND c.id=b.connector_id AND c.is_enabled))
+ AND d.state IN ('not_submitted','retry_scheduled','submitting')
  AND (b.normalizer_retry_after IS NULL OR b.normalizer_retry_after <= now())
  AND d.next_attempt <= now()
  AND NOT EXISTS (

@@ -399,7 +399,7 @@ async def _call_llm(system: str, user: str, _model: str) -> tuple[str, int]:
         logger.warning("contextual.llm.import_failed", error_category=type(exc).__name__)
         return _fallback_response(system, user), 0
 
-    llm = make_chat_model("copilot", temperature=0.2)
+    llm = make_chat_model("copilot", workload="contextual", temperature=0.2)
     response = await safe_ainvoke(llm, [SystemMessage(content=system), HumanMessage(content=user)])
     text = response.content if isinstance(response.content, str) else str(response.content)
     tokens = 0
@@ -562,8 +562,8 @@ async def run_action_stream(req: ContextualActionRequest, request: Request) -> S
             async with async_privacy_context(canonical_tenant or ""):
                 async for chunk in _stream_llm(system, user, model):
                     yield (json.dumps({"delta": chunk}) + "\n").encode()
-        except Exception:  # noqa: BLE001
-            logger.exception("contextual.stream.error")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("contextual.stream.error", error_category=type(exc).__name__)
             text = _fallback_response(system, user)
             for i in range(0, len(text), 8):
                 yield (json.dumps({"delta": text[i : i + 8]}) + "\n").encode()

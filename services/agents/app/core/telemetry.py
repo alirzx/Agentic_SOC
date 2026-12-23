@@ -96,14 +96,50 @@ def setup_telemetry() -> TracerProvider:
     return provider
 
 
+def _span_details(scope):
+    # FastAPI resolves included routers lazily. Never use a raw request path as a span name.
+    return scope.get("method") or scope["type"], {}
+
+
+class _ResolvedRoute:
+    """Attach the template after routing, before the ASGI instrumentor closes the span."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in {"http", "websocket"}:
+            return await self.app(scope, receive, send)
+        span = trace.get_current_span()
+
+        async def send_with_route(message):
+            if message["type"] in {"http.response.start", "websocket.accept"} and span.is_recording():
+                path = getattr(scope.get("route"), "path", None)
+                if path:
+                    span.set_attribute("http.route", path)
+                    span.update_name(f"{_span_details(scope)[0]} {path}")
+            await send(message)
+
+        return await self.app(scope, receive, send_with_route)
+
+
 def instrument_app(app) -> None:  # noqa: ANN001
     """Attach auto-instrumentation to a FastAPI app."""
-    setup_telemetry()
+    provider = setup_telemetry()
 
     try:
-        from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor  # type: ignore
+        from opentelemetry.instrumentation.asgi import OpenTelemetryMiddleware
+        from opentelemetry.util.http import get_excluded_urls
 
-        FastAPIInstrumentor.instrument_app(app)
+        # The pinned FastAPI instrumentor reads .path on lazy routers before dispatch.
+        if not any(m.cls is OpenTelemetryMiddleware for m in app.user_middleware):
+            app.add_middleware(_ResolvedRoute)
+            app.add_middleware(
+                OpenTelemetryMiddleware,
+                tracer_provider=provider,
+                excluded_urls=get_excluded_urls("FASTAPI"),
+                default_span_details=_span_details,
+            )
     except ImportError:
         pass  # optional dependency not installed; skip FastAPI auto-instrumentation
 

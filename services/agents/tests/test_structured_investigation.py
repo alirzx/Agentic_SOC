@@ -201,3 +201,17 @@ def test_mitre_format_validation() -> None:
 def test_parse_json_response_markdown() -> None:
     payload = parse_json_response("```json\n{\"a\": 1}\n```")
     assert payload["a"] == 1
+
+
+@pytest.mark.asyncio
+async def test_last_model_call_cannot_overrun_budget_for_repair(monkeypatch) -> None:
+    monkeypatch.setenv("AGENTIC_MAX_LLM_CALLS", "1")
+    invoke = AsyncMock(return_value=MagicMock(content="invalid"))
+    monkeypatch.setattr("app.runtime.llm_agents.structured_step.safe_ainvoke", invoke)
+    meta = InvestigationExecutionMeta()
+    with pytest.raises(InvestigationStructuredOutputError, match="limit reached before repair"):
+        await invoke_investigation_step(
+            MagicMock(), nonce="fixture", user_content="test", attempt_index=1, exec_meta=meta
+        )
+    assert invoke.await_count == meta.llm_calls == 1
+    assert meta.fallback and not meta.repair_attempted

@@ -5,9 +5,12 @@ Wraps, does not replace, ``app.tools.registry.ToolRegistry`` used by the LLM too
 
 from __future__ import annotations
 
+import asyncio
+import math
 from abc import ABC, abstractmethod
 from typing import Any, Generic, TypeVar
 
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, Field
 
 from .contracts import ToolRiskLevel
@@ -109,6 +112,14 @@ class CallableSOCTool(SOCTool[dict[str, Any], Any]):
         self.input_schema = input_schema or {"type": "object"}
         self.output_schema = output_schema or {"type": "object"}
         self.permission = permission
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("invalid tool deadline")
+        Draft202012Validator.check_schema(self.input_schema)
+        self._input = Draft202012Validator(self.input_schema)
+        self._output = None
+        if output_schema is not None:
+            Draft202012Validator.check_schema(output_schema)
+            self._output = Draft202012Validator(output_schema)
         self.timeout_seconds = timeout_seconds
         self.audit_required = audit_required
 
@@ -122,9 +133,17 @@ class CallableSOCTool(SOCTool[dict[str, Any], Any]):
         }
 
     async def execute(self, input: dict[str, Any], context: ToolContext) -> Any:
-        result = self._fn(**(input or {}))
-        if hasattr(result, "__await__"):
-            return await result
+        if not isinstance(input, dict) or not self._input.is_valid(input):
+            raise ValueError("invalid tool input")
+        async with asyncio.timeout(self.timeout_seconds) as deadline:
+            result = self._fn(**input)
+            if hasattr(result, "__await__"):
+                result = await result
+        # A callback can suppress cancellation. Never publish a late result.
+        if deadline.expired() or asyncio.get_running_loop().time() >= deadline.when():
+            raise TimeoutError("tool deadline exceeded")
+        if self._output is not None and not self._output.is_valid(result):
+            raise ValueError("invalid tool output")
         return result
 
 
@@ -158,6 +177,8 @@ class SocToolRegistry:
         self._permission = permission or ToolPermissionEngine()
 
     def register(self, tool: SOCTool[Any, Any]) -> None:
+        if tool.name in self._tools:
+            raise ValueError("duplicate tool registration")
         self._tools[tool.name] = tool
 
     def get(self, name: str) -> SOCTool[Any, Any]:

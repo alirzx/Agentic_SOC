@@ -134,7 +134,7 @@ async def _synthesise(question: str, chunks: list[KBChunk], tenant_id: str) -> s
                     ],
                     "temperature": 0.2,
                 },
-                tenant_id=tenant_id,
+                workload="api_knowledge", tenant_id=tenant_id,
             )
         resp.raise_for_status()
         return resp.json()["choices"][0]["message"]["content"].strip()

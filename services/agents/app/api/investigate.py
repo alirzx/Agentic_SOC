@@ -188,11 +188,13 @@ async def _run_and_store(run_id: str, case_id: str, req: InvestigateRequest) -> 
 
             elif event.get("type") == "done":
                 state_data = event.get("state", {})
-                final_status = str(state_data.get("status") or "completed")
+                final_status = str(state_data.get("status") or "failed")
                 if final_status not in {"completed", "failed", "cancelled"}:
-                    final_status = "completed"
+                    final_status = "failed"
                 state_error = state_data.get("error")
-                err_msg = _safe_error_message(state_error) if final_status == "failed" else None
+                if final_status == "completed" and state_error:
+                    final_status = "failed"
+                err_msg = (_safe_error_message(state_error) or "incomplete_analysis") if final_status == "failed" else None
                 await run_store.update_run(
                     run_id,
                     {

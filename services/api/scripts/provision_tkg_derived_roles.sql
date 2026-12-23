@@ -30,6 +30,13 @@ BEGIN
     END LOOP;
 
     EXECUTE format($sql$GRANT USAGE ON SCHEMA public TO %1$I, %2$I$sql$, sync_role, reconcile_role);
+    IF to_regclass('workspace_tkg_connector_owners') IS NOT NULL THEN
+        EXECUTE format('GRANT SELECT(id,is_active) ON tenants TO %I', sync_role);
+        EXECUTE format('GRANT SELECT(id,tenant_id,is_enabled) ON connectors TO %I', sync_role);
+        DROP POLICY IF EXISTS tkg_sync_connectors ON connectors;
+        EXECUTE format('CREATE POLICY tkg_sync_connectors ON connectors FOR SELECT TO %I USING (is_enabled)',sync_role);
+        EXECUTE format('GRANT SELECT(retired) ON workspace_tkg_bindings TO %I', reconcile_role);
+    END IF;
     EXECUTE format($sql$GRANT SELECT ON workspace_tkg_bindings TO %1$I$sql$, sync_role, reconcile_role);
     EXECUTE format($sql$GRANT SELECT (id,tenant_id,instance,kb_id,source_id,tkg_tenant,source_system,source_instance,connector_id,enabled)
     ON workspace_tkg_bindings TO %2$I$sql$, sync_role, reconcile_role);
@@ -52,6 +59,9 @@ BEGIN
         DROP POLICY IF EXISTS tkg_sync_normalizer_backoff ON workspace_tkg_bindings;
         EXECUTE format($sql$CREATE POLICY tkg_sync_normalizer_backoff
             ON workspace_tkg_bindings FOR UPDATE TO %I USING (enabled) WITH CHECK (enabled)$sql$, sync_role);
+    END IF;
+    IF to_regclass('workspace_tkg_connector_owners') IS NOT NULL THEN
+        EXECUTE format('ALTER POLICY tkg_reconcile_bindings ON workspace_tkg_bindings USING (enabled OR retired)');
     END IF;
     DROP POLICY IF EXISTS tkg_sync_deliveries ON tkg_alert_deliveries;
     EXECUTE format($sql$CREATE POLICY tkg_sync_deliveries ON tkg_alert_deliveries TO %1$I USING (true) WITH CHECK (true)$sql$, sync_role, reconcile_role);

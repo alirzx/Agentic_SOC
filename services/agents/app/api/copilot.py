@@ -188,8 +188,17 @@ async def _get_openai_reply(
     tenant_id: str | None = None,
     context: dict[str, Any] | None = None,
 ) -> str:
+    from app.runtime.engine.dispatch import ExecutionError, current
+
+    from app.privacy.context import production_environment, privacy_required
+
+    strict = production_environment() or privacy_required()
     api_key = os.getenv("OPENAI_API_KEY", "")
+    if not api_key and current.get() is not None:
+        raise ExecutionError("disabled")
     if not api_key:
+        if strict:
+            raise HTTPException(status_code=503, detail="Copilot unavailable") from None
         return _synthetic_reply(user_message)
 
     try:
@@ -218,15 +227,24 @@ async def _get_openai_reply(
 
         async with async_privacy_context(canonical_tenant):
             body = await safe_chat_completions_request(
+                workload="copilot",
                 api_key=api_key,
                 model=resolve_model_alias("copilot"),
                 messages=messages,
                 url=chat_completions_url(),
                 max_tokens=max_tokens,
             )
-        return body["choices"][0]["message"]["content"]
+        choice = body["choices"][0]
+        reply = choice["message"]["content"]
+        if not isinstance(reply, str) or not reply.strip() or choice.get("finish_reason") not in (None, "stop"):
+            raise ValueError("incomplete reply")
+        return reply
     except Exception as exc:
         logger.warning("copilot.openai_error", error_category=type(exc).__name__)
+        if current.get() is not None:
+            raise
+        if strict:
+            raise HTTPException(status_code=503, detail="Copilot unavailable") from None
         return _synthetic_reply(user_message)
 
 

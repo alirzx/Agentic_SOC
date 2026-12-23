@@ -617,6 +617,7 @@ async def _llm_summary(
         ]
 
         payload = await safe_chat_completions_request(
+            workload="summary",
             api_key=llm_config.api_key,
             model=model,
             messages=messages,

@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import copy
+import os
+import json
 import uuid
 
 import httpx
 import pytest
-
 from app.services import privacy_llm as privacy
 
-
+_ENGINE_CLIENT = httpx.AsyncClient
 TENANT = "11111111-1111-1111-1111-111111111111"
 OTHER = "22222222-2222-2222-2222-222222222222"
 ALIAS = "USER_" + "A" * 18
@@ -252,3 +253,77 @@ async def test_gateway_rejects_unexpected_success_status(enabled):
     with pytest.raises(privacy.PrivacyEgressError, match="gateway_request_failed"):
         await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT)
     assert provider.posts == []
+
+
+@pytest.mark.asyncio
+async def test_runtime_protected_api(enabled, monkeypatch):
+    from app._vendor.engine.dispatch import evaluation
+    from app._vendor.engine.v2 import Identity, Result, Usage
+
+    monkeypatch.setenv("AISOC_ENV", "test")
+    attempts = []
+
+    async def infer(req):
+        attempts.append(req)
+        assert req.messages[-1].content == "Protected " + ALIAS
+        assert "alice" not in req.model_dump_json()
+        return Result(**{k: getattr(req, k) for k in Identity.model_fields},
+                      state="completed", text=ALIAS, usage=Usage(attempts=1, tool_calls=0, auxiliary_calls=0))
+
+    provider = ProviderStub()
+    async with evaluation(TENANT, TENANT, native=infer) as run:
+        result = await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT, workload="api")
+        assert "alice" in result.json()["choices"][0]["message"]["content"]
+        assert run.events[-1].usage.input_tokens is None
+        enabled.failure = "/v1/encode"
+        with pytest.raises(privacy.PrivacyEgressError):
+            await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT, workload="api")
+    assert len(attempts) == 1 and not provider.posts
+    assert enabled.calls[-1] == "DELETE /v1/contexts/ctx_synthetic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif("SOC_ENGINE_KEY_FILE" not in os.environ, reason="loopback not provisioned")
+async def test_runtime_api_loopback(enabled, monkeypatch):
+    from app._vendor.engine.dispatch import evaluation
+
+    monkeypatch.setenv("AISOC_ENV", "test")
+    monkeypatch.setenv("AISOC_RUNTIME_HERMES_ENABLED", "true")
+    monkeypatch.setenv("AISOC_RUNTIME_BACKEND", "hermes")
+    monkeypatch.setenv("AISOC_RUNTIME_KEY_FILE", os.environ["SOC_ENGINE_KEY_FILE"])
+    provider = ProviderStub()
+    with monkeypatch.context() as network:
+        network.setattr(httpx, "AsyncClient", _ENGINE_CLIENT)
+        async with evaluation(TENANT, TENANT) as run:
+            network.undo()  # Keep the privacy service stubbed for the whole call.
+            result = await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT, workload="api")
+            assert "alice" in result.json()["choices"][0]["message"]["content"]
+            assert run.events[-1].usage.output_tokens == 2
+            assert run.events[-1].state == "completed" and not provider.posts
+    assert enabled.calls[-1] == "DELETE /v1/contexts/ctx_synthetic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workload", ["api","api_hunt","api_phishing","api_translation","api_detection","api_nl","api_detection_loop","api_knowledge"])
+async def test_operational_route_after_projection(enabled, monkeypatch, tmp_path, workload):
+    from app._vendor.engine import operational
+
+    monkeypatch.setenv("AISOC_LLM_PRIVACY_REQUIRED", "1")
+    monkeypatch.setenv("AISOC_RUNTIME_OPERATIONAL", "true")
+    monkeypatch.setenv("AISOC_RUNTIME_ROUTES", json.dumps({workload:"hermes"}))
+    monkeypatch.setenv("AISOC_RUNTIME_WORKSPACES", f'["{TENANT}"]')
+    monkeypatch.setenv("AISOC_RUNTIME_KEY_FILE", str(tmp_path / "engine"))
+    monkeypatch.setenv("AISOC_RUNTIME_HERMES_ENABLED", "true")
+    provider = ProviderStub()
+
+    async def relay(config, profile, body, guidance, invoke):
+        assert not provider.posts
+        assert profile == workload and ALIAS in str(body) and "alice" not in str(body)
+        assert body["messages"][0]["content"] == guidance
+        assert enabled.calls == ["/v1/contexts", "/v1/encode"]
+        return await invoke()
+
+    monkeypatch.setattr(operational, "execute", relay)
+    result = await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT, workload=workload)
+    assert len(provider.posts) == 1 and "alice" in result.text
+    assert enabled.calls[-1].startswith("DELETE")

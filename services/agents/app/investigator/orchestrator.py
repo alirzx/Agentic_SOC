@@ -116,10 +116,22 @@ def _safe_node(fn, stage, timeout_field):
             await _publish_stage(state_dict, stage)
             await _activity(state_dict, stage, "stage_started")
             try:
-                async with asyncio.timeout(getattr(investigation_settings(), timeout_field)):
-                    result = await fn(state_dict)
-                span.set_attribute("agent.status", result.get("status", "unknown"))
-                await _activity(state_dict, stage, "stage_failed" if result.get("status") == "failed" else "stage_completed")
+                from app.runtime.engine.operational import workflow_id, workflow_uncertainty
+                marker = workflow_uncertainty.set(workflow_uncertainty.get() if workflow_uncertainty.get() is not None else {})
+                token = workflow_id.set(uuid.UUID(str(state_dict["run_id"])) if state_dict.get("run_id") else None)
+                try:
+                    async with asyncio.timeout(getattr(investigation_settings(), timeout_field)):
+                        result = await fn(state_dict)
+                        if workflow_uncertainty.get().get("uncertain"):
+                            raise RuntimeError("unknown_completion")
+                finally:
+                    workflow_id.reset(token)
+                    workflow_uncertainty.reset(marker)
+                added = result.get("audit_log", [])[len(state_dict.get("audit_log", [])):]
+                degraded = any(entry.get("kind") == StepKind.ERROR for entry in added)
+                span.set_attribute("agent.status", "degraded" if degraded else result.get("status", "unknown"))
+                failed = degraded or result.get("status") == "failed"
+                await _activity(state_dict, stage, "stage_failed" if failed else "stage_completed")
                 return result
             except Exception as exc:  # noqa: BLE001
                 category = "stage_deadline" if isinstance(exc, TimeoutError) else "stage_failure"
@@ -134,7 +146,6 @@ def _safe_node(fn, stage, timeout_field):
                     "investigation.stage_failed",
                     agent=fn.__name__,
                     error_type=type(exc).__name__,
-                    error=str(exc)[:400],
                 )
                 return state.to_dict()
 
@@ -251,6 +262,8 @@ class InvestigatorOrchestrator:
                 tenant_id=tenant_id,
                 context_bundle=bundle,
             )
+            if not bundle:
+                initial.error = "context_bundle_unavailable"
 
             # The coordinator publishes all results with the live lease after inference.
             tenant_uuid = None if coordinated else await ledger.start_run(
@@ -394,6 +407,8 @@ class InvestigatorOrchestrator:
             tenant_id=tenant_id,
             context_bundle=bundle,
         )
+        if not bundle:
+            initial.error = "context_bundle_unavailable"
 
         tenant_uuid = await ledger.start_run(
             run_id=run_uuid,

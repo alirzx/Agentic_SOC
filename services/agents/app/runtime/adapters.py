@@ -17,9 +17,10 @@ from .contracts import (
     Finding,
     NextTask,
 )
+from .engine.dispatch import current
 from .hypothesis import Hypothesis, reject_hypothesis, support_hypothesis
-from .llm_agents.execution_errors import InvestigationStructuredOutputError
 from .llm_agents import is_llm_configured, run_llm_investigation, run_llm_triage
+from .llm_agents.execution_errors import InvestigationStructuredOutputError
 from .tools import SocToolRegistry
 
 logger = structlog.get_logger()
@@ -157,7 +158,7 @@ class TriageRuntimeAgent(Agent):
     async def execute(self, context: AgentContext) -> AgentResult:
         if context.metadata.get("force_heuristic"):
             return await _heuristic_triage(self, context)
-        if not is_llm_configured():
+        if current.get() is None and not is_llm_configured():
             context.metadata["execution_mode"] = "FALLBACK_HEURISTIC"
             return await _heuristic_triage(self, context)
         try:
@@ -168,7 +169,9 @@ class TriageRuntimeAgent(Agent):
                 agent_version=self.version,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("triage.llm_failed_fallback", error=str(exc))
+            if current.get() is not None:
+                raise
+            logger.warning("triage.llm_failed_fallback", error_type=type(exc).__name__)
             context.metadata["execution_mode"] = "FALLBACK_HEURISTIC"
             context.metadata["llm_error"] = str(exc)
             return await _heuristic_triage(self, context)
@@ -186,7 +189,7 @@ class InvestigationRuntimeAgent(Agent):
     async def execute(self, context: AgentContext) -> AgentResult:
         if context.metadata.get("force_heuristic"):
             return await _heuristic_investigation(self, context)
-        if not is_llm_configured():
+        if current.get() is None and not is_llm_configured():
             context.metadata["execution_mode"] = "FALLBACK_HEURISTIC"
             return await _heuristic_investigation(self, context)
         try:
@@ -197,10 +200,11 @@ class InvestigationRuntimeAgent(Agent):
                 agent_version=self.version,
             )
         except InvestigationStructuredOutputError as exc:
+            if current.get() is not None:
+                raise
             logger.warning(
                 "investigation.structured_output_fallback",
                 reason=exc.reason,
-                detail=str(exc.detail or "")[:200],
             )
             context.metadata["execution_mode"] = "FALLBACK_HEURISTIC"
             context.metadata["fallback_reason"] = exc.reason
@@ -211,7 +215,9 @@ class InvestigationRuntimeAgent(Agent):
                 context.metadata["investigation_execution"] = exc.meta.as_dict()
             return await _heuristic_investigation(self, context)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("investigation.llm_failed_fallback", error=str(exc))
+            if current.get() is not None:
+                raise
+            logger.warning("investigation.llm_failed_fallback", error_type=type(exc).__name__)
             context.metadata["execution_mode"] = "FALLBACK_HEURISTIC"
             context.metadata["llm_error"] = str(exc)
             return await _heuristic_investigation(self, context)

@@ -6,6 +6,8 @@ import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+import pytest
+
 from app.api.v1.endpoints.investigations import _run_to_summary
 
 
@@ -32,3 +34,19 @@ def test_run_to_summary_stringifies_uuid_case_id() -> None:
     assert actual.case_id == str(case_id)
     assert isinstance(actual.case_id, str)
     assert actual.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_timeline_stringifies_uuid_case_id(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.api.v1.endpoints import investigations
+
+    run = SimpleNamespace(id=uuid.uuid4(), case_id=uuid.uuid4(), status="completed")
+    monkeypatch.setattr(investigations, "_fetch_run", AsyncMock(return_value=run))
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = []
+    db = SimpleNamespace(execute=AsyncMock(return_value=result))
+    response = await investigations.get_timeline(run.id, SimpleNamespace(tenant_id=uuid.uuid4()), db)
+    assert response.case_id == str(run.case_id)
+    assert response.run_id == run.id

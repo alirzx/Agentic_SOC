@@ -93,6 +93,7 @@ def make_chat_model(
     *,
     temperature: float = 0.0,
     max_tokens: int | None = None,
+    workload: str | None = None,
     **kwargs: Any,
 ) -> ChatOpenAI:
     """Build a :class:`ChatOpenAI` for a task ``role`` (alias + gateway base URL).
@@ -103,6 +104,13 @@ def make_chat_model(
     """
     override = _llm_override.get()
     transport = chat_transport_settings()
+    from app.runtime.engine.dispatch import current
+
+    if (run := current.get()) is not None:
+        from app.runtime.engine.binding import bind
+
+        return bind(run, workload, role, (override or {}).get("model") or resolve_model_alias(role),
+                    temperature, max_tokens, transport.read_timeout_seconds, kwargs)
     params: dict[str, Any] = {
         "model": (override or {}).get("model") or resolve_model_alias(role),
         "temperature": temperature,
@@ -119,6 +127,27 @@ def make_chat_model(
     if api_key:
         params["api_key"] = api_key
     params.update(kwargs)
+    if workload and os.getenv("AISOC_RUNTIME_OPERATIONAL", "").strip().lower() in {"true", "1", "on", "yes", "y", "t"}:
+        from app.privacy.context import current_privacy_gateway
+        from app.runtime.engine.operational import selected
+
+        gateway = current_privacy_gateway()
+        route = selected(workload, getattr(gateway, "tenant_id", None), getattr(gateway, "is_remote", False))
+        if route:
+            from app.runtime.engine.v2 import PROFILES
+
+            policy = PROFILES[workload]
+            if role != policy.role or kwargs.keys() - {"max_retries", "timeout"} or kwargs.get("max_retries", 0):
+                raise ValueError("unsupported operational binding")
+            params["max_retries"] = 0
+            if max_tokens is None:
+                params["max_tokens"] = min(policy.output, route.output_tokens)
+            elif max_tokens > min(policy.output, route.output_tokens):
+                raise ValueError("operational output limit exceeded")
+            model = ChatOpenAI(**params)
+            object.__setattr__(model, "_soc_workspace", gateway.tenant_id)
+            object.__setattr__(model, "_soc_profile", workload)
+            return model
     return ChatOpenAI(**params)
 
 

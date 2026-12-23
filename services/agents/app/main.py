@@ -46,6 +46,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # an unprotected provider call.
     from app.integrations.tkg.tools import validate_recon_configuration
 
+    from app.runtime.engine.settings import startup_check
+
+    startup_check()
     validate_privacy_configuration()
     from pydantic import ValidationError
 

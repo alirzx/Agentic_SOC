@@ -129,6 +129,7 @@ async def write_persian_soc_report(
     try:
         llm = make_chat_model(
             "report",
+            workload="persian",
             temperature=0,
             max_tokens=max(2048, token_cap_i),
         )
@@ -138,7 +139,8 @@ async def write_persian_soc_report(
         )
         text = response.content if isinstance(response.content, str) else str(response.content)
         text = (text or "").strip()
-        if not text or "گزارش رخداد" not in text:
+        finish = (getattr(response, "response_metadata", None) or {}).get("finish_reason")
+        if finish not in (None, "stop") or not text or "گزارش رخداد" not in text:
             logger.warning("persian_report.empty_or_malformed", case_id=case_id)
             return _fallback_persian(case_id, english)
         # Strip accidental fences.

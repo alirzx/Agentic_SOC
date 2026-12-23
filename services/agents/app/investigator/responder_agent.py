@@ -9,8 +9,6 @@ Responsibilities:
 
 from __future__ import annotations
 
-import json
-import re
 import time
 from typing import Any
 
@@ -29,6 +27,7 @@ from .prompt_sanitizer import (
     sanitize_iterable_of_strings,
     sanitize_text,
 )
+from .structured import assessment
 from .state import InvestigatorState, ResponderPlan, StepKind
 from .tools import sha256_of
 
@@ -65,7 +64,7 @@ Respond ONLY with a JSON object:
 
 async def _llm_responder(state: InvestigatorState) -> dict[str, Any]:
     model = resolve_model_alias("investigation")
-    llm = make_chat_model("investigation", temperature=0, max_tokens=investigation_settings().responder_output_tokens)
+    llm = make_chat_model("investigation", workload="advisory", temperature=0, max_tokens=investigation_settings().responder_output_tokens)
 
     # Defence-in-depth: every field surfaced here originated in attacker-
     # influenced data (alert payloads, banners, dark-web excerpts, LLM
@@ -145,15 +144,13 @@ async def _llm_responder(state: InvestigatorState) -> dict[str, Any]:
             latency_ms=latency_ms,
             cost_usd=cost_usd,
         )
-        json_match = re.search(r"\{[\s\S]*\}", content)
-        if json_match:
-            return json.loads(json_match.group())
+        return assessment(response, content, ('recommended_actions', 'containment_steps', 'eradication_steps', 'recovery_steps'))
     except Exception as exc:  # noqa: BLE001
-        logger.warning("responder llm failed", error=str(exc))
+        logger.warning("responder llm failed", error_type=type(exc).__name__)
         state.log(
             StepKind.ERROR,
             "ResponderAgent",
-            f"LLM call failed: {exc}",
+            "assessment_unavailable",
         )
 
     state.log_decision(

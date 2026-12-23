@@ -46,6 +46,16 @@ describe('Graph Explorer', () => {
     tenant.current = { id: 'cao' };
   });
 
+  it('recovers from pending provisioning without a workspace switch', async () => {
+    serveReads();
+    graphRead.mockResolvedValueOnce({ enabled: false, state: 'provisioning_pending', workspace_id: 'cao' });
+    render(<GraphExplorer />);
+    await screen.findByText('Knowledge base provisioning is pending.');
+    expect(screen.queryByTestId('graph-canvas')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByTestId('graph-canvas');
+  });
+
   it('keeps initial graph requests alive through Strict Mode effect replay', async () => {
     serveReads();
     const reads = graphRead.getMockImplementation()!;

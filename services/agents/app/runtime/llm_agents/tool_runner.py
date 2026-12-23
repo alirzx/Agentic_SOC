@@ -70,12 +70,18 @@ async def execute_registry_tool(
     except ToolCallBudgetExceeded as exc:
         return {"error": "tool_budget_exceeded", "detail": str(exc)}, None
     except Exception as exc:  # noqa: BLE001
-        logger.warning("tool_execution_failed", tool=tool_name, error=str(exc))
-        return {"error": "tool_execution_failed", "detail": str(exc)}, None
+        logger.warning("tool_execution_failed", error_type=type(exc).__name__)
+        return {"error": "tool_execution_failed", "detail": type(exc).__name__}, None
+    if isinstance(result, dict) and (
+        result.get("simulated") or result.get("dry_run") or result.get("status") == "simulated"
+    ):
+        return result, None
     if tool_name == "splunk_search":
         pending = list(context.metadata.pop("splunk_pending_evidence", []) or [])
         if pending:
             return result, [Evidence.model_validate(row) for row in pending]
+        return result, None
+    if isinstance(result, dict) and (result.get("error") or result.get("status") in {"unavailable", "failed"}):
         return result, None
     evidence = evidence_from_tool_result(
         context,

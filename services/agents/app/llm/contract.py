@@ -27,6 +27,7 @@ in production this stays on by default.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -484,7 +485,9 @@ async def protect_model_options(options: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-async def safe_ainvoke(llm: Any, messages: Iterable[Any], *, admit_provider_call=None, **kwargs: Any) -> Any:
+async def safe_ainvoke(
+    llm: Any, messages: Iterable[Any], *, admit_provider_call=None, runtime_repair=False, runtime_retry_of=None, **kwargs: Any
+) -> Any:
     """Validate ``messages`` against the contract, then call ``llm.ainvoke``.
 
     All callsites in ``services/agents`` MUST route through this function
@@ -502,13 +505,35 @@ async def safe_ainvoke(llm: Any, messages: Iterable[Any], *, admit_provider_call
         else provider_messages
     )
     _trace(PROVIDER_INPUT, provider_trace, gateway=gateway, model=model, path="ainvoke")
-    LLMInputContract.validate(provider_messages)
+    normalized = LLMInputContract.validate(provider_messages)
+    from app.runtime.engine.binding import Binding
+    from app.runtime.engine.dispatch import ExecutionError, current
+
+    scoped = current.get()
+    if scoped is not None:
+        if (
+            not isinstance(llm, Binding)
+            or gateway is None
+            or not is_contract_enforced()
+            or provider_kwargs
+            or any(
+                (set(m) - {"role", "content"} if isinstance(m, dict) else
+                 getattr(m, "tool_calls", None) or getattr(m, "additional_kwargs", None) or getattr(m, "name", None))
+                for m in provider_messages
+            )
+        ):
+            raise ExecutionError("unsupported_invocation")
+        llm.validate(gateway, normalized, repair=runtime_repair)
+    elif isinstance(llm, Binding) or runtime_retry_of is not None:
+        raise ExecutionError("expired_scope")
 
     prompt, user_input = _cache_parts(provider_messages)
     cache_namespace = gateway.cache_namespace if gateway else ""
     # Only cache plain calls (no per-call kwargs like temperature overrides).
     use_cache = (
-        _RESPONSE_CACHE_ENABLED
+        scoped is None
+        and not isinstance(getattr(llm, "_soc_workspace", None), str)
+        and _RESPONSE_CACHE_ENABLED
         and not bool(getattr(gateway, "is_remote", False))
         and bool(model)
         and bool(user_input)
@@ -542,7 +567,54 @@ async def safe_ainvoke(llm: Any, messages: Iterable[Any], *, admit_provider_call
 
     reconcile_usage = admit_provider_call(model, provider_messages) if admit_provider_call else None
     t0 = time.monotonic()
-    result = await llm.ainvoke(provider_messages, **provider_kwargs)
+    if scoped is not None:
+        result = await llm.protected(gateway, normalized, repair=runtime_repair, retry_of=runtime_retry_of)
+    elif isinstance(getattr(llm, "_soc_workspace", None), str):
+        from app.privacy.gateway import PRIVACY_SYSTEM_GUIDANCE
+        from app.runtime.engine import operational
+
+        if (getattr(llm, "_soc_uncertain", False) or not gateway or gateway.tenant_id != llm._soc_workspace or provider_kwargs
+                or not is_contract_enforced() or any(getattr(m, "additional_kwargs", None)
+                or getattr(m, "tool_calls", None) for m in provider_messages)):
+            raise ExecutionError("unsupported_invocation")
+        route = operational.selected(llm._soc_profile, gateway.tenant_id, gateway.is_remote)
+        if not route:
+            raise ExecutionError("expired_scope")
+
+        async def invoke():
+            if owner:
+                from app.coordinator import queue
+                from app.coordinator.intents import scope
+                pool, row = owner
+                async with pool.acquire() as conn, conn.transaction():
+                    await scope(conn, row["tenant_id"])
+                    if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM investigation_intents" + queue.FENCE + " AND execution='running' AND execution_deadline>clock_timestamp())", *queue.keys(row)):
+                        raise ExecutionError("expired_scope")
+            response = await llm.ainvoke(provider_messages)
+            if callable(reconcile_usage):
+                reconcile_usage(response)
+            try:
+                record_llm_call(response, model=model, latency_ms=(time.monotonic() - t0) * 1000)
+            except Exception:
+                pass  # Cost telemetry is best effort, as in the native path.
+            return response
+
+        from app.api.investigation_run_store import durable_attempt
+        owner = durable_attempt.get()
+        run_id = owner[1]["id"] if owner else None
+        try:
+            result = await operational.execute(route, llm._soc_profile, {
+                "messages": normalized, "model": model, "temperature": llm.temperature, "max_tokens": llm.max_tokens,
+            }, PRIVACY_SYSTEM_GUIDANCE, invoke, **({"run_id": run_id} if run_id else {}))
+        except (ExecutionError, asyncio.CancelledError):
+            object.__setattr__(llm, "_soc_uncertain", True)
+            raise
+        _trace(PROVIDER_RESPONSE, result, gateway=gateway, model=model, path="ainvoke", provider_called=True)
+        restored = await gateway.decode_response(result)
+        _trace(LOCAL_RESPONSE, restored, gateway=gateway, model=model, path="ainvoke", provider_called=True)
+        return restored
+    else:
+        result = await llm.ainvoke(provider_messages, **provider_kwargs)
     if callable(reconcile_usage):
         reconcile_usage(result)
     latency_ms = (time.monotonic() - t0) * 1000.0
@@ -575,6 +647,12 @@ async def safe_astream(llm: Any, messages: Iterable[Any], **kwargs: Any):
     Protected streams are buffered and emitted as one combined chunk so an
     alias split across provider chunks can never be partially restored.
     """
+    from app.runtime.engine.dispatch import ExecutionError, current
+
+    if current.get() is not None:
+        raise ExecutionError("streaming_unqualified")
+    if isinstance(getattr(llm, "_soc_workspace", None), str):
+        raise LLMContractViolation("operational streaming is disabled")
     materialised = list(messages)
     gateway = current_privacy_gateway()
     model = _model_name(llm)
@@ -720,6 +798,7 @@ async def safe_chat_completions_request(
     url: str = DEFAULT_OPENAI_CHAT_COMPLETIONS_URL,
     timeout: float = 30.0,
     extra_headers: dict[str, str] | None = None,
+    workload: str | None = None,
     **extra_body: Any,
 ) -> dict[str, Any]:
     """Validate ``messages`` against the contract, then issue a chat-completions POST.
@@ -745,6 +824,10 @@ async def safe_chat_completions_request(
     _trace(INTERNAL_INPUT, materialised, gateway=gateway, model=model, path="http")
     _validate_http_options(extra_body, extra_headers)
     internal_body: dict[str, Any] = {"model": model, "messages": materialised, **extra_body}
+    from app.runtime.engine import operational
+    route = operational.selected(workload, getattr(gateway, "tenant_id", None), getattr(gateway, "is_remote", False)) if gateway else None
+    if route:
+        internal_body = operational.bounded_body(route, workload, internal_body)
     body = await gateway.encode_http_body(internal_body) if gateway else internal_body
     provider_messages = body["messages"]
     _trace(PROVIDER_INPUT, body, gateway=gateway, model=model, path="http")
@@ -762,16 +845,36 @@ async def safe_chat_completions_request(
     if extra_headers:
         headers.update(extra_headers)
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        t0 = time.monotonic()
-        resp = await client.post(url, headers=headers, json=body)
-        resp.raise_for_status()
-        payload = resp.json()
-        _trace(PROVIDER_RESPONSE, payload, gateway=gateway, model=model, path="http", provider_called=True)
-        try:
-            record_llm_call(payload, model=model, latency_ms=(time.monotonic() - t0) * 1000.0)
-        except Exception:  # noqa: BLE001 - telemetry never breaks an LLM call
-            pass
-        local_result = await gateway.decode_response(payload) if gateway else payload
-        _trace(LOCAL_RESPONSE, local_result, gateway=gateway, model=model, path="http", provider_called=True)
-        return local_result
+    from app.runtime.engine.dispatch import ExecutionError, current
+
+    t0 = time.monotonic()
+    if (run := current.get()) is not None:
+        from app.privacy.gateway import PRIVACY_SYSTEM_GUIDANCE
+
+        if (not gateway or not is_contract_enforced() or extra_headers or workload not in {"copilot","summary","nl"}
+                or provider_messages[0].get("content") != PRIVACY_SYSTEM_GUIDANCE):
+            raise ExecutionError("unsupported_http")
+        resp = await run.http(gateway.tenant_id, workload, body, timeout)
+    else:
+        from app.runtime.engine import operational
+        from app.privacy.gateway import PRIVACY_SYSTEM_GUIDANCE
+
+        route = operational.selected(workload, getattr(gateway, "tenant_id", None), getattr(gateway, "is_remote", False))
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            if route:
+                if extra_headers or not is_contract_enforced():
+                    raise ExecutionError("unsupported_http")
+                resp = await operational.execute(route, workload, body, PRIVACY_SYSTEM_GUIDANCE,
+                    lambda: client.post(url, headers=headers, json=body))
+            else:
+                resp = await client.post(url, headers=headers, json=body)
+    resp.raise_for_status()
+    payload = resp.json()
+    _trace(PROVIDER_RESPONSE, payload, gateway=gateway, model=model, path="http", provider_called=True)
+    try:
+        record_llm_call(payload, model=model, latency_ms=(time.monotonic() - t0) * 1000.0)
+    except Exception:  # noqa: BLE001 - telemetry never breaks an LLM call
+        pass
+    local_result = await gateway.decode_response(payload) if gateway else payload
+    _trace(LOCAL_RESPONSE, local_result, gateway=gateway, model=model, path="http", provider_called=True)
+    return local_result

@@ -125,7 +125,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  Resource[Alert or Case] --> Recon --> Forensic --> Responder --> ReportWriter --> Ledger
+  Resource[Alert or Case] --> Recon --> SIEM[SIEM planning and evidence] --> Forensic --> Responder --> ReportWriter --> Ledger
   Recon --> Tools[Bounded, read-only TKG tools]
 ```
 
@@ -136,6 +136,33 @@ flowchart LR
   Context[Workspace-scoped prompt] --> Encode[DLP encode] --> Budget[Protected-request admission]
   Budget --> Provider --> Decode[DLP decode] --> Result[Local validated output]
 ```
+
+### Unified execution runtime (A05.1 and A05.2)
+
+Native remains the default. The [Server 55 candidate](docs/deployment/A05-release.md) adds separately authorized Hermes routes for selected workspaces. Live acceptance is pending.
+
+```mermaid
+flowchart LR
+  Agent[SOC agents and workflows] --> Prompt[SOC prompts and context]
+  Prompt --> Privacy[Privacy projection and admission]
+  Privacy --> Native[Native model execution]
+  Privacy --> Scope[Explicit workspace and workload scope]
+  Scope --> Dispatch[Versioned runtime dispatcher]
+  Dispatch --> Engine[Isolated Hermes execution]
+  Engine --> Relay[SOC protected provider call] --> Restore
+  Engine --> Fixture[Synthetic model fixture]
+  Native --> Restore[SOC privacy restoration]
+  Engine --> Local[Optional host-only local inference]
+  Local --> Restore
+  Fixture --> Restore
+  Restore --> Validate[Domain validation and ledger]
+```
+
+SOC owns workflow orchestration, prompts, authorization, budgets, evidence and durable state. The Recon and Registry Investigation loops stay in SOC. Hermes executes one protected V2 attempt at a time. Streaming stays native.
+
+A04 correlated 23 local model completions using synthetic inputs. A staged auto-triage verdict survived replay and authenticated API readback. Model-driven tool use, full graph validation, live dependencies and the sealed deployment image remain open.
+
+See the [A04 acceptance matrix](docs/engineering/hermes-integration-v1/A04.md), [build and rollback notes](docs/engineering/hermes-integration-v1/A04-operations.md) and [invocation inventory](docs/engineering/hermes-integration-v1/A02-invocations.md).
 
 ### Delivery lifecycle
 

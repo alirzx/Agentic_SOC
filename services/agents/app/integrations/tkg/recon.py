@@ -366,6 +366,7 @@ async def choose(state, session):
     )
     llm = make_chat_model(
         "recon", temperature=0, max_tokens=limits.max_planner_output_tokens,
+        workload="planner",
         max_retries=0, timeout=limits.planner_timeout_seconds,
     )
     response = await safe_ainvoke(

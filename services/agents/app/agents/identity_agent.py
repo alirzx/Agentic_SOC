@@ -194,7 +194,7 @@ async def run_identity(
     bundle_lines = bundle.prompt_context_lines() if bundle is not None else []
     prompt_context = base_context + (("\n" + "\n".join(bundle_lines)) if bundle_lines else "")
 
-    llm = make_chat_model("investigation", temperature=0.0, max_tokens=768)
+    llm = make_chat_model("investigation", workload="identity", temperature=0.0, max_tokens=768)
 
     t0 = time.monotonic()
     try:
@@ -207,7 +207,7 @@ async def run_identity(
         )
         result = _parse_response(response.content)
     except Exception as exc:
-        logger.error("Identity agent LLM call failed", error=str(exc))
+        logger.error("Identity agent LLM call failed", error_type=type(exc).__name__)
         state.add_finding(f"Identity analysis LLM error: {exc}")
         return state
 

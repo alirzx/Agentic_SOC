@@ -296,6 +296,9 @@ REQUEST_LATENCY = Histogram(
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan handler for startup and shutdown tasks."""
+    from app._vendor.engine.settings import startup_check
+
+    startup_check()
     configure_logging()
     logger.info("AiSOC API starting up", version=settings.VERSION, environment=settings.ENVIRONMENT)
 

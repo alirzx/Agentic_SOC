@@ -125,7 +125,7 @@ async def _llm_draft_sigma(
                         {"role": "user", "content": user_msg},
                     ],
                 },
-                tenant_id=tenant_id,
+                workload="api_detection_loop", tenant_id=tenant_id,
             )
             resp.raise_for_status()
             raw = resp.json()["choices"][0]["message"]["content"]

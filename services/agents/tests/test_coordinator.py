@@ -347,6 +347,7 @@ async def test_bound_before_verdict_and_protected_execution(fixture, monkeypatch
     policy = Policy(coordinator_enabled=True, knowledge_gate_enabled=True)
     for k in ("AISOC_LLM_PRIVACY_ENABLED", "AISOC_LLM_PRIVACY_REQUIRED", "AISOC_TKG_RECON_ENABLED"):
         monkeypatch.setenv(k, "1")
+    monkeypatch.setenv("AISOC_PRIVACY_BACKEND", "local")  # Per-test synthetic key and random tenants
     monkeypatch.setenv("AISOC_PRIVACY_TOKEN_KEY", "z" * 40)
     binding, kb, source, connector, receipt, root = [uuid4() for _ in range(6)]
     await pool.execute("INSERT INTO connectors(id,tenant_id,name,connector_type) VALUES($1,$2,'fixture','splunk')", connector, tenant)
@@ -407,7 +408,10 @@ async def test_bound_before_verdict_and_protected_execution(fixture, monkeypatch
 
     monkeypatch.setattr(Session, "post", post)
     monkeypatch.setattr(orchestrator, "_build_graph", lambda: SimpleNamespace(ainvoke=invoke))
-    monkeypatch.setattr(orchestrator, "prefetch_context_bundle_dict", noop)
+    async def context_bundle(**kwargs):
+        return {"summary_for_llm": "synthetic scoped context"}
+
+    monkeypatch.setattr(orchestrator, "prefetch_context_bundle_dict", context_bundle)
     monkeypatch.setattr(runtime, "notify", noop)
     row = await queue.claim(pool, policy, tenant)
     await runtime.process(pool, row, policy)
@@ -790,3 +794,41 @@ async def test_paused_workspace_can_drain_without_accepting_new_intents(fixture,
     assert await verdict(fixture, run_id=uuid4())
     assert await pool.fetchval("SELECT count(*) FROM investigation_intents WHERE tenant_id=$1", tenant) == 1
     assert await queue.claim(pool, Policy())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("child", [False, True])
+async def test_uncertain_execution_is_terminal(fixture, monkeypatch, fallback, child):
+    from app.runtime.engine import dispatch
+
+    pool, tenant, _, _ = fixture
+    policy = Policy()
+    await verdict(fixture)
+    control = SimpleNamespace(uncertain=False)
+    token = dispatch.current.set(control)
+
+    async def interrupted(row, *args):
+        if child:
+            from app.runtime.engine.operational import workflow_uncertainty
+            async def fail_in_child():
+                workflow_uncertainty.get()["uncertain"] = True
+            await asyncio.create_task(fail_in_child())
+        else:
+            control.uncertain = True
+        if fallback:
+            return await result(row)
+        raise dispatch.ExecutionError("unavailable")
+
+    monkeypatch.setattr(runtime, "investigate", interrupted)
+    try:
+        row = await queue.claim(pool, policy, tenant)
+        await runtime.process(pool, row, policy)
+        await runtime.process(pool, await queue.claim(pool, policy, tenant, executor=True), policy)
+        assert await pool.fetchval(
+            "SELECT execution='failed' AND reason='unknown_completion' AND owner IS NULL FROM investigation_intents WHERE id=$1", row["id"]
+        )
+        assert not await pool.fetchval("SELECT 1 FROM investigation_artifacts WHERE run_id=$1", row["id"])
+        assert not await queue.claim(pool, policy, tenant)
+    finally:
+        dispatch.current.reset(token)

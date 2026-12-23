@@ -159,7 +159,7 @@ async def _llm_translate(request: NLDetectionRequest, tenant_id: str) -> dict[st
                     "temperature": 0.1,
                     "max_tokens": 2000,
                 },
-                tenant_id=tenant_id,
+                workload="api_detection", tenant_id=tenant_id,
             )
             resp.raise_for_status()
             import json

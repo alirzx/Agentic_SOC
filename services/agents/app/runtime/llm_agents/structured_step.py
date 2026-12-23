@@ -13,14 +13,15 @@ from app.llm.structured_output import parse_structured
 from app.prompting.envelope import system_rule
 
 from .execution_errors import (
-    InvestigationExecutionMeta,
-    InvestigationStructuredOutputError,
     LLM_EMPTY_RESPONSE,
     SCHEMA_VALIDATION_ERROR,
     STRUCTURED_OUTPUT_PARSE_ERROR,
     STRUCTURED_OUTPUT_REPAIR_FAILED,
+    InvestigationExecutionMeta,
+    InvestigationStructuredOutputError,
     StepExecutionRecord,
 )
+from .limits import max_llm_calls
 from .models import LlmStepResponse
 from .prompts import INVESTIGATION_REPAIR_PROMPT, INVESTIGATION_SYSTEM_PROMPT
 
@@ -90,7 +91,16 @@ async def invoke_investigation_step(
         exec_meta.schema_status = "VALID"
         return step
 
-    # Bounded repair — exactly one additional LLM call
+    # The outer loop checked the budget before the initial call only.
+    if exec_meta.llm_calls >= max_llm_calls():
+        exec_meta.parse_status = record.parse_status
+        exec_meta.schema_status = record.schema_status
+        exec_meta.fallback = True
+        exec_meta.fallback_reason = record.error_code or STRUCTURED_OUTPUT_PARSE_ERROR
+        raise InvestigationStructuredOutputError(
+            exec_meta.fallback_reason, detail="model call limit reached before repair", meta=exec_meta
+        )
+
     exec_meta.repair_attempted = True
     snippet = sanitize_error_message(content[:_MAX_REPAIR_SNIPPET])
     repair_user = (
@@ -103,7 +113,7 @@ async def invoke_investigation_step(
         HumanMessage(content=repair_user),
     ]
     try:
-        repair_response = await safe_ainvoke(llm, repair_messages)
+        repair_response = await safe_ainvoke(llm, repair_messages, runtime_repair=True)
     except Exception as exc:  # noqa: BLE001
         classified = classify_llm_exception(exc)
         if is_auth_failure(classified):

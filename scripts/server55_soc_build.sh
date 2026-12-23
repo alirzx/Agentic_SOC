@@ -17,6 +17,21 @@ case "$TKG" in
   private-ca) C+=(-f infra/compose/tkg-network.override.yml -f infra/compose/tkg-ca.override.yml --profile tkg-sync) ;;
   *) echo 'FAIL: SOC_TKG_OVERLAY must be off, on or private-ca' >&2; exit 2 ;;
 esac
+PROVISION="${SOC_TKG_PROVISION_OVERLAY:-off}"
+case "$PROVISION" in
+  off) ;;
+  on)
+    [[ "$TKG" == private-ca ]] || { echo 'FAIL: provisioning requires the TKG private CA overlay' >&2; exit 2; }
+    C+=(-f infra/compose/tkg-provisioning.override.yml)
+    ;;
+  *) echo 'FAIL: SOC_TKG_PROVISION_OVERLAY must be off or on' >&2; exit 2 ;;
+esac
+HERMES="${SOC_HERMES_OVERLAY:-off}"
+case "$HERMES" in
+  off) ;;
+  on) C+=(-f infra/compose/hermes-production.override.yml) ;;
+  *) echo "FAIL: SOC_HERMES_OVERLAY must be off or on" >&2; exit 2 ;;
+esac
 # Keep on-host security settings authoritative over tracked overlays.
 C+=(-f "$OVERRIDE")
 APPS=(api agents web fusion connectors realtime ingest-worker correlation)
@@ -28,7 +43,7 @@ resolved_config() {
 }
 
 config() {
-  resolved_config | python3 -c '
+  resolved_config | python3 -I -c '
 import json,sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -68,7 +83,7 @@ if tkg=="off":
   assert not enabled(agents,"AISOC_TKG_RECON_ENABLED"), "TKG enabled without its overlay"
 else:
   assert data["networks"]["aisoc_tkg"]["external"] and data["networks"]["aisoc_tkg"]["name"]=="aisoc-tkg"
-  assert {name for name,svc in services.items() if "aisoc_tkg" in svc.get("networks",{})}=={"api","agents","tkg-sync","tkg-reconcile"}
+  assert {name for name,svc in services.items() if "aisoc_tkg" in svc.get("networks",{})}==({"api","agents","tkg-sync","tkg-reconcile"} | ({"tkg-provision"} if sys.argv[4]=="on" else set()))
   assert agents["AISOC_TKG_RECON_PROFILE"] in {"standard","deep_case"}, "invalid Recon profile"
   if enabled(agents,"AISOC_TKG_RECON_ENABLED"):
     horizon=float(agents.get("AISOC_TKG_RECON_TIMEOUT_SECONDS") or (240 if agents["AISOC_TKG_RECON_PROFILE"]=="deep_case" else 120))
@@ -104,10 +119,82 @@ else:
       if enabled(env,flag):
         db_users[name]=urlsplit(env[dsn]).username
         assert db_users[name], f"{name}: dedicated database login required"
+  if sys.argv[4]=="on":
+    provision=services["tkg-provision"]
+    env=provision["environment"]
+    assert set(provision["networks"])=={"aisoc-demo","aisoc_tkg"} and not provision.get("ports")
+    assert provision["image"]==services["api"]["image"] and not provision.get("build")
+    assert provision["read_only"] and provision.get("mem_limit") and provision.get("cpus")
+    assert provision["command"]==["python","-m","app.services.tkg.provision","--apply"]
+    assert provision["environment"]["AISOC_TKG_PROVISION_KEY_FILE"]=="/run/secrets/tkg-admin"
+    mounts={v["target"]:v for v in provision["volumes"]}
+    assert mounts["/run/secrets/tkg-admin"]["read_only"] and mounts["/run/ca/tkg.pem"]["read_only"]
+    assert set(mounts)=={"/run/secrets/tkg-admin","/run/ca/tkg.pem","/run/secrets/tkg/reader","/run/secrets/tkg/ingest","/run/secrets/tkg/diagnostics"}
+    db_users["tkg-provision"]=urlsplit(env["AISOC_TKG_PROVISION_DATABASE_URL"]).username
+    assert db_users["tkg-provision"]
+    import uuid
+    assert uuid.UUID(env["AISOC_TKG_PROVISION_WORKSPACE_ID"]).int
+    admin=Path(mounts["/run/secrets/tkg-admin"]["source"]).resolve()
+    for role,consumer in (("reader","api"),("ingest","tkg-sync"),("diagnostics","tkg-reconcile")):
+      dest="/run/secrets/tkg/"+role
+      assert not mounts[dest].get("read_only")
+      assert any(v["target"]==dest and v["source"]==mounts[dest]["source"] and v["read_only"] for v in services[consumer]["volumes"])
+    if enabled(env,"AISOC_TKG_PROVISION_ENABLED"):
+      assert env["AISOC_TKG_ORIGIN_SERVER55"].startswith("https://")
+    for name,svc in services.items():
+      if name!="tkg-provision":
+        assert not any(admin.is_relative_to(Path(v["source"]).resolve()) for v in svc.get("volumes",[]) if v.get("type")=="bind")
+    if sys.argv[2]=="runtime":
+      assert admin.is_file() and not admin.stat().st_mode & 0o007
+      assert Path(mounts["/run/ca/tkg.pem"]["source"]).is_file()
+      assert len({Path(mounts["/run/secrets/tkg/"+r]["source"]).resolve() for r in ("reader","ingest","diagnostics")})==3
   api_db=urlsplit(services["api"]["environment"].get("DATABASE_URL","")).username
   assert len(set(db_users.values()))==len(db_users) and api_db not in db_users.values(), "database logins must be separate"
+if sys.argv[3]=="on":
+  import re,uuid
+  consumers={"agents","api"}
+  participants=consumers | {"agent-engine"}
+  assert data["networks"]["hermes_internal"]["internal"]
+  assert data["networks"]["privacy_gateway"]["external"]
+  assert {name for name,v in services.items() if "hermes_internal" in v.get("networks",{})}==participants
+  assert {name for name,v in services.items() if any(m["source"]=="soc_engine_key" for m in v.get("secrets",[]))}==participants
+  key=Path(data["secrets"]["soc_engine_key"]["file"])
+  if sys.argv[2]=="runtime":
+    assert key.is_file() and 32<=key.stat().st_size<=257, "invalid key file"
+  for name in participants:
+    svc=services[name]
+    env=svc["environment"]
+    assert any(m["source"]=="soc_engine_key" and m.get("target","soc_engine_key") in {"soc_engine_key","/run/secrets/soc_engine_key"} for m in svc["secrets"])
+    if name in consumers:
+      assert "aisoc-demo" in svc["networks"]
+      assert env["AISOC_RUNTIME_URL"]=="http://agent-engine:8097" and env["AISOC_RUNTIME_BACKEND"]=="native"
+      assert env["AISOC_RUNTIME_KEY_FILE"]=="/run/secrets/soc_engine_key"
+      assert enabled(env,"AISOC_RUNTIME_HERMES_ENABLED") and not env.get("AISOC_RUNTIME_LOCAL_MODEL")
+      assert not enabled(env,"AISOC_LLM_HUMAN_TRACE_ENABLED")
+      routes=json.loads(env["AISOC_RUNTIME_ROUTES"])
+      scope=json.loads(env["AISOC_RUNTIME_WORKSPACES"])
+      assert isinstance(scope,list) and all(str(uuid.UUID(w))==w for w in scope)
+      assert isinstance(routes,dict) and routes.keys() <= ({"api","api_phishing","api_translation","api_detection","api_hunt","api_nl","api_detection_loop","api_knowledge"} if name=="api" else {"summary","copilot","auto","registry","specialist","identity","cloud","phishing","insider","investigation","planner","assessment","siem","forensic","advisory","report","persian","contextual","nl"})
+      assert set(routes.values()) <= {"hermes","native"}
+      if enabled(env,"AISOC_RUNTIME_OPERATIONAL"):
+        assert scope and "hermes" in routes.values()
+      else:
+        assert not scope and not routes
+      continue
+    assert set(svc["networks"])=={"hermes_internal"} and not svc.get("ports") and not svc.get("build")
+    assert not svc.get("volumes") and not svc.get("privileged") and not svc.get("cap_add")
+    assert svc["read_only"] and svc["user"]=="10001:10001" and "ALL" in svc["cap_drop"]
+    assert svc.get("init") and svc["pids_limit"]==64 and int(svc["mem_limit"])==1073741824 and svc["cpus"]==1
+    assert "no-new-privileges:true" in svc["security_opt"] and svc["pull_policy"]=="never"
+    assert {v.split(":")[0] for v in svc["tmpfs"]}=={"/tmp","/opt/data"}
+    assert len(svc["secrets"])==1 and not svc.get("entrypoint") and not svc.get("command")
+    assert svc["healthcheck"]["test"]==["CMD","/opt/hermes/.venv/bin/python","-B","-m","soc_engine.ready"]
+    assert env=={"SOC_ENGINE_MODE":"operational","SOC_ENGINE_BIND":"0.0.0.0","SOC_ENGINE_CONCURRENCY":"1","SOC_ENGINE_KEY_FILE":"/run/secrets/soc_engine_key"}
+    assert re.fullmatch(r".+@sha256:[a-f0-9]{64}",svc["image"]), "require verified engine digest"
+else:
+  assert "agent-engine" not in services
 print("PASS: SOC Compose, network, image and privacy policy validated (secrets hidden)")
-' "$TKG" "${1:-static}"
+' "$TKG" "${1:-static}" "$HERMES" "$PROVISION"
 }
 
 preflight() {
@@ -131,10 +218,14 @@ apt_probe() {
     url="${entry%%|*}/dists/${entry##*|}/InRelease"
     [[ "$url" == https://* ]] || { echo 'FAIL: Debian repository URL must be HTTPS' >&2; return 1; }
     echo "Checking Debian repository: $url"
-    body="$(curl --fail --location --silent --show-error --retry 1 --max-time 18 "$url")" ||
+    body="$(curl --fail --location --proto "=https" --proto-redir "=https" --silent --show-error --retry 1 --max-time 18 "$url")" ||
       { echo "FAIL: Debian repository unreachable: $url" >&2; return 1; }
     # A mirror that stopped syncing still answers 200; apt rejects its expired index.
     valid_until="$(printf '%s\n' "$body" | sed -n 's/^Valid-Until: //p' | head -n 1)"
+    if [[ "$entry" == *"|trixie-security" && -z "$valid_until" ]]; then
+      echo "FAIL: missing security index expiry" >&2
+      return 1
+    fi
     if [[ -n "$valid_until" ]] && (( $(date -u -d "$valid_until" +%s) < $(date -u +%s) )); then
       echo "FAIL: Debian repository index expired ($valid_until): $url" >&2
       return 1
@@ -179,6 +270,37 @@ build() {
   echo "PASS: application image builds finished; no containers recreated"
 }
 
+build_candidate() {
+  [[ "$HERMES" == on && "$TKG" != off && "${AISOC_TAG:-}" == "$(git rev-parse HEAD)" ]] || {
+    echo "FAIL: enable both overlays and export AISOC_TAG matching HEAD" >&2
+    return 1
+  }
+  git diff --quiet HEAD -- services/agents services/api apps/web packages pnpm-lock.yaml package.json infra/compose scripts/server55_soc_build.sh
+  [[ -z "$(git ls-files --others --exclude-standard -- services/agents services/api apps/web packages)" ]] || { echo "FAIL: untracked build inputs" >&2; return 1; }
+  preflight
+  resolved_config | python3 -I -c '
+import json,sys
+from pathlib import Path
+services=json.load(sys.stdin)["services"]
+for name in ("api","agents"):
+  svc=services[name]
+  assert svc["image"].endswith(":"+sys.argv[1])
+  assert all(svc["build"]["args"][k].startswith("https://") for k in ("PYPI_INDEX_URL","APT_DEBIAN_MIRROR","APT_SECURITY_MIRROR"))
+  assert Path(svc["build"]["context"]).resolve()==Path("services",name).resolve()
+  assert not svc["build"].get("dockerfile_inline") and svc["build"].get("dockerfile","Dockerfile")=="Dockerfile"
+  assert svc["environment"]["AISOC_RUNTIME_OPERATIONAL"]=="false"
+web=services["web"]
+assert web["image"].endswith(":"+sys.argv[1])
+assert Path(web["build"]["context"]).resolve()==Path.cwd()
+assert web["build"]["dockerfile"]=="apps/web/Dockerfile" and not web["build"].get("dockerfile_inline")
+' "$AISOC_TAG"
+  apt_probe
+  snapshot
+  for service in agents api web; do
+    "${C[@]}" build "$service"
+  done
+}
+
 smoke() {
   preflight
   for service in api agents; do
@@ -208,8 +330,9 @@ case "${1:-}" in
   apt-probe) apt_probe ;;
   snapshot) snapshot ;;
   build) build ;;
+  build-candidate) build_candidate ;;
   smoke) smoke ;;
   status) "${C[@]}" ps -a ;;
   images) "${C[@]}" images ;;
-  *) echo "Usage: bash scripts/server55_soc_build.sh config|preflight|apt-probe|snapshot|build|smoke|status|images"; exit 2 ;;
+  *) echo "Usage: bash scripts/server55_soc_build.sh config|preflight|apt-probe|snapshot|build|build-candidate|smoke|status|images"; exit 2 ;;
 esac
