@@ -137,7 +137,7 @@ async def _llm_translate(req: TranslateRequest, tenant_id: str) -> dict[str, Any
                     "temperature": 0.1,
                     "response_format": {"type": "json_object"},
                 },
-                tenant_id=tenant_id,
+                workload="api_translation", tenant_id=tenant_id,
             )
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"]

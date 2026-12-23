@@ -199,7 +199,7 @@ async def run_cloud(
     bundle_lines = bundle.prompt_context_lines() if bundle is not None else []
     prompt_context = base_context + (("\n" + "\n".join(bundle_lines)) if bundle_lines else "")
 
-    llm = make_chat_model("investigation", workload="specialist", temperature=0.0, max_tokens=768)
+    llm = make_chat_model("investigation", workload="cloud", temperature=0.0, max_tokens=768)
 
     t0 = time.monotonic()
     try:

@@ -130,7 +130,7 @@ async def safe_chat_post(
 
     tenant = _tenant_uuid(tenant_id)
     base, key, profile, timeout, ttl = _required_config()
-    provider_body = copy.deepcopy(body)
+    provider_body = copy.deepcopy(operational.bounded_body(route, workload, body) if route else body)
     messages = provider_body.get("messages")
     if not isinstance(messages, list):
         raise PrivacyEgressError("invalid_provider_messages")

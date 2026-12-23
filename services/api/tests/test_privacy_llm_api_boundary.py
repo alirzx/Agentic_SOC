@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import os
+import json
 import uuid
 
 import httpx
@@ -303,12 +304,13 @@ async def test_runtime_api_loopback(enabled, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_operational_route_after_projection(enabled, monkeypatch, tmp_path):
+@pytest.mark.parametrize("workload", ["api","api_hunt","api_phishing","api_translation","api_detection","api_nl","api_detection_loop","api_knowledge"])
+async def test_operational_route_after_projection(enabled, monkeypatch, tmp_path, workload):
     from app._vendor.engine import operational
 
     monkeypatch.setenv("AISOC_LLM_PRIVACY_REQUIRED", "1")
     monkeypatch.setenv("AISOC_RUNTIME_OPERATIONAL", "true")
-    monkeypatch.setenv("AISOC_RUNTIME_ROUTES", '{"api":"hermes"}')
+    monkeypatch.setenv("AISOC_RUNTIME_ROUTES", json.dumps({workload:"hermes"}))
     monkeypatch.setenv("AISOC_RUNTIME_WORKSPACES", f'["{TENANT}"]')
     monkeypatch.setenv("AISOC_RUNTIME_KEY_FILE", str(tmp_path / "engine"))
     monkeypatch.setenv("AISOC_RUNTIME_HERMES_ENABLED", "true")
@@ -316,12 +318,12 @@ async def test_operational_route_after_projection(enabled, monkeypatch, tmp_path
 
     async def relay(config, profile, body, guidance, invoke):
         assert not provider.posts
-        assert profile == "api" and ALIAS in str(body) and "alice" not in str(body)
+        assert profile == workload and ALIAS in str(body) and "alice" not in str(body)
         assert body["messages"][0]["content"] == guidance
         assert enabled.calls == ["/v1/contexts", "/v1/encode"]
         return await invoke()
 
     monkeypatch.setattr(operational, "execute", relay)
-    result = await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT, workload="api")
+    result = await privacy.safe_chat_post(provider, URL, headers={}, body=BODY, tenant_id=TENANT, workload=workload)
     assert len(provider.posts) == 1 and "alice" in result.text
     assert enabled.calls[-1].startswith("DELETE")

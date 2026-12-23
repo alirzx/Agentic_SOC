@@ -74,7 +74,7 @@ async def native(req):
         "contextual": "Synthetic contextual",
         "summary": "Synthetic summary",
     }
-    if req.profile in ("auto", "specialist"):
+    if req.profile in ("auto", "specialist", "identity", "cloud", "phishing", "insider"):
         return result(req, '{"verdict":"true_positive","confidence":0.55,"rationale":"Synthetic fixture only."}')
     return result(req, outputs.get(req.profile, '{"summary":"Synthetic assessment","confidence":0.55,"searches":[]}'))
 
@@ -115,8 +115,9 @@ async def test_graph(backend, monkeypatch, available):
     with privacy_context(FIXTURE):
         async with backend as run:
             final = await orchestrator._build_graph().ainvoke(state.to_dict())
-            success = available and run.settings.select("siem") == "native"
-            # The Hermes fixture returns an empty plan, which also forces fallback.
+            success = available
+            siem_agent._execute_search.assert_awaited_once()
+            assert siem_agent._execute_search.await_args.kwargs["query"] == "index=fixture host=synthetic"
             assert final["status"] == ("completed" if success else "failed")
             assert final["error"] == (None if success else "incomplete_evidence")
             assert "Synthetic report" in final["report_md"]
@@ -143,7 +144,7 @@ async def test_agents(backend):
                 AgentContext(tenant_id=FIXTURE, incident_id="fixture", objective="Review login"), SocToolRegistry()
             )
             assert triage.confidence == 0.55
-            assert completed(run) == ["summary", "auto", *(["specialist"] * 4), "registry"]
+            assert completed(run) == ["summary", "auto", "identity", "cloud", "phishing", "insider", "registry"]
 
 
 @pytest.mark.asyncio

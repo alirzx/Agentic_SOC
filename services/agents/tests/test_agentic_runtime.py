@@ -343,3 +343,17 @@ async def test_orchestrator_advances_state_machine_with_stub_agents() -> None:
     assert "decision" in names
     assert "report" in names
     assert ctx.state.state == "RESOLVED"
+
+
+@pytest.mark.asyncio
+async def test_registered_threat_intel_preserves_evidence_and_routes_to_correlation(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    peer = AsyncMock(return_value={"status": "synthetic"})
+    monkeypatch.setattr("app.investigator.tools.enrich_ioc", peer)
+    context = _context(objective="synthetic lookup", state=IncidentStateSnapshot(raw_alert={"ip": "192.0.2.10"}))
+    agent = build_agent_registry().get("threat-intel")
+    result = await agent.execute(context)
+    peer.assert_awaited_once_with("192.0.2.10", "ip")
+    assert result.findings[0].evidence_ids == [result.evidence[0].id]
+    assert result.next_tasks[0].agent == "correlation"

@@ -24,6 +24,10 @@ PROFILES = {
     "registry": Policy(role="triage", output=768),
     "auto": Policy(role="triage", output=512),
     "specialist": Policy(role="investigation", output=768),
+    "identity": Policy(role="investigation", output=768),
+    "cloud": Policy(role="investigation", output=768),
+    "phishing": Policy(role="investigation", output=768),
+    "insider": Policy(role="investigation", output=768),
     "investigation": Policy(role="investigation", output=1024),
     "planner": Policy(role="recon", output=2048),
     "assessment": Policy(role="recon", output=4096),
@@ -36,6 +40,13 @@ PROFILES = {
     "contextual": Policy(role="copilot", output=2200, mode="text"),
     "nl": Policy(role="nl", output=2048, mode="text"),
     "api": Policy(role="summary", output=2048, mode="text"),
+    "api_phishing": Policy(role="investigation", output=2048),
+    "api_translation": Policy(role="nl", output=4096),
+    "api_detection": Policy(role="nl", output=4096),
+    "api_hunt": Policy(role="nl", output=4096),
+    "api_nl": Policy(role="nl", output=2048),
+    "api_detection_loop": Policy(role="nl", output=4096),
+    "api_knowledge": Policy(role="nl", output=2048, mode="text"),
 }
 
 

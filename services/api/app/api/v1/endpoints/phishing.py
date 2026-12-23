@@ -118,7 +118,7 @@ async def _triage(artifact_kind: str, content: str, urls: list[str], tenant_id: 
                     "temperature": 0.1,
                     "response_format": {"type": "json_object"},
                 },
-                tenant_id=tenant_id,
+                workload="api_phishing", tenant_id=tenant_id,
             )
         resp.raise_for_status()
         data = json.loads(resp.json()["choices"][0]["message"]["content"])

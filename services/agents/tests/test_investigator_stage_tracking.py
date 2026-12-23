@@ -57,12 +57,12 @@ def install_stages(monkeypatch, document_key, observed, *, error=None):
         assert str(state.run_id) == document_key
         document = await store.get_run(document_key)
         observed.append(("siem_investigate", document["stage"]))
-        return {"searches": [], "summary": "Synthetic SIEM result"}
+        return {"searches": [{"query": "index=synthetic"}], "summary": "Synthetic SIEM result"}
 
     monkeypatch.setattr("app.integrations.splunk.inventory.load_inventory", AsyncMock(return_value=None))
     monkeypatch.setattr(siem_agent, "_propose_searches", propose)
     monkeypatch.setattr(siem_agent, "_fallback_searches", lambda *_: [])
-    monkeypatch.setattr(siem_agent, "_execute_search", AsyncMock(side_effect=AssertionError("Unexpected search")))
+    monkeypatch.setattr(siem_agent, "_execute_search", AsyncMock(return_value={"status": "SUCCESS_NO_RESULTS"}))
     for name in ("recon", "forensic", "responder", "report"):
         method = "run_report_writer" if name == "report" else "run_" + name
         monkeypatch.setattr(orchestrator, method, fake_stage(name))

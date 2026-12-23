@@ -27,6 +27,7 @@ in production this stays on by default.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -572,15 +573,23 @@ async def safe_ainvoke(
         from app.privacy.gateway import PRIVACY_SYSTEM_GUIDANCE
         from app.runtime.engine import operational
 
-        if (not gateway or gateway.tenant_id != llm._soc_workspace or provider_kwargs
+        if (getattr(llm, "_soc_uncertain", False) or not gateway or gateway.tenant_id != llm._soc_workspace or provider_kwargs
                 or not is_contract_enforced() or any(getattr(m, "additional_kwargs", None)
                 or getattr(m, "tool_calls", None) for m in provider_messages)):
             raise ExecutionError("unsupported_invocation")
-        route = operational.selected("auto", gateway.tenant_id, gateway.is_remote)
+        route = operational.selected(llm._soc_profile, gateway.tenant_id, gateway.is_remote)
         if not route:
             raise ExecutionError("expired_scope")
 
         async def invoke():
+            if owner:
+                from app.coordinator import queue
+                from app.coordinator.intents import scope
+                pool, row = owner
+                async with pool.acquire() as conn, conn.transaction():
+                    await scope(conn, row["tenant_id"])
+                    if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM investigation_intents" + queue.FENCE + " AND execution='running' AND execution_deadline>clock_timestamp())", *queue.keys(row)):
+                        raise ExecutionError("expired_scope")
             response = await llm.ainvoke(provider_messages)
             if callable(reconcile_usage):
                 reconcile_usage(response)
@@ -590,9 +599,16 @@ async def safe_ainvoke(
                 pass  # Cost telemetry is best effort, as in the native path.
             return response
 
-        result = await operational.execute(route, "auto", {
-            "messages": normalized, "model": model, "temperature": llm.temperature, "max_tokens": llm.max_tokens,
-        }, PRIVACY_SYSTEM_GUIDANCE, invoke)
+        from app.api.investigation_run_store import durable_attempt
+        owner = durable_attempt.get()
+        run_id = owner[1]["id"] if owner else None
+        try:
+            result = await operational.execute(route, llm._soc_profile, {
+                "messages": normalized, "model": model, "temperature": llm.temperature, "max_tokens": llm.max_tokens,
+            }, PRIVACY_SYSTEM_GUIDANCE, invoke, **({"run_id": run_id} if run_id else {}))
+        except (ExecutionError, asyncio.CancelledError):
+            object.__setattr__(llm, "_soc_uncertain", True)
+            raise
         _trace(PROVIDER_RESPONSE, result, gateway=gateway, model=model, path="ainvoke", provider_called=True)
         restored = await gateway.decode_response(result)
         _trace(LOCAL_RESPONSE, restored, gateway=gateway, model=model, path="ainvoke", provider_called=True)
@@ -808,6 +824,10 @@ async def safe_chat_completions_request(
     _trace(INTERNAL_INPUT, materialised, gateway=gateway, model=model, path="http")
     _validate_http_options(extra_body, extra_headers)
     internal_body: dict[str, Any] = {"model": model, "messages": materialised, **extra_body}
+    from app.runtime.engine import operational
+    route = operational.selected(workload, getattr(gateway, "tenant_id", None), getattr(gateway, "is_remote", False)) if gateway else None
+    if route:
+        internal_body = operational.bounded_body(route, workload, internal_body)
     body = await gateway.encode_http_body(internal_body) if gateway else internal_body
     provider_messages = body["messages"]
     _trace(PROVIDER_INPUT, body, gateway=gateway, model=model, path="http")

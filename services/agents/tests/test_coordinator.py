@@ -408,7 +408,10 @@ async def test_bound_before_verdict_and_protected_execution(fixture, monkeypatch
 
     monkeypatch.setattr(Session, "post", post)
     monkeypatch.setattr(orchestrator, "_build_graph", lambda: SimpleNamespace(ainvoke=invoke))
-    monkeypatch.setattr(orchestrator, "prefetch_context_bundle_dict", noop)
+    async def context_bundle(**kwargs):
+        return {"summary_for_llm": "synthetic scoped context"}
+
+    monkeypatch.setattr(orchestrator, "prefetch_context_bundle_dict", context_bundle)
     monkeypatch.setattr(runtime, "notify", noop)
     row = await queue.claim(pool, policy, tenant)
     await runtime.process(pool, row, policy)
@@ -795,7 +798,8 @@ async def test_paused_workspace_can_drain_without_accepting_new_intents(fixture,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback", [False, True])
-async def test_uncertain_execution_is_terminal(fixture, monkeypatch, fallback):
+@pytest.mark.parametrize("child", [False, True])
+async def test_uncertain_execution_is_terminal(fixture, monkeypatch, fallback, child):
     from app.runtime.engine import dispatch
 
     pool, tenant, _, _ = fixture
@@ -805,7 +809,13 @@ async def test_uncertain_execution_is_terminal(fixture, monkeypatch, fallback):
     token = dispatch.current.set(control)
 
     async def interrupted(row, *args):
-        control.uncertain = True
+        if child:
+            from app.runtime.engine.operational import workflow_uncertainty
+            async def fail_in_child():
+                workflow_uncertainty.get()["uncertain"] = True
+            await asyncio.create_task(fail_in_child())
+        else:
+            control.uncertain = True
         if fallback:
             return await result(row)
         raise dispatch.ExecutionError("unavailable")

@@ -135,7 +135,7 @@ async def _native_triage(system_prompt: str, user_prompt: str) -> TriageResult:
     last_error: str | None = None
     from app.runtime.engine.dispatch import current
 
-    for attempt in range(1 if current.get() else MAX_TRIAGE_RETRIES + 1):
+    for attempt in range(1 if current.get() or getattr(llm, "_soc_profile", None) else MAX_TRIAGE_RETRIES + 1):
         try:
             response = await safe_ainvoke(
                 llm,

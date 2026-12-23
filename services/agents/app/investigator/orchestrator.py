@@ -116,8 +116,17 @@ def _safe_node(fn, stage, timeout_field):
             await _publish_stage(state_dict, stage)
             await _activity(state_dict, stage, "stage_started")
             try:
-                async with asyncio.timeout(getattr(investigation_settings(), timeout_field)):
-                    result = await fn(state_dict)
+                from app.runtime.engine.operational import workflow_id, workflow_uncertainty
+                marker = workflow_uncertainty.set(workflow_uncertainty.get() if workflow_uncertainty.get() is not None else {})
+                token = workflow_id.set(uuid.UUID(str(state_dict["run_id"])) if state_dict.get("run_id") else None)
+                try:
+                    async with asyncio.timeout(getattr(investigation_settings(), timeout_field)):
+                        result = await fn(state_dict)
+                        if workflow_uncertainty.get().get("uncertain"):
+                            raise RuntimeError("unknown_completion")
+                finally:
+                    workflow_id.reset(token)
+                    workflow_uncertainty.reset(marker)
                 added = result.get("audit_log", [])[len(state_dict.get("audit_log", [])):]
                 degraded = any(entry.get("kind") == StepKind.ERROR for entry in added)
                 span.set_attribute("agent.status", "degraded" if degraded else result.get("status", "unknown"))
@@ -137,7 +146,6 @@ def _safe_node(fn, stage, timeout_field):
                     "investigation.stage_failed",
                     agent=fn.__name__,
                     error_type=type(exc).__name__,
-                    error=str(exc)[:400],
                 )
                 return state.to_dict()
 

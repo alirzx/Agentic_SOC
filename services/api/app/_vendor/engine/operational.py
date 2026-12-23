@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from uuid import UUID, uuid4
+from contextvars import ContextVar
 
 import httpx
 
@@ -11,6 +12,19 @@ from .audit import emit
 from .dispatch import SERVICE, ExecutionError, current
 from .settings import RuntimeSettings
 from .v2 import PROFILES, VERSION, Attempt, Identity, Message, Options, Result, Usage
+
+
+workflow_id: ContextVar[UUID | None] = ContextVar("hermes_workflow_id", default=None)
+# A shared marker follows a coordinator attempt across child tasks.
+workflow_uncertainty: ContextVar[dict | None] = ContextVar("hermes_workflow_uncertainty", default=None)
+
+
+def bounded_body(config, profile, body):
+    """Apply an explicit output ceiling to otherwise unbounded selected calls."""
+    result = dict(body)
+    if result.get("max_tokens") is None:
+        result["max_tokens"] = min(config.output_tokens, PROFILES[profile].output)
+    return result
 
 
 def selected(profile, tenant, remote):
@@ -55,9 +69,12 @@ def completion(request, response):
     )
 
 
-async def execute(config, profile, body, guidance, invoke):
+async def execute(config, profile, body, guidance, invoke, *, run_id=None):
     request = None
     called = False
+    uncertainty = workflow_uncertainty.get()
+    if uncertainty is not None and uncertainty.get("uncertain"):
+        raise ExecutionError("unknown_completion")
     try:
         if (
             not config.operational
@@ -65,13 +82,14 @@ async def execute(config, profile, body, guidance, invoke):
             or not guidance
             or body["messages"][0]["content"] != guidance
             or not body["model"]
-            or body.keys() - {"messages", "model", "temperature", "max_tokens"}
+            or body.keys() - {"messages", "model", "temperature", "max_tokens", "response_format"}
+            or body.get("response_format") not in (None, {"type": "json_object"}, {"type": "text"})
             or body["max_tokens"] > config.output_tokens
         ):
             raise ValueError
         request = Attempt(
             version=VERSION,
-            run_id=uuid4(),
+            run_id=run_id or workflow_id.get() or uuid4(),
             turn_id=uuid4(),
             attempt_id=uuid4(),
             profile=profile,
@@ -133,9 +151,13 @@ async def execute(config, profile, body, guidance, invoke):
                 if Result.model_validate_json(bytes(final)) != expected:
                     raise ValueError
     except asyncio.CancelledError:
+        if called and uncertainty is not None:
+            uncertainty["uncertain"] = True
         emit(SERVICE, "cancelled", identity=request, error="cancelled")
         raise
     except Exception:
+        if called and uncertainty is not None:
+            uncertainty["uncertain"] = True
         code = "unknown_completion" if called else "engine_denied"
         emit(SERVICE, "failed", identity=request, error=code)
         raise ExecutionError(code) from None

@@ -37,8 +37,10 @@ def test_scope(workspace, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["fixture", "usage", "mismatch", None])
-async def test_protected_provider(workspace, monkeypatch, fault):
+@pytest.mark.parametrize("profile,fault",
+    [(name,None) for name in op.PROFILES] + [("summary",fault) for fault in ("fixture","usage","mismatch")])
+async def test_protected_provider(workspace, monkeypatch, profile, fault):
+    monkeypatch.setenv("AISOC_RUNTIME_ROUTES", json.dumps({profile:"hermes"}))
     from app.llm import contract
     from app.privacy.gateway import PRIVACY_SYSTEM_GUIDANCE
     from types import SimpleNamespace
@@ -94,6 +96,7 @@ async def test_protected_provider(workspace, monkeypatch, fault):
             )
         if req.url.path.endswith("/execute"):
             turn = op.Attempt.model_validate_json(req.content)
+            assert turn.profile == profile and turn.role == op.PROFILES[profile].role
             return httpx.Response(200, stream=Stream())
         result = op.Result.model_validate_json(req.content)
         if fault == "mismatch":
@@ -102,7 +105,7 @@ async def test_protected_provider(workspace, monkeypatch, fault):
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
     call = contract.safe_chat_completions_request(
-        workload="summary",
+        workload=profile,
         messages=[dict(role="user", content="raw.example")],
         model="tenant-alias",
         url="https://provider.invalid/chat",
@@ -119,7 +122,9 @@ async def test_protected_provider(workspace, monkeypatch, fault):
 
 
 @pytest.mark.asyncio
-async def test_auto_binding(workspace, monkeypatch):
+@pytest.mark.parametrize("profile", [name for name in op.PROFILES if not name.startswith("api")])
+async def test_auto_binding(workspace, monkeypatch, profile):
+    monkeypatch.setenv("AISOC_RUNTIME_ROUTES", json.dumps({profile:"hermes"}))
     from types import SimpleNamespace
     from langchain_core.messages import AIMessage
     from app.llm import contract, factory
@@ -142,12 +147,12 @@ async def test_auto_binding(workspace, monkeypatch):
     monkeypatch.setattr(context, "current_privacy_gateway", lambda: gateway)
     monkeypatch.setattr(contract, "current_privacy_gateway", lambda: gateway)
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
-    model = factory.make_chat_model("triage", workload="auto", max_tokens=512)
+    model = factory.make_chat_model(op.PROFILES[profile].role, workload=profile, max_tokens=512)
     assert model.max_retries == 0
     response = AIMessage(content="protected")
 
-    async def check(config, profile, body, guidance, invoke):
-        assert body["model"] == model.model_name and body["max_tokens"] == 512 and profile == "auto"
+    async def check(config, invoked_profile, body, guidance, invoke):
+        assert body["model"] == model.model_name and body["max_tokens"] == 512 and invoked_profile == profile
         assert body["messages"][-1]["content"] == "protected"
         return await invoke()
 

@@ -175,7 +175,8 @@ async def test_process_limits():
     async with httpx.AsyncClient(
         base_url="http://127.0.0.1:8097", headers={"Authorization": "Bearer " + key}, trust_env=False, timeout=50
     ) as client:
-        jobs = [payload(p) for p in ("summary", "copilot")]
+        # Exercise the configured single-slot deployment default.
+        jobs = [payload("summary")]
         tasks = [asyncio.create_task(client.post(url, json=job)) for job in jobs]
         await asyncio.sleep(0.2)
         assert (await client.post(url, json=payload("summary"))).status_code == 429

@@ -14,7 +14,6 @@ from app.integrations.tkg.tools import Limits, case_grant, grant
 from app.investigator import InvestigatorOrchestrator, ledger
 from app.investigator.state import InvestigatorState, StepKind
 from app.privacy.context import async_privacy_context, privacy_enabled, privacy_required
-from app.runtime.engine.dispatch import ExecutionError
 from app.runtime.engine.dispatch import current as current_execution
 
 from . import queue
@@ -189,6 +188,10 @@ async def execute(pool, row, coverage, policy, title, raw):
         log.warning("intent.progress_unavailable", error_type=type(exc).__name__)
     if not await queue.renew(pool, row, policy):
         return
+    from app.runtime.engine.operational import workflow_uncertainty
+
+    uncertain = {}
+    marker = workflow_uncertainty.set(uncertain)
     sink = cache.durable_attempt.set((pool, row))
     attempt = cache.presentation_attempt.set((str(row["id"]), row["generation"]))
     try:
@@ -196,9 +199,14 @@ async def execute(pool, row, coverage, policy, title, raw):
         # An agent may catch a transport failure and return a fallback. An
         # uncertain admitted attempt cannot authorize durable publication.
         execution = current_execution.get()
-        if execution is not None and execution.uncertain:
-            raise ExecutionError("unknown_completion")
+        if (execution is not None and execution.uncertain) or uncertain.get("uncertain"):
+            raise IncompleteAnalysis("unknown_completion")
+    except Exception:
+        if uncertain.get("uncertain"):
+            raise IncompleteAnalysis("unknown_completion") from None
+        raise
     finally:
+        workflow_uncertainty.reset(marker)
         cache.presentation_attempt.reset(attempt)
         cache.durable_attempt.reset(sink)
     responder = result.responder.model_dump(mode="json") if result.responder and not row["parent_id"] else {}

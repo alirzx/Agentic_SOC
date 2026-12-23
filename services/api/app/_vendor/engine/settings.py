@@ -47,7 +47,7 @@ class RuntimeSettings(BaseSettings):
         if self.operational and (
             os.getenv("AISOC_LLM_PRIVACY_REQUIRED", "").lower() not in {"true", "1", "yes", "on"} or
             not self.workspaces or self.backend != "native" or self.local_model or self.retries
-            or "hermes" not in self.routes.values() or self.routes.keys() - {"auto", "summary", "copilot", "api"}
+            or "hermes" not in self.routes.values()
         ):
             raise ValueError("operational mode requires explicit workspaces and single-attempt routes")
         if self.local_model and (
