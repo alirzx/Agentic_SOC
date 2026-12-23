@@ -17,6 +17,15 @@ case "$TKG" in
   private-ca) C+=(-f infra/compose/tkg-network.override.yml -f infra/compose/tkg-ca.override.yml --profile tkg-sync) ;;
   *) echo 'FAIL: SOC_TKG_OVERLAY must be off, on or private-ca' >&2; exit 2 ;;
 esac
+PROVISION="${SOC_TKG_PROVISION_OVERLAY:-off}"
+case "$PROVISION" in
+  off) ;;
+  on)
+    [[ "$TKG" == private-ca ]] || { echo 'FAIL: provisioning requires the TKG private CA overlay' >&2; exit 2; }
+    C+=(-f infra/compose/tkg-provisioning.override.yml)
+    ;;
+  *) echo 'FAIL: SOC_TKG_PROVISION_OVERLAY must be off or on' >&2; exit 2 ;;
+esac
 HERMES="${SOC_HERMES_OVERLAY:-off}"
 case "$HERMES" in
   off) ;;
@@ -74,7 +83,7 @@ if tkg=="off":
   assert not enabled(agents,"AISOC_TKG_RECON_ENABLED"), "TKG enabled without its overlay"
 else:
   assert data["networks"]["aisoc_tkg"]["external"] and data["networks"]["aisoc_tkg"]["name"]=="aisoc-tkg"
-  assert {name for name,svc in services.items() if "aisoc_tkg" in svc.get("networks",{})}=={"api","agents","tkg-sync","tkg-reconcile"}
+  assert {name for name,svc in services.items() if "aisoc_tkg" in svc.get("networks",{})}==({"api","agents","tkg-sync","tkg-reconcile"} | ({"tkg-provision"} if sys.argv[4]=="on" else set()))
   assert agents["AISOC_TKG_RECON_PROFILE"] in {"standard","deep_case"}, "invalid Recon profile"
   if enabled(agents,"AISOC_TKG_RECON_ENABLED"):
     horizon=float(agents.get("AISOC_TKG_RECON_TIMEOUT_SECONDS") or (240 if agents["AISOC_TKG_RECON_PROFILE"]=="deep_case" else 120))
@@ -110,6 +119,35 @@ else:
       if enabled(env,flag):
         db_users[name]=urlsplit(env[dsn]).username
         assert db_users[name], f"{name}: dedicated database login required"
+  if sys.argv[4]=="on":
+    provision=services["tkg-provision"]
+    env=provision["environment"]
+    assert set(provision["networks"])=={"aisoc-demo","aisoc_tkg"} and not provision.get("ports")
+    assert provision["image"]==services["api"]["image"] and not provision.get("build")
+    assert provision["read_only"] and provision.get("mem_limit") and provision.get("cpus")
+    assert provision["command"]==["python","-m","app.services.tkg.provision","--apply"]
+    assert provision["environment"]["AISOC_TKG_PROVISION_KEY_FILE"]=="/run/secrets/tkg-admin"
+    mounts={v["target"]:v for v in provision["volumes"]}
+    assert mounts["/run/secrets/tkg-admin"]["read_only"] and mounts["/run/ca/tkg.pem"]["read_only"]
+    assert set(mounts)=={"/run/secrets/tkg-admin","/run/ca/tkg.pem","/run/secrets/tkg/reader","/run/secrets/tkg/ingest","/run/secrets/tkg/diagnostics"}
+    db_users["tkg-provision"]=urlsplit(env["AISOC_TKG_PROVISION_DATABASE_URL"]).username
+    assert db_users["tkg-provision"]
+    import uuid
+    assert uuid.UUID(env["AISOC_TKG_PROVISION_WORKSPACE_ID"]).int
+    admin=Path(mounts["/run/secrets/tkg-admin"]["source"]).resolve()
+    for role,consumer in (("reader","api"),("ingest","tkg-sync"),("diagnostics","tkg-reconcile")):
+      dest="/run/secrets/tkg/"+role
+      assert not mounts[dest].get("read_only")
+      assert any(v["target"]==dest and v["source"]==mounts[dest]["source"] and v["read_only"] for v in services[consumer]["volumes"])
+    if enabled(env,"AISOC_TKG_PROVISION_ENABLED"):
+      assert env["AISOC_TKG_ORIGIN_SERVER55"].startswith("https://")
+    for name,svc in services.items():
+      if name!="tkg-provision":
+        assert not any(admin.is_relative_to(Path(v["source"]).resolve()) for v in svc.get("volumes",[]) if v.get("type")=="bind")
+    if sys.argv[2]=="runtime":
+      assert admin.is_file() and not admin.stat().st_mode & 0o007
+      assert Path(mounts["/run/ca/tkg.pem"]["source"]).is_file()
+      assert len({Path(mounts["/run/secrets/tkg/"+r]["source"]).resolve() for r in ("reader","ingest","diagnostics")})==3
   api_db=urlsplit(services["api"]["environment"].get("DATABASE_URL","")).username
   assert len(set(db_users.values()))==len(db_users) and api_db not in db_users.values(), "database logins must be separate"
 if sys.argv[3]=="on":
@@ -136,7 +174,7 @@ if sys.argv[3]=="on":
       routes=json.loads(env["AISOC_RUNTIME_ROUTES"])
       scope=json.loads(env["AISOC_RUNTIME_WORKSPACES"])
       assert isinstance(scope,list) and all(str(uuid.UUID(w))==w for w in scope)
-      assert isinstance(routes,dict) and routes.keys() <= ({"api"} if name=="api" else {"summary","copilot","auto"})
+      assert isinstance(routes,dict) and routes.keys() <= ({"api","api_phishing","api_translation","api_detection","api_hunt","api_nl","api_detection_loop","api_knowledge"} if name=="api" else {"summary","copilot","auto","registry","specialist","identity","cloud","phishing","insider","investigation","planner","assessment","siem","forensic","advisory","report","persian","contextual","nl"})
       assert set(routes.values()) <= {"hermes","native"}
       if enabled(env,"AISOC_RUNTIME_OPERATIONAL"):
         assert scope and "hermes" in routes.values()
@@ -156,7 +194,7 @@ if sys.argv[3]=="on":
 else:
   assert "agent-engine" not in services
 print("PASS: SOC Compose, network, image and privacy policy validated (secrets hidden)")
-' "$TKG" "${1:-static}" "$HERMES"
+' "$TKG" "${1:-static}" "$HERMES" "$PROVISION"
 }
 
 preflight() {
@@ -237,8 +275,8 @@ build_candidate() {
     echo "FAIL: enable both overlays and export AISOC_TAG matching HEAD" >&2
     return 1
   }
-  git diff --quiet HEAD -- services/agents services/api infra/compose scripts/server55_soc_build.sh
-  [[ -z "$(git ls-files --others --exclude-standard -- services/agents services/api)" ]] || { echo "FAIL: untracked build inputs" >&2; return 1; }
+  git diff --quiet HEAD -- services/agents services/api apps/web packages pnpm-lock.yaml package.json infra/compose scripts/server55_soc_build.sh
+  [[ -z "$(git ls-files --others --exclude-standard -- services/agents services/api apps/web packages)" ]] || { echo "FAIL: untracked build inputs" >&2; return 1; }
   preflight
   resolved_config | python3 -I -c '
 import json,sys
@@ -251,10 +289,14 @@ for name in ("api","agents"):
   assert Path(svc["build"]["context"]).resolve()==Path("services",name).resolve()
   assert not svc["build"].get("dockerfile_inline") and svc["build"].get("dockerfile","Dockerfile")=="Dockerfile"
   assert svc["environment"]["AISOC_RUNTIME_OPERATIONAL"]=="false"
+web=services["web"]
+assert web["image"].endswith(":"+sys.argv[1])
+assert Path(web["build"]["context"]).resolve()==Path.cwd()
+assert web["build"]["dockerfile"]=="apps/web/Dockerfile" and not web["build"].get("dockerfile_inline")
 ' "$AISOC_TAG"
   apt_probe
   snapshot
-  for service in agents api; do
+  for service in agents api web; do
     "${C[@]}" build "$service"
   done
 }

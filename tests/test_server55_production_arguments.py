@@ -96,6 +96,15 @@ def test_static_production_matrix(tmp_path, cross_repository):
     leaked = tmp_path / "leaked.yml"
     leaked.write_text(runtime.read_text() + "  agent-engine:\n    networks: [privacy_gateway]\n")
     check(soc, ROOT, {**candidate, "SOC_RUNTIME_OVERRIDE":str(leaked)}, False)
+    provision = {**candidate, "SOC_TKG_PROVISION_OVERLAY":"on",
+                 "AISOC_TKG_PROVISION_WORKSPACE_ID":"00000000-0000-0000-0000-000000000001",
+                 "AISOC_TKG_PROVISION_KEY_HOST":str(tmp_path/"fixture-provision-key"),
+                 "AISOC_TKG_PROVISION_DATABASE_URL":"postgresql://provision:fixture@postgres/aisoc"}
+    check(soc, ROOT, provision, True)
+    active = {**provision, "AISOC_TKG_PROVISION_ENABLED": "true", "AISOC_TKG_ORIGIN_SERVER55": "https://soorin-tkg:1516"}
+    check(soc, ROOT, active, True)
+    check(soc, ROOT, {**active, "AISOC_TKG_ORIGIN_SERVER55": "http://soorin-tkg:1516"}, False)
+    check(soc, ROOT, {**active, "AISOC_TKG_PROVISION_KEY_HOST": "/etc/aisoc/tkg/reader/private"}, False)
     if not cross_repository:
         return
     check(tkg, checkout, {"SOORIN_SOC_INTEGRATION": "off"}, True)

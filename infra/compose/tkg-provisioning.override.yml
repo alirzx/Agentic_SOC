@@ -1,0 +1,51 @@
+# Opt-in after the coordinated TKG and SOC migration review.
+services:
+  api:
+    environment:
+      AISOC_TKG_GRAPH_WORKSPACE_KB_ENABLED: ${AISOC_TKG_PROVISION_ENABLED:-false}
+  tkg-provision:
+    profiles: [tkg-sync]
+    image: ghcr.io/beenuar/aisoc-core-api:${AISOC_TAG:-latest}
+    pull_policy: never
+    command: [python, -m, app.services.tkg.provision, --apply]
+    restart: on-failure
+    stop_grace_period: 45s
+    networks: [aisoc-demo, aisoc_tkg]
+    mem_limit: 192m
+    cpus: 0.25
+    pids_limit: 64
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      AISOC_TKG_PROVISION_BACKFILL: ${AISOC_TKG_PROVISION_BACKFILL:-false}
+      AISOC_TKG_PROVISION_ENABLED: ${AISOC_TKG_PROVISION_ENABLED:-false}
+      AISOC_TKG_PROVISION_DATABASE_URL: ${AISOC_TKG_PROVISION_DATABASE_URL:?dedicated role required}
+      AISOC_TKG_PROVISION_WORKSPACE_ID: ${AISOC_TKG_PROVISION_WORKSPACE_ID:?TKG deployment workspace UUID required}
+      AISOC_TKG_PROVISION_KEY_FILE: /run/secrets/tkg-admin
+      AISOC_TKG_ORIGIN_SERVER55: ${AISOC_TKG_ORIGIN_SERVER55:-http://soorin-tkg:1516}
+      AISOC_TKG_CA_FILE: /run/ca/tkg.pem
+    volumes:
+      - type: bind
+        source: ${AISOC_TKG_PROVISION_KEY_HOST:?private provisioning token file required}
+        target: /run/secrets/tkg-admin
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${AISOC_TKG_READER_DIR:-/etc/aisoc/tkg/reader}
+        target: /run/secrets/tkg/reader
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${AISOC_TKG_INGEST_DIR:-/etc/aisoc/tkg/ingest}
+        target: /run/secrets/tkg/ingest
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${AISOC_TKG_DIAGNOSTICS_DIR:-/etc/aisoc/tkg/diagnostics}
+        target: /run/secrets/tkg/diagnostics
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${AISOC_TKG_CA_FILE_HOST:?TKG CA file required}
+        target: /run/ca/tkg.pem
+        read_only: true
+        bind: {create_host_path: false}
