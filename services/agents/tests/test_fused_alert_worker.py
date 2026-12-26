@@ -206,10 +206,16 @@ async def test_evidence_signature_splits_live_outcomes():
 
 async def test_evidence_signature_keeps_same_outcome_stable():
     first = build_state(_fused(llm_payload={"alert_fields": {"status_code": 200}}))
-    duplicate = build_state(_fused(llm_payload={"alert_fields": {"status_code": 202}}))
+    # Retransmission can change the row ID and numeric representation.
+    duplicate = build_state(_fused(id="44444444-4444-4444-4444-444444444444",
+                                   llm_payload={"alert_fields": {"status_code": "200"}}))
+    accepted = build_state(_fused(llm_payload={"alert_fields": {"status_code": 202}}))
 
     assert first is not None
     assert duplicate is not None
+    assert accepted is not None
+    # Accepted for processing is distinct from a completed request.
+    assert worker_mod.evidence_signature(first) != worker_mod.evidence_signature(accepted)
     assert worker_mod.evidence_signature(first) == worker_mod.evidence_signature(duplicate)
 
 

@@ -35,8 +35,10 @@ try {
     CREATE ROLE ${syncRole};
     CREATE ROLE aisoc_tkg_reconcile;
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO aisoc_app;
-    CREATE TABLE tenants(id uuid PRIMARY KEY);
-    CREATE TABLE connectors(tenant_id uuid,id uuid PRIMARY KEY);
+    CREATE TABLE tenants(id uuid PRIMARY KEY,name text,is_active boolean NOT NULL DEFAULT true);
+    CREATE TABLE correlation_observations(tenant_id uuid,observation_key text,alert_ids uuid[]);
+    CREATE TABLE connectors(tenant_id uuid,id uuid PRIMARY KEY,
+        connector_type text DEFAULT 'splunk',is_enabled boolean NOT NULL DEFAULT true);
     CREATE TABLE aisoc_cases(id uuid PRIMARY KEY,tenant_id uuid,alert_ids uuid[] DEFAULT '{}',
         case_number text,title text,severity text DEFAULT 'high',status text DEFAULT 'new',
         creation_method text DEFAULT 'manual',created_at timestamptz DEFAULT now());
@@ -82,6 +84,7 @@ try {
   await run(migration);
   await run(await read('services/api/migrations/100_tkg_source_observation_projection.sql'));
   await run(await read('services/api/migrations/101_tkg_delivery_diagnostics.sql'));
+  await run(await read('services/api/migrations/137_tkg_workspace_provisioning.sql'));
   await run(provisioning);
   await run(provisioning);
   // Exercise the new least-privilege grants as the actual sync role.
@@ -254,7 +257,7 @@ try {
     INSERT INTO workspace_tkg_bindings
       (id,tenant_id,instance,tkg_tenant,kb_id,source_id,source_system,source_instance,
        connector_id,enabled,auto_ingest,derived_knowledge)
-    VALUES (${id(17)},${tenant},'fixture','owner',${id(18)},${id(19)},'splunk','other',${id(16)},true,true,true);
+    VALUES (${id(17)},${tenant},'fixture','owner',${id(9)},${id(19)},'splunk','other',${id(16)},true,true,true);
     SET ROLE aisoc_app;
     BEGIN;
     INSERT INTO alerts(id,tenant_id,connector_id,connector_type,case_id)

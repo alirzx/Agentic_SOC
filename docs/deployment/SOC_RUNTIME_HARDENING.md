@@ -148,7 +148,7 @@ The merge and follow-up fixes subsequently reached both remote `main` branches a
 - Both Recon profiles default to 1,024 planner output tokens. Explicit zero provider usage reconciles only when both split counts are present and the total is consistent. Missing or ambiguous metadata retains its admission charge.
 - The local run cache now expires entries using the configured TTL. Publishing a stage preserves expiry. The alternate Router was outside this patch. Verify the active route from Server 55's resolved configuration.
 - Current TKG coverage counts eligible alert and binding pairs. The new `last_bound_delivery_updated_at` field describes the most recent row update among currently bound eligible deliveries. The legacy `last_materialized` field remains a compatibility alias. Neither field records first materialization. Historical evidence remains independently tied to its original run and workspace.
-- The release workflow now includes the hardening, progress, polling, and Workflow SOC regressions plus hermetic cost, proxy and migration tests. All existing jobs and release-gate dependencies remain. The checkout warning for `.baseline-check` comes from a mode-160000 Gitlink introduced in `abe16015`, with no submodule mapping. Its ownership and purpose are unverified, so it remains in the tree.
+- The release workflow now includes the hardening, progress, polling, and Workflow SOC regressions plus hermetic cost, proxy and migration tests. All existing jobs and release-gate dependencies remain. A05.3 removed the unmapped .baseline-check Gitlink from abe16015. Its target 19a0ceeb is already an ancestor of main and the directory contained no files.
 
 ### Pending Server 55 evidence
 

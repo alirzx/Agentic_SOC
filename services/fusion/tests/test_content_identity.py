@@ -163,7 +163,10 @@ async def test_concurrent_posts_share_alert_and_one_outbox_then_preserve_next_oc
             assert window["occurrence_count"] == 2
         finally:
             async with pool.acquire() as conn, conn.transaction():
-                for table in ("alert_occurrences", "tkg_alert_deliveries", "alerts", "workspace_tkg_bindings", "connectors"):
+                for table in (
+                    "alert_occurrences", "tkg_alert_deliveries", "alerts", "workspace_tkg_bindings",
+                    "connectors", "workspace_tkg_connector_owners", "workspace_tkg_kbs",
+                ):
                     await conn.execute(f"DELETE FROM {table} WHERE tenant_id=$1", tid)
                 await conn.execute("DELETE FROM tenants WHERE id=$1", tid)
 
