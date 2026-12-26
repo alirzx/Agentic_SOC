@@ -2,22 +2,24 @@
 
 This workflow targets the existing `aisoc-demo` Compose project and preserves its PostgreSQL, Redis, Kafka and ZooKeeper containers, named volumes, and independently deployed `soorin-privacy-v2` production Gateway.
 
-For A05.1 and A05.2 use the [three-repository release manifest](A05-release.md) first. The RC route list and rollout below describe the previous candidate.
+For A05.3 use the [three-repository release manifest](A05-release.md) first. Use its main revision checks and activation order.
 
-## A05-RC selective candidate
+## A05.3 selective candidate
 
-This section takes precedence over the broad build and Web rebuild examples below for this candidate. Only source and local mocked behavior have been qualified. No production credentials, registry digest, deployment or provider acceptance are implied. Use the [engineering checkpoint](../engineering/hermes-integration-v1/A04-operations.md#a05-rc-checkpoint) and the two feature checkouts. Confirm both full SHAs against the release record and both remotes. Preserve existing private configuration and inventory running image IDs, including enabled TKG workers and any previous engine.
+This section takes precedence over the broad build and Web rebuild examples below for this candidate. Only source and local mocked behavior have been qualified. No production credentials, registry digest, deployment or provider acceptance are implied. Use the [engineering checkpoint](../engineering/hermes-integration-v1/A04-operations.md#a05-rc-checkpoint) and the three main checkouts. Confirm all three full SHAs against the release record and both remotes. Preserve existing private configuration and inventory running image IDs, including enabled TKG workers and any previous engine.
 
 ### Image sequence
 
-1. Use the [pinned Hermes recipe](https://github.com/SoorinSecurity/SOC_HermesAgent_engine/blob/dd914653bcf527d9e0739ff3efe8a017976fb8b1/soc_engine/README.md#a02-sealed-build-and-acceptance), starting at the upstream base build block. Build the clean v1.0.7 archive with its generated install stamp and original multi-stage Dockerfile targeting runtime. The host only writes JSON. PM provides Python 3.14.9 inside the image. Require SQLite at least 3.51.3, the upstream build targets 3.53.4. Do not upgrade the host or SOC interpreters.
+1. Use the [pinned Hermes recipe](https://github.com/SoorinSecurity/SOC_HermesAgent_engine/blob/2cd4ec38cf1e55b08d74b4ca8bab4be2ab57fe83/soc_engine/README.md#a02-sealed-build-and-acceptance), starting at the upstream base build block. Build the clean v1.0.7 archive with its generated install stamp and original multi-stage Dockerfile targeting runtime. The host only writes JSON. PM provides Python 3.14.9 inside the image. Require SQLite at least 3.51.3, the upstream build targets 3.53.4. Do not upgrade the host or SOC interpreters.
 2. Verify the approved base manifest and supply its actual repository digest as HERMES_BASE. Build the SOC child from the pinned engine checkout. Require the child build gate and isolated `verify_build --image` probe, interpreter and SQLite reports, provenance, SBOM and vulnerability review. Preload the approved engine repository digest on the target. The overlay never pulls. Obtain a new independent random alphanumeric service credential of 32–256 characters from the secret manager. Keep the source file outside Git and readable only by authorized processes including UID 10001. Compose file secrets may preserve host permissions. Test actual read access from all three container users without printing the key. Do not reuse DLP, TKG or model credentials.
 3. From a clean SOC checkout export the existing private file paths and approved mirrors. Keep the effective HTTPS APT mirrors identical in the shell and Compose so the probe checks the build sources. Use the existing trusted PyPI index without embedded credentials. Preserve signatures, certificate verification, expiry checks and BuildKit cache. Use a dedicated clean build context without ignored local files or secrets. Run only the following build commands in the authorized server stage.
 
 ```bash
 set -eu
 export SOC_HERMES_OVERLAY=on
-export SOC_TKG_OVERLAY=private-ca  # use on if the existing TKG deployment uses public trust
+export SOC_TKG_OVERLAY=private-ca SOC_TKG_PROVISION_OVERLAY=on
+export AISOC_TKG_PROVISION_ENABLED=false AISOC_TKG_PROVISION_BACKFILL=false
+test "$(git rev-parse HEAD)" = "${SOC_REV:?approved revision required}"
 export AISOC_TAG="$(git rev-parse HEAD)"
 export DOCKER_BUILDKIT=1 COMPOSE_PARALLEL_LIMIT=1
 : "${SOC_ENGINE_IMAGE:?approved engine repository digest required}"
@@ -28,24 +30,24 @@ bash scripts/server55_soc_build.sh config
 bash scripts/server55_soc_build.sh build-candidate
 ```
 
-The helper uses project aisoc-demo and its existing SOC_COMPOSE_ENV and SOC_RUNTIME_OVERRIDE paths. The private override remains last after the demo, privacy network and CA, TKG network and optional CA, and hermes-production overlays. Never add hermes-runtime or hermes-evaluation to this stack. The candidate command checks the project, networks and mounts, enforces revision tags and inactive routes, probes Debian, snapshots running images, then builds Agents, API and Web serially. Verify the three new local IDs. Sync and Reconcile reference the exact API image. AISOC_TAG also affects unrelated definitions, so never issue a blanket Compose up or pull. The coordinated release also needs the separate TKG app build.
+The helper uses project aisoc-demo and its existing SOC_COMPOSE_ENV and SOC_RUNTIME_OVERRIDE paths. The private override remains last after the demo, privacy network and CA, TKG network, TKG CA, tkg-provisioning and hermes-production overlays. Never add hermes-runtime or hermes-evaluation to this stack. The candidate command checks the project, networks and mounts, enforces revision tags and inactive routes, probes Debian, snapshots running images, then builds Agents, API and Web serially. Verify the three new local IDs. Sync and Reconcile reference the exact API image. AISOC_TAG also affects unrelated definitions, so never issue a blanket Compose up or pull. The coordinated release also needs the separate TKG app build.
 
 ### Rendered network and configuration policy
 
 | Services | aisoc-demo | aisoc-privacy external | aisoc-tkg external | hermes_internal |
 | --- | --- | --- | --- | --- |
 | API and Agents | yes | yes | yes | yes |
-| tkg-sync and tkg-reconcile | yes | no | yes | no |
+| tkg-sync, tkg-reconcile and tkg-provision | yes | no | yes | no |
 | agent-engine | no | no | no | yes |
 | Remaining SOC services | yes | no | no | no |
 
 The engine uses internal DNS at `http://agent-engine:8097`, one replica and no published ports. This is a private bearer-authenticated HTTP link. Reassess transport security before extending it beyond the isolated host. The overlay sets SOC_ENGINE_MODE to operational, SOC_ENGINE_BIND to 0.0.0.0 and SOC_ENGINE_CONCURRENCY to one. It mounts SOC_ENGINE_KEY_FILE at /run/secrets/soc_engine_key. Require UID/GID 10001, read-only root, no capabilities, no new privileges, bounded tmpfs, one CPU, 1 GiB and 64 PIDs. Preserve external network names, DNS aliases, CA paths and signing keys. API and Agents keep TKG reader mounts. Sync keeps ingest and Reconcile keeps diagnostics.
 
-Only API and Agents receive AISOC_RUNTIME_URL, AISOC_RUNTIME_KEY_FILE, AISOC_RUNTIME_HERMES_ENABLED=true, AISOC_RUNTIME_BACKEND=native, AISOC_RUNTIME_OPERATIONAL=false, AISOC_RUNTIME_WORKSPACES=[] and AISOC_RUNTIME_ROUTES={}. Require existing remote HTTPS privacy with AISOC_LLM_PRIVACY_ENABLED=1 and AISOC_LLM_PRIVACY_REQUIRED=1. Keep human traces disabled and local model variables absent. Unreadable configured keys block startup. For a later authorized pilot, change all three authorization fields together in a reviewed per-service private override. Set operational true, workspaces to a JSON list of approved canonical tenant UUIDs and routes to a JSON map such as `{"auto":"hermes"}` on Agents or `{"api":"hermes"}` on API. Agents also accepts summary and copilot. Leave other routes native. Revalidate config and reset all three fields for rollback.
+Only API and Agents receive AISOC_RUNTIME_URL, AISOC_RUNTIME_KEY_FILE, AISOC_RUNTIME_HERMES_ENABLED=true, AISOC_RUNTIME_BACKEND=native, AISOC_RUNTIME_OPERATIONAL=false, AISOC_RUNTIME_WORKSPACES=[] and AISOC_RUNTIME_ROUTES={}. Require existing remote HTTPS privacy with AISOC_LLM_PRIVACY_ENABLED=1 and AISOC_LLM_PRIVACY_REQUIRED=1. Keep human traces disabled and local model variables absent. Unreadable configured keys block startup. For a later authorized pilot, change all three authorization fields together in a reviewed per-service private override. Set operational true, workspaces to a JSON list of approved canonical tenant UUIDs and routes to a JSON map such as `{"auto":"hermes"}` on Agents or `{"api":"hermes"}` on API. Authorize only reviewed [workloads](../engineering/hermes-integration-v1/A05-workloads.md) for each service. Keep unselected routes native. Revalidate config and reset all three fields for rollback.
 
 ### Restored database and acceptance
 
-Compare the actual server migration ledger by **filename** with the 144 forward SQL files. Exclude 074_three_layer_dedup_down.sql. The tree matches reviewed main. Reconciliation adds 115–118 correlation and MITRE catalogs and seeds, 119–121 deduplication, evidence windows and worker status, 122–125 case merge/split, TKG scope, entities and Splunk rule context, 126–130 streaming reassessment, connector deletion, rebuild and indexes, 131–135 witness backfill, membership guards and cleanup, and 136 forced tenant RLS. Review data changes and lock windows before rollout. Main also corrected the 077 outcome comment and changed 093 defaults, timestamps, nullability and owner membership insertion. A prior 093 ledger entry will skip those changes. Compare actual schema and memberships, block cutover on drift and prepare a separately reviewed forward repair. Never delete ledger rows or mark scripts applied manually.
+Compare the actual server migration ledger by **filename** with the 145 forward SQL files. Exclude 074_three_layer_dedup_down.sql. The tree matches reviewed main. Reconciliation adds 115–118 correlation and MITRE catalogs and seeds, 119–121 deduplication, evidence windows and worker status, 122–125 case merge/split, TKG scope, entities and Splunk rule context, 126–130 streaming reassessment, connector deletion, rebuild and indexes, 131–135 witness backfill, membership guards and cleanup, and 136 forced tenant RLS and 137 workspace provisioning. Review data changes and lock windows before rollout. Main also corrected the 077 outcome comment and changed 093 defaults, timestamps, nullability and owner membership insertion. A prior 093 ledger entry will skip those changes. Compare actual schema and memberships, block cutover on drift and prepare a separately reviewed forward repair. Never delete ledger rows or mark scripts applied manually.
 
 Restore a verified backup into a new isolated database with no route to production. Record database identity, migration ledger, grants, ownership, per-tenant counts and representative checksums for alerts, correlations, cases, memberships, cost rows, investigation history, TKG bindings and receipts. Verify restoration and rollback before proceeding. Set DATABASE_URL only in an isolated restore environment file using the migration owner with required schema, DDL and backfill access. Check the resolved host and database from the disposable network. Run the API image twice with the following command, expecting zero pending files on the second pass.
 

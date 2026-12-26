@@ -1,23 +1,43 @@
-# A05.1 and A05.2 coordinated source manifest
+# A05.3 coordinated source manifest
 
-No rollout authorization. No images or registry digests supplied. Resolve the immutable SOC release revision with `git log -1 --format=%H -- docs/deployment/A05-release.md` on this candidate. Require its direct parent to be the source revision below and only documentation and disabled example settings in the release commit. Record the resolved commit as AISOC_TAG and compare all three full revisions against both remotes before building.
+No rollout authorization or registry digests are supplied here. The following immutable main commits identify the reviewed build inputs. An operator must independently record the full CI-qualified release SHA for each checkout, including any subsequent documentation commit. Never infer approval from a moving branch or the number of parents of a merge. Require both main remotes to contain each approved SHA. Requalify any source or deployment changes after these baselines.
 
-|Repository|Qualified source|Branch|
+|Repository|Reviewed baseline on main|Required checks|
 |---|---|---|
-|Agentic_SOC|82398d873eaabd225e3b47d2364fd8e70cfb34b6|feat/soc-hermes-runtime-foundation-v1|
-|SOC_HermesAgent_engine|47adab7c6707324c696d6b92271a24323a7266eb|feat/soc-hermes-runtime-foundation-v1|
-|Soorin_Bidirectional_Temporal_Knowledge_Graph|deb2043a0134fe2bcc22a847accddf12bc792d2b|feat/soc-workspace-kb-provisioning-v1|
+|Agentic_SOC|144a92987eda9f3dc42cb70d629001aaba3fdf65|SOC TKG release checks including PostgreSQL and deployment config|
+|SOC_HermesAgent_engine|2cd4ec38cf1e55b08d74b4ca8bab4be2ab57fe83|SOC engine / protected-runtime and applicable upstream checks|
+|Soorin_Bidirectional_Temporal_Knowledge_Graph|eb3a0c6ae14298b4555fcffc4ccc808bc46220bb|CI including formatting, Clippy, tests and build|
+
+From the clean SOC root, set SOC_REV, HERMES_REV and TKG_REV from the approved release record. Refresh origin/main and personal/main explicitly for each repository first. Stop on any mismatch. Review any baseline diff before approval. A queued or cancelled upstream job is not a pass.
+
+```bash
+set -eu
+verify_source() {
+  local repo="$1" rev="$2" base="$3"
+  test "$(git -C "$repo" rev-parse --verify "$rev^{commit}")" = "$rev"
+  test "$(git -C "$repo" rev-parse HEAD)" = "$rev"
+  test -z "$(git -C "$repo" status --porcelain)"
+  git -C "$repo" merge-base --is-ancestor "$base" "$rev"
+  git -C "$repo" merge-base --is-ancestor "$rev" refs/remotes/origin/main
+  git -C "$repo" merge-base --is-ancestor "$rev" refs/remotes/personal/main
+  git -C "$repo" diff --stat "$base" "$rev"
+}
+verify_source . "${SOC_REV:?}" 144a92987eda9f3dc42cb70d629001aaba3fdf65
+verify_source ../SOC_HermesAgent_engine "${HERMES_REV:?}" 2cd4ec38cf1e55b08d74b4ca8bab4be2ab57fe83
+verify_source ../soorin_bi_TKG/utopia "${TKG_REV:?}" eb3a0c6ae14298b4555fcffc4ccc808bc46220bb
+python3 scripts/check_engine_contract.py --hermes ../SOC_HermesAgent_engine
+```
 
 ## Build in order
 
-1. Follow the [sealed Hermes recipe](https://github.com/SoorinSecurity/SOC_HermesAgent_engine/blob/47adab7c6707324c696d6b92271a24323a7266eb/soc_engine/README.md#a02-sealed-build-and-acceptance) from the upstream archive and generated install stamp at v1.0.7 (364f6582025d4c9c85690e1030924699f175b02d). Build target runtime. Verify lock hashes, PM Python 3.14.9, SQLite 3.53.4, provenance, scans and SBOM. Build the child with `docker build -f soc_engine/Dockerfile --build-arg HERMES_BASE="$HERMES_BASE" -t "soc-hermes-engine:$(git rev-parse HEAD)" .` and run verify_build --image as documented. Require independent verified registry digests for HERMES_BASE and SOC_ENGINE_IMAGE. No host interpreter changes.
+1. Follow the [sealed Hermes recipe](https://github.com/SoorinSecurity/SOC_HermesAgent_engine/blob/2cd4ec38cf1e55b08d74b4ca8bab4be2ab57fe83/soc_engine/README.md#a02-sealed-build-and-acceptance) from the upstream archive and generated install stamp at v1.0.7 (364f6582025d4c9c85690e1030924699f175b02d). Build target runtime. Verify lock hashes, PM Python 3.14.9, SQLite 3.53.4, provenance, scans and SBOM. Build the child with `docker build -f soc_engine/Dockerfile --build-arg HERMES_BASE="$HERMES_BASE" -t "soc-hermes-engine:$(git rev-parse HEAD)" .` and run verify_build --image as documented. Require independent verified registry digests for HERMES_BASE and SOC_ENGINE_IMAGE. No host interpreter changes.
 2. Build TKG app only from its checkout with `docker build -f docker/Dockerfile --build-arg SOORIN_BUILD_REVISION="$(git rev-parse HEAD)" --build-arg CARGO_BUILD_JOBS=1 -t "soorin-app:$(git rev-parse HEAD)" .`. Verify docker.arvancloud.ir Node 20-slim, Rust 1.99.1-slim-bookworm and Debian bookworm-slim base manifests. Pin the reviewed result in SOORIN_IMAGE. Preserve database and all model images.
-3. Build SOC Agents, API and Web serially. Verify python:3.11-slim and node:20-alpine base manifests and retain approved mirrors. API supplies Sync, Reconcile and Provision. Web uses repository root and apps/web/Dockerfile. Preserve all unrelated services, external networks and volumes. Use clean contexts and private inputs outside Git. Follow the [build controls and isolated restore](SERVER55_SOC_BUILD.md) with the following additions.
+3. Build SOC Agents, API and Web serially. Keep operational routing, provisioning and backfill disabled for the build. The overlay selects configuration only. Verify python:3.11-slim and node:20-alpine base manifests and retain approved mirrors. API supplies Sync, Reconcile and Provision. Web uses repository root and apps/web/Dockerfile. Preserve all unrelated services, external networks and volumes. Use clean contexts and private inputs outside Git. Follow the [build controls and isolated restore](SERVER55_SOC_BUILD.md) with the following additions.
 
 ```bash
 set -eu
 export AISOC_TAG="$(git rev-parse HEAD)" COMPOSE_PARALLEL_LIMIT=1 DOCKER_BUILDKIT=1
-test "$(git rev-parse HEAD^)" = 82398d873eaabd225e3b47d2364fd8e70cfb34b6
+test "$AISOC_TAG" = "${SOC_REV:?}"
 export SOC_HERMES_OVERLAY=on SOC_TKG_OVERLAY=private-ca SOC_TKG_PROVISION_OVERLAY=on
 export SOC_COMPOSE_ENV="${SOC_COMPOSE_ENV:?}" SOC_RUNTIME_OVERRIDE="${SOC_RUNTIME_OVERRIDE:?}"
 bash scripts/server55_soc_build.sh config

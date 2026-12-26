@@ -135,7 +135,7 @@ Fresh migrations applied 122 then zero. A second disposable database applied the
 
 ## A05-RC checkpoint
 
-Use the [selective Server 55 procedure](../../deployment/SERVER55_SOC_BUILD.md#a05-rc-selective-candidate) for the next authorized stage. The earlier host-only instructions remain evaluation procedures.
+Use the [selective Server 55 procedure](../../deployment/SERVER55_SOC_BUILD.md#a053-selective-candidate) for the next authorized stage. The earlier host-only instructions remain evaluation procedures.
 
 | Input | Reviewed identity |
 | --- | --- |
