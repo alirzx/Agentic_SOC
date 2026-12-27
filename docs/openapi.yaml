@@ -1899,10 +1899,12 @@ paths:
       summary: Test Existing Connector
       description: "Run a live ``test_connection`` against a saved connector instance.\n\
         \nFlow:\n\n1. Fetch the row, scoped to the caller's tenant.\n2. Decrypt ``auth_config``\
-        \ via the vault.\n3. Forward to the connectors microservice with both the\
-        \ decrypted\n   credentials and the non-secret ``connector_config``.\n4. Update\
-        \ the row's ``health_status`` / ``last_health_check`` based on\n   the verdict\
-        \ so the dashboard reflects reality."
+        \ via the vault.\n3. Overlay any non-blank fields from the optional request\
+        \ body so\n   Configure can test an edited URL or query without retyping secrets.\n\
+        4. Forward to the connectors microservice with both the decrypted\n   credentials\
+        \ and the non-secret ``connector_config``.\n5. Update the row's ``health_status``\
+        \ / ``last_health_check`` based on\n   the verdict so the dashboard reflects\
+        \ reality."
       operationId: test_existing_connector_api_v1_connectors__connector_id__test_post
       security:
       - HTTPBearer: []
@@ -16561,6 +16563,10 @@ components:
           additionalProperties: true
           type: object
           title: Connector Config
+        auth_public:
+          additionalProperties: true
+          type: object
+          title: Auth Public
         health_status:
           type: string
           title: Health Status
@@ -16662,15 +16668,22 @@ components:
       description: 'Public projection of a ``Connector`` row.
 
 
-        ``auth_config`` is intentionally **omitted**. Even decrypted credentials
+        Secret ``auth_config`` values (passwords, tokens, keys) are intentionally
 
-        should never round-trip back to the wizard — the user typed them once
+        **omitted**. The operator typed them once and they stay in the vault.
 
-        and they belong inside the vault from then on. Wizard-driven re-edit
+        Re-edit leaves those inputs blank; a blank secret means "keep the saved
 
-        flows reset specific secret fields rather than reading the existing
+        value".
 
-        ones.
+
+        ``auth_public`` returns the non-secret identity fields that the schema
+
+        stores in the vault anyway (Splunk URL, username, and similar). Those
+
+        are not credentials, and Configure has to show them or the form opens
+
+        empty after a successful save.
 
 
         ``connector_config`` *is* included because it holds non-secret runtime

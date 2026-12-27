@@ -26,8 +26,8 @@ pnpm aisoc:purge-demo
 | Verify SSL | **off** |
 
 After save, use **Configure** on the connector card to edit Custom SPL (or other
-settings) without deleting the instance. Leave password blank to keep the
-vaulted secret.
+settings) without deleting the instance. The saved Splunk URL and username are
+shown again. Leave password blank to keep the vaulted secret.
 
 ```spl
 search index=agentic*

@@ -1333,21 +1333,28 @@ interface AddConnectorModalProps {
 }
 
 /**
- * Prefill non-secret fields from a saved connector's ``connector_config``.
- * Secrets always start empty so Configure never echoes vaulted values.
+ * Prefill Configure from a saved connector.
+ *
+ * ``connector_config`` holds poll knobs and Custom SPL. Non-secret identity
+ * fields (Splunk URL, username) live in the vault and come back as
+ * ``authPublic``. Passwords and tokens stay blank — leave blank to keep.
  */
-function buildEditValues(
+export function buildEditValues(
   fields: ConnectorSchemaField[],
   connector: Connector,
 ): Record<string, string | number | boolean> {
   const values = buildInitialValues(fields);
   const cfg = connector.config ?? {};
+  const authPublic = connector.authPublic ?? {};
   for (const field of fields) {
     if (field.type === 'secret') {
       values[field.name] = '';
       continue;
     }
-    const raw = cfg[field.name];
+    const raw =
+      field.auth === true
+        ? (authPublic[field.name] ?? cfg[field.name])
+        : (cfg[field.name] ?? authPublic[field.name]);
     if (raw === undefined || raw === null) continue;
     if (field.type === 'boolean') {
       values[field.name] = Boolean(raw);
@@ -1523,15 +1530,18 @@ export function AddConnectorModal({
     try {
       const { auth_config, connector_config } = partitionFormValues(selected.fields, values);
       const authPatch = omitBlankAuthLeaves(auth_config);
-      // Edit + blank secrets → test the saved vaulted credentials so the
-      // operator can validate Custom SPL / URL changes without retyping
-      // the password. New secrets or create-mode → inline test.
+      // Edit tests the saved instance and overlays the form. Blank password
+      // / token keep the vaulted secret, so a URL or Custom SPL change can
+      // be checked without retyping credentials. Create still tests inline.
       const result =
-        isEditMode && editingConnector && Object.keys(authPatch).length === 0
-          ? await connectorsApi.test(editingConnector.id)
+        isEditMode && editingConnector
+          ? await connectorsApi.test(editingConnector.id, {
+              auth_config: authPatch,
+              connector_config,
+            })
           : await connectorsApi.testInline({
               connector_type: selected.connector_id,
-              auth_config: isEditMode ? authPatch : auth_config,
+              auth_config,
               connector_config,
             });
       setTestResult(result);

@@ -62,6 +62,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Configure reopened empty after saving a Splunk connector.** URL and
+  username are vaulted with the password, and the API never returned them, so
+  Edit showed blank identity fields even though the save succeeded. List/get
+  now include `auth_public` (URL, username) and still omit secrets. Configure
+  prefills those fields; password/token stay blank. Test on edit overlays the
+  form onto the saved credentials.
 - **SiemInvestigateAgent AttributeError on every SPL proposal.** After a
   successful LLM call the agent treated ``CallRecord`` as a dict
   (``.get("total_tokens")``), raised ``AttributeError``, discarded the SPL

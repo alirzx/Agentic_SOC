@@ -3551,6 +3551,8 @@ export interface Connector {
   tenantId?: string;
   category?: string;
   config?: Record<string, unknown>;
+  /** Non-secret vaulted identity fields (URL, username). Secrets are never included. */
+  authPublic?: Record<string, unknown>;
   lastSync?: string;
   /** Number of alerts ingested through this connector. */
   alertCount?: number;
@@ -3664,6 +3666,7 @@ interface BackendConnectorResponse {
   category: string;
   is_enabled: boolean;
   connector_config: Record<string, unknown>;
+  auth_public?: Record<string, unknown>;
   health_status: string;
   last_health_check: string | null;
   last_sync: string | null;
@@ -3754,6 +3757,7 @@ function mapBackendConnector(row: BackendConnectorResponse): Connector {
     enabled: row.is_enabled,
     tenantId: row.tenant_id,
     config: row.connector_config,
+    authPublic: row.auth_public ?? {},
     lastSync: row.last_sync ?? undefined,
     alertCount: row.events_ingested,
     alertsIngested: row.events_ingested,
@@ -3912,10 +3916,18 @@ export const connectorsApi = {
     return mapBackendConnector(row);
   },
 
-  /** Run "Test connection" against a saved instance. */
-  test: (id: string) =>
+  /** Run "Test connection" against a saved instance.
+   *
+   * Optional overlay lets Configure test an edited URL or query while blank
+   * secrets keep the vaulted password/token. Card-level Test sends no body.
+   */
+  test: (
+    id: string,
+    overlay?: { auth_config?: Record<string, unknown>; connector_config?: Record<string, unknown> },
+  ) =>
     request<ConnectorTestResult>(`/api/v1/connectors/${id}/test`, {
       method: 'POST',
+      ...(overlay ? { body: JSON.stringify(overlay) } : {}),
     }),
 
   /** Kick one scheduler poll (runs in background; refresh list for counters). */

@@ -523,6 +523,79 @@ def test_build_connector_response_recovers_corrupt_config_array() -> None:
     assert actual.freshness.status == "green"
 
 
+def test_public_auth_fields_returns_splunk_url_and_username_not_secrets() -> None:
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from app.api.v1.endpoints.connectors import _build_connector_response
+
+    row = MagicMock()
+    row.id = uuid4()
+    row.tenant_id = uuid4()
+    row.name = "Splunk SIEM CAO"
+    row.connector_type = "splunk"
+    row.category = "siem"
+    row.is_enabled = True
+    row.connector_config = {"custom_search": "search index=agentic*"}
+    row.auth_config = {
+        "base_url": "vault:v1:url",
+        "username": "vault:v1:user",
+        "password": "vault:v1:pass",
+        "token": "vault:v1:token",
+    }
+    row.health_status = "healthy"
+    row.last_health_check = None
+    row.last_sync = None
+    row.events_ingested = 1
+    row.events_dropped = 0
+    row.error_count = 0
+    row.schema_fingerprint = None
+    row.last_schema_drift_at = None
+    row.last_drift_details = None
+    row.last_event_at = None
+    row.last_event_kind = None
+    row.oauth_provisioned = False
+    row.allowed_capabilities = None
+    row.tags = []
+    row.created_at = datetime.now(UTC)
+    row.updated_at = datetime.now(UTC)
+
+    vault = MagicMock()
+    vault.decrypt_dict.return_value = {
+        "base_url": "https://192.168.0.10:8089",
+        "username": "admin",
+        "password": "super-secret",
+        "token": "tok-secret",
+    }
+    with patch("app.api.v1.endpoints.connectors.get_vault", return_value=vault):
+        actual = _build_connector_response(row)
+
+    assert actual.auth_public == {
+        "base_url": "https://192.168.0.10:8089",
+        "username": "admin",
+    }
+    assert "password" not in actual.auth_public
+    assert "token" not in actual.auth_public
+    dumped = actual.model_dump()
+    assert "super-secret" not in str(dumped)
+    assert "tok-secret" not in str(dumped)
+
+
+def test_overlay_auth_config_keeps_blank_secrets() -> None:
+    from app.api.v1.endpoints.connectors import _overlay_auth_config
+
+    merged = _overlay_auth_config(
+        {
+            "base_url": "https://old.example:8089",
+            "username": "admin",
+            "password": "saved-password",
+        },
+        {"base_url": "https://192.168.0.10:8089", "password": "", "username": "admin"},
+    )
+    assert merged["base_url"] == "https://192.168.0.10:8089"
+    assert merged["password"] == "saved-password"
+
+
 # ------------------------------------------------- initial poll on create
 
 

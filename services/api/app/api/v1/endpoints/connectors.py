@@ -72,6 +72,7 @@ from fastapi import (  # noqa: E402
     BackgroundTasks,
     Depends,
     HTTPException,
+    Request,
     status,
 )
 from pydantic import BaseModel, Field  # noqa: E402
@@ -128,11 +129,15 @@ class SplunkRuleContextResponse(BaseModel):
 class ConnectorResponse(BaseModel):
     """Public projection of a ``Connector`` row.
 
-    ``auth_config`` is intentionally **omitted**. Even decrypted credentials
-    should never round-trip back to the wizard — the user typed them once
-    and they belong inside the vault from then on. Wizard-driven re-edit
-    flows reset specific secret fields rather than reading the existing
-    ones.
+    Secret ``auth_config`` values (passwords, tokens, keys) are intentionally
+    **omitted**. The operator typed them once and they stay in the vault.
+    Re-edit leaves those inputs blank; a blank secret means "keep the saved
+    value".
+
+    ``auth_public`` returns the non-secret identity fields that the schema
+    stores in the vault anyway (Splunk URL, username, and similar). Those
+    are not credentials, and Configure has to show them or the form opens
+    empty after a successful save.
 
     ``connector_config`` *is* included because it holds non-secret runtime
     knobs (poll interval, region, log filters) that the wizard surfaces
@@ -146,6 +151,7 @@ class ConnectorResponse(BaseModel):
     category: str
     is_enabled: bool
     connector_config: dict[str, Any] = Field(default_factory=dict)
+    auth_public: dict[str, Any] = Field(default_factory=dict)
     health_status: str
     last_health_check: datetime | None = None
     last_sync: datetime | None = None
@@ -184,6 +190,114 @@ class ConnectorResponse(BaseModel):
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+_SECRET_AUTH_KEY_RE = re.compile(
+    r"(password|passwd|token|secret|api[_-]?key|private[_-]?key|credential)",
+    re.IGNORECASE,
+)
+_CATALOG_FIELD_INDEX: dict[str, dict[str, dict[str, Any]]] | None = None
+
+
+def _catalog_fields_by_connector() -> dict[str, dict[str, dict[str, Any]]]:
+    """Index bundled catalog fields by connector id, then field name."""
+    global _CATALOG_FIELD_INDEX
+    if _CATALOG_FIELD_INDEX is not None:
+        return _CATALOG_FIELD_INDEX
+    index: dict[str, dict[str, dict[str, Any]]] = {}
+    for entry in _load_fallback_catalog():
+        connector_id = entry.get("connector_id")
+        if not isinstance(connector_id, str) or not connector_id:
+            continue
+        fields: dict[str, dict[str, Any]] = {}
+        for field in entry.get("fields") or []:
+            if isinstance(field, dict) and isinstance(field.get("name"), str):
+                fields[field["name"]] = field
+        index[connector_id] = fields
+    _CATALOG_FIELD_INDEX = index
+    return index
+
+
+def _is_public_auth_field(connector_type: str, key: str) -> bool:
+    """True when a vaulted key is safe to show again in Configure.
+
+    Schema ``type=secret`` never leaves the API. Schema ``auth=true`` fields
+    that are not secrets (URL, username) do. Unknown keys are returned only
+    when the name does not look like a credential, so a stale catalog cannot
+    hide a saved URL and also cannot echo a token.
+    """
+    field = _catalog_fields_by_connector().get(connector_type, {}).get(key)
+    if field is not None:
+        if field.get("type") == "secret":
+            return False
+        return bool(field.get("auth"))
+    return _SECRET_AUTH_KEY_RE.search(key) is None
+
+
+def _public_auth_fields(connector: Connector) -> dict[str, Any]:
+    """Decrypt vaulted auth and return only non-secret identity values."""
+    raw = getattr(connector, "auth_config", None)
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    try:
+        decrypted = get_vault().decrypt_dict(raw)
+    except Exception:
+        logger.warning(
+            "connectors.auth_public.decrypt_failed type=%s",
+            _safe_connector_type(str(getattr(connector, "connector_type", "") or "")),
+        )
+        return {}
+    if not isinstance(decrypted, dict):
+        return {}
+    connector_type = str(getattr(connector, "connector_type", "") or "")
+    public: dict[str, Any] = {}
+    for key, value in decrypted.items():
+        if not isinstance(key, str) or not _is_public_auth_field(connector_type, key):
+            continue
+        if isinstance(value, str) and value.startswith("vault:v1:"):
+            continue
+        if isinstance(value, (str, int, float, bool)):
+            public[key] = value
+    return public
+
+
+async def _optional_test_overlay(http_request: Request) -> TestExistingConnectorRequest | None:
+    """Parse an optional JSON overlay. Empty body means test stored config."""
+    raw = await http_request.body()
+    if not raw or not raw.strip():
+        return None
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="test overlay must be JSON",
+        ) from exc
+    if payload is None:
+        return None
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="test overlay must be a JSON object",
+        )
+    return TestExistingConnectorRequest.model_validate(payload)
+
+
+def _overlay_auth_config(
+    stored: dict[str, Any],
+    incoming: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Apply non-blank auth leaves on top of decrypted stored credentials."""
+    merged = dict(stored)
+    if not isinstance(incoming, dict):
+        return merged
+    for key, leaf in incoming.items():
+        if leaf is None:
+            continue
+        if isinstance(leaf, str) and not leaf.strip():
+            continue
+        merged[key] = leaf
+    return merged
 
 
 def _as_config_dict(value: Any) -> dict[str, Any]:
@@ -282,6 +396,7 @@ def _build_connector_response(connector: Connector) -> ConnectorResponse:
         "category": connector.category or "uncategorized",
         "is_enabled": True if connector.is_enabled is None else bool(connector.is_enabled),
         "connector_config": cfg,
+        "auth_public": _public_auth_fields(connector),
         "health_status": connector.health_status or "unknown",
         "last_health_check": connector.last_health_check,
         "last_sync": connector.last_sync,
@@ -403,6 +518,18 @@ class UpdateConnectorRequest(BaseModel):
     auth_config: dict[str, Any] | None = None
     connector_config: dict[str, Any] | None = None
     tags: list[str] | None = None
+
+
+class TestExistingConnectorRequest(BaseModel):
+    """Optional overlay for ``POST /connectors/{id}/test``.
+
+    Configure can change the Splunk URL or Custom SPL and test before Save.
+    Blank secret leaves keep the vaulted password/token. An empty body keeps
+    the previous behaviour: test exactly what is stored.
+    """
+
+    auth_config: dict[str, Any] | None = None
+    connector_config: dict[str, Any] | None = None
 
 
 class TestConnectionRequest(BaseModel):
@@ -1211,6 +1338,7 @@ async def test_existing_connector(
     connector_id: uuid.UUID,
     current_user: Annotated[AuthUser, Depends(require_permission("connectors:write"))],
     db: DBSession,
+    http_request: Request,
 ) -> dict[str, Any]:
     """Run a live ``test_connection`` against a saved connector instance.
 
@@ -1218,9 +1346,11 @@ async def test_existing_connector(
 
     1. Fetch the row, scoped to the caller's tenant.
     2. Decrypt ``auth_config`` via the vault.
-    3. Forward to the connectors microservice with both the decrypted
+    3. Overlay any non-blank fields from the optional request body so
+       Configure can test an edited URL or query without retyping secrets.
+    4. Forward to the connectors microservice with both the decrypted
        credentials and the non-secret ``connector_config``.
-    4. Update the row's ``health_status`` / ``last_health_check`` based on
+    5. Update the row's ``health_status`` / ``last_health_check`` based on
        the verdict so the dashboard reflects reality.
     """
     result = await db.execute(
@@ -1245,10 +1375,20 @@ async def test_existing_connector(
             detail=f"could not decrypt stored credentials: {exc}",
         ) from exc
 
+    if not isinstance(decrypted_auth, dict):
+        decrypted_auth = {}
+    overlay = await _optional_test_overlay(http_request)
+    overlay_auth = overlay.auth_config if overlay is not None else None
+    overlay_cfg = overlay.connector_config if overlay is not None else None
+    test_auth = _overlay_auth_config(decrypted_auth, overlay_auth)
+    test_cfg = _as_config_dict(connector.connector_config)
+    if isinstance(overlay_cfg, dict):
+        test_cfg = {**test_cfg, **overlay_cfg}
+
     verdict = await _proxy_test_connection(
         connector.connector_type,
-        decrypted_auth,
-        connector.connector_config or {},
+        test_auth,
+        test_cfg,
     )
 
     health_status = "healthy" if verdict.get("success") else "unhealthy"
