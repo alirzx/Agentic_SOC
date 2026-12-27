@@ -357,6 +357,10 @@ def _merge_connector_config_update(
         for key in query_scope_fields
     ):
         merged.pop("checkpoint", None)
+        # Next poll must honour earliest_time. The scheduler otherwise seeds
+        # a watermark from last_sync, which stays fresh even when the old
+        # query returned zero rows and would hide the newly selected index.
+        merged["resume_from_earliest"] = True
     return merged
 
 

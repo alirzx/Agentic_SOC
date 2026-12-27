@@ -46,6 +46,13 @@ time to force another poll. Within seconds you should see:
 
 Ongoing: scheduler re-polls every 30 minutes; only *new* notables become new alerts.
 
+The index name in Custom SPL must match the live notable index exactly.
+`index=agentic*` matches `agentic-notable`; `index=agentic_notable` and
+`index=notable` do not. A poll can stay healthy with `Events ingested`
+unchanged when the saved search points at an index that no longer receives
+notables. After you correct Custom SPL, the next poll backfills from
+**Earliest time**.
+
 The saved-search catalog (SPL, macro definitions, correlation annotations) is
 re-read from Splunk once every 24 hours, not on every poll. **Sync** forces a
 fresh read at any time.

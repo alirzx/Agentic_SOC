@@ -63,6 +63,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from app.connectors import CONNECTOR_REGISTRY
 from app.db.connector_repo import (
     ConnectorInstance,
+    clear_resume_from_earliest,
     fetch_enabled_connectors,
     record_backfill_run,
     record_checkpoint,
@@ -85,6 +86,39 @@ from app.pipeline import (
 from app.security.credential_vault import CredentialVault, CredentialVaultError, get_vault
 
 logger = logging.getLogger("aisoc.connectors.scheduler")
+
+# connector_config keys owned by the scheduler / API, never connector kwargs.
+_SCHEDULER_CONFIG_KEYS = frozenset(
+    {
+        "poll_interval_seconds",
+        "checkpoint",
+        "resume_from_earliest",
+    }
+)
+
+
+def _checkpoint_seed(target: ConnectorInstance) -> dict[str, Any] | None:
+    """Return the checkpoint a poll should resume from.
+
+    A missing checkpoint normally falls back to ``last_sync`` so a Configure
+    save cannot reopen a 90-day window. Query-scope edits set
+    ``resume_from_earliest`` so that fallback is skipped and the operator's
+    ``earliest_time`` is used for one backfill poll.
+    """
+    cfg = target.connector_config if isinstance(target.connector_config, dict) else {}
+    cfg_cp = cfg.get("checkpoint")
+    if isinstance(cfg_cp, dict) and (cfg_cp.get("time") or cfg_cp.get("id") or cfg_cp.get("seen")):
+        return cfg_cp
+    if cfg.get("resume_from_earliest"):
+        return None
+    last_sync = getattr(target, "last_sync", None)
+    if last_sync is None:
+        return None
+    return {
+        "time": last_sync.isoformat() if hasattr(last_sync, "isoformat") else str(last_sync),
+        "id": "",
+        "seen": [],
+    }
 
 # How often we re-read the connectors table to pick up new / disabled
 # instances. Tuned to balance UI-perceived latency against DB load — at
@@ -807,7 +841,11 @@ class ConnectorScheduler:
         # Filter out the scheduler-only knobs from connector_config before
         # passing to the constructor — connectors don't accept
         # ``poll_interval_seconds`` (or the ingest ``checkpoint``) as a kwarg.
-        runtime_config = {k: v for k, v in (target.connector_config or {}).items() if k not in {"poll_interval_seconds", "checkpoint"}}
+        runtime_config = {
+            k: v
+            for k, v in (target.connector_config or {}).items()
+            if k not in _SCHEDULER_CONFIG_KEYS
+        }
         kwargs = {**auth, **runtime_config}
 
         started = datetime.now(UTC)
@@ -840,18 +878,7 @@ class ConnectorScheduler:
         setter = getattr(connector, "set_checkpoint", None)
         if callable(setter):
             try:
-                cfg_cp = (target.connector_config or {}).get("checkpoint")
-                if not isinstance(cfg_cp, dict) or not (
-                    cfg_cp.get("time") or cfg_cp.get("id") or cfg_cp.get("seen")
-                ):
-                    ls = getattr(target, "last_sync", None)
-                    if ls is not None:
-                        cfg_cp = {
-                            "time": ls.isoformat() if hasattr(ls, "isoformat") else str(ls),
-                            "id": "",
-                            "seen": [],
-                        }
-                setter(cfg_cp)
+                setter(_checkpoint_seed(target))
             except Exception:  # never let checkpoint seeding break a poll
                 logger.debug("connector.scheduler.checkpoint_seed_failed id=%s", connector_id)
 
@@ -1062,6 +1089,8 @@ class ConnectorScheduler:
             last_event_at=last_event_at,
             last_event_kind=last_event_kind,
         )
+        if (target.connector_config or {}).get("resume_from_earliest"):
+            await self._clear_resume_from_earliest(target.id)
         logger.info(
             "connector.scheduler.poll_complete id=%s type=%s accepted=%d rejected=%d dropped=%d drift=%s elapsed_ms=%d backfill=%s",
             connector_id,
@@ -1167,6 +1196,18 @@ class ConnectorScheduler:
         except Exception:  # pragma: no cover
             logger.exception(
                 "connector.scheduler.record_drift_failed id=%s",
+                connector_id,
+            )
+
+    async def _clear_resume_from_earliest(self, connector_id: uuid.UUID) -> None:
+        if self._engine is None:  # pragma: no cover
+            return
+        try:
+            async with self._engine.begin() as conn:
+                await clear_resume_from_earliest(conn, connector_id)
+        except Exception:  # pragma: no cover
+            logger.debug(
+                "connector.scheduler.clear_resume_from_earliest_failed id=%s",
                 connector_id,
             )
 

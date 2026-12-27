@@ -321,6 +321,29 @@ async def record_checkpoint(
     await connection.execute(stmt)
 
 
+async def clear_resume_from_earliest(
+    connection: Any,
+    connector_id: uuid.UUID,
+) -> None:
+    """Drop the one-shot earliest-time backfill flag after a successful poll."""
+    now = datetime.now(UTC)
+    row = (
+        await connection.execute(
+            select(connectors_table.c.connector_config).where(connectors_table.c.id == connector_id)
+        )
+    ).first()
+    current = normalize_connector_config(row.connector_config if row else None)
+    if "resume_from_earliest" not in current:
+        return
+    current.pop("resume_from_earliest", None)
+    stmt = (
+        update(connectors_table)
+        .where(connectors_table.c.id == connector_id)
+        .values(connector_config=type_coerce(current, JSONB), updated_at=now)
+    )
+    await connection.execute(stmt)
+
+
 async def record_backfill_run(
     connection: Any,
     connector_id: uuid.UUID,

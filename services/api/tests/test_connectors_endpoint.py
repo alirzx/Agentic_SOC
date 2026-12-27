@@ -261,6 +261,7 @@ def test_query_config_change_clears_stale_checkpoint() -> None:
     )
 
     assert "checkpoint" not in merged
+    assert merged["resume_from_earliest"] is True
     assert merged["page_size"] == 500
     assert merged["custom_search"].endswith("head 10 | table _time _raw")
 
@@ -287,6 +288,10 @@ def test_unrelated_config_edits_preserve_checkpoint(incoming, expected_checkpoin
     merged = _merge_connector_config_update(existing, incoming)
 
     assert (merged.get("checkpoint") is checkpoint) is expected_checkpoint
+    if expected_checkpoint:
+        assert "resume_from_earliest" not in merged
+    else:
+        assert merged.get("resume_from_earliest") is True
 
 
 # -------------------------------------------------------- type validation

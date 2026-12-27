@@ -62,6 +62,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Splunk query edits could keep polling an empty window.** Changing Custom
+  SPL already dropped the ingest checkpoint, but the next poll rebuilt a
+  watermark from `last_sync`. After a successful empty poll that timestamp is
+  minutes old, so a corrected index name still returned no historical alerts.
+  Query-scope edits now set `resume_from_earliest` so the next poll uses the
+  configured `earliest_time`.
 - **Configure reopened empty after saving a Splunk connector.** URL and
   username are vaulted with the password, and the API never returned them, so
   Edit showed blank identity fields even though the save succeeded. List/get

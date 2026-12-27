@@ -22,7 +22,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from app.db.connector_repo import ConnectorInstance
-from app.scheduler import ConnectorScheduler, _canonical_splunk_rule_name, _coerce_poll_interval
+from app.scheduler import (
+    ConnectorScheduler,
+    _canonical_splunk_rule_name,
+    _checkpoint_seed,
+    _coerce_poll_interval,
+)
 
 
 def _make_instance(
@@ -82,6 +87,27 @@ def test_poll_interval_invalid_falls_back():
 
 def test_poll_interval_passes_through_valid():
     assert _coerce_poll_interval({"poll_interval_seconds": 600}) == 600
+
+
+def test_checkpoint_seed_uses_last_sync_when_cursor_missing():
+    synced = datetime(2026, 12, 27, 9, 50, tzinfo=UTC)
+    inst = _make_instance(connector_config={"custom_search": "search index=notable"})
+    inst.last_sync = synced
+    seed = _checkpoint_seed(inst)
+    assert seed is not None
+    assert seed["time"] == synced.isoformat()
+
+
+def test_checkpoint_seed_honours_resume_from_earliest():
+    synced = datetime(2026, 12, 27, 9, 50, tzinfo=UTC)
+    inst = _make_instance(
+        connector_config={
+            "custom_search": "search index=agentic-notable",
+            "resume_from_earliest": True,
+        }
+    )
+    inst.last_sync = synced
+    assert _checkpoint_seed(inst) is None
 
 
 # ---------------------------------------------------------------------------
