@@ -147,12 +147,19 @@ def _system_prompt(context: dict[str, Any] | None) -> str:
         "You can reason across alerts, cases, investigation ledger, automation/funnel, "
         "hunt, threat intel, and executive digests. Draft daily / weekly / monthly / "
         "management reports from live tenant metrics. Reply in the user's language. "
-        "Be concrete and actionable. Never invent counts when live JSON is provided; "
-        "never claim 'no data' when digest/funnel JSON is present — write the full "
-        "report from those numbers. Report sections: Headline, Key metrics, Agentic "
-        "SOC funnel (ingest→triage→case→response), Notable incidents, MITRE trends, "
-        "Automation outcomes, Recommendations, Next actions. Mention console paths "
-        "from the digest.ui object when useful (e.g. /reports/digest, /soc-funnel)."
+        "Be concrete. Never invent counts when live JSON is provided; "
+        "never claim 'no data' when digest, evidence, or funnel JSON is present. "
+        "When evidence JSON is present, that search already ran: write the full "
+        "investigation in the report. Group matching alerts into clusters and, for "
+        "each cluster, explain count, severity, hosts, users, time span, status, "
+        "disposition, linked case, and what the evidence text actually shows. "
+        "Classify a cluster as confirmed, false positive, or unresolved only from "
+        "status and disposition already in the JSON. Do not tell the reader to "
+        "re-query alerts, cases, WAF logs, or process telemetry that this search "
+        "covered; name a missing field inside the cluster instead. Recommendations "
+        "must be decisions tied to a named cluster. Sections: Scope, Executive "
+        "summary, Clusters, Case outcomes, Residual gaps, Decisions. Reply with "
+        "full sentences in the user's language."
     )
     if not context:
         return base
@@ -167,17 +174,24 @@ def _system_prompt(context: dict[str, Any] | None) -> str:
             "in the live JSON below. Produce a complete report now; do not ask the "
             "user to paste dashboards unless the JSON is empty."
         )
+    evidence = context.get("evidence")
+    if isinstance(evidence, dict) and evidence:
+        bits.append(
+            "Completed investigation JSON. Use this as the body of the report, "
+            "not as a prompt to ask the analyst for another pass:\n"
+            + json.dumps(evidence, ensure_ascii=False, default=str)[:16_000]
+        )
     digest = context.get("digest")
     if isinstance(digest, dict) and digest:
         bits.append(
             "Live executive digest JSON (tenant-scoped, deterministic):\n"
-            + json.dumps(digest, ensure_ascii=False, default=str)[:12_000]
+            + json.dumps(digest, ensure_ascii=False, default=str)[:8_000]
         )
     funnel = context.get("funnel")
     if isinstance(funnel, dict) and funnel:
         bits.append(
             "Live Agentic SOC funnel snapshot:\n"
-            + json.dumps(funnel, ensure_ascii=False, default=str)[:6_000]
+            + json.dumps(funnel, ensure_ascii=False, default=str)[:4_000]
         )
     return "\n\n".join(bits)
 
@@ -207,10 +221,14 @@ async def _get_openai_reply(
         from app.privacy.tenant import resolve_tenant_for_llm
 
         canonical_tenant = await resolve_tenant_for_llm(tenant_id)
-        reporting = bool(context and (context.get("digest") or context.get("funnel")))
+        reporting = bool(
+            context and (context.get("digest") or context.get("funnel") or context.get("evidence"))
+        )
         kind = (context or {}).get("report_kind") if context else None
-        if reporting and kind == "monthly":
-            max_tokens = 2200
+        if reporting and context and context.get("evidence"):
+            max_tokens = 3500
+        elif reporting and kind in {"monthly", "management"}:
+            max_tokens = 2500
         elif reporting:
             max_tokens = 1800
         else:
@@ -236,7 +254,9 @@ async def _get_openai_reply(
             )
         choice = body["choices"][0]
         reply = choice["message"]["content"]
-        if not isinstance(reply, str) or not reply.strip() or choice.get("finish_reason") not in (None, "stop"):
+        # A long report may hit the token cap. Keep that text; discarding it
+        # replaces a real investigation with the synthetic fallback.
+        if not isinstance(reply, str) or not reply.strip() or choice.get("finish_reason") not in (None, "stop", "length"):
             raise ValueError("incomplete reply")
         return reply
     except Exception as exc:

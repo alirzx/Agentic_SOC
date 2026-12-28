@@ -5,7 +5,12 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from app.services.copilot_digest_context import detect_report_kind, digest_for_llm
+from app.services.copilot_digest_context import (
+    detect_investigation_themes,
+    detect_report_kind,
+    digest_for_llm,
+    requested_window_days,
+)
 from app.services.executive_digest import (
     AlertSummary,
     AutomationSummary,
@@ -33,6 +38,29 @@ def test_detect_report_kind_daily_weekly_management() -> None:
     assert detect_report_kind("یک ریپورت از کارکرد soc ماه گذشته بهم بده") == "monthly"
     assert detect_report_kind("گزارش عملکرد ماهانه SOC") == "monthly"
     assert detect_report_kind("Explain MITRE T1078") is None
+    assert (
+        detect_report_kind(
+            "یه گزارش می‌خوام از 2 ماه اخیر جهت شناسایی حملات shell و webshell"
+        )
+        == "management"
+    )
+
+
+def test_requested_window_days_reads_explicit_lookback() -> None:
+    assert requested_window_days("گزارش از 2 ماه اخیر") == 60
+    assert requested_window_days("گزارش دو ماهه وب‌شل و RCE") == 60
+    assert requested_window_days("last 14 days") == 14
+    assert requested_window_days("ماه گذشته") is None
+    assert requested_window_days("گزارش یک هفته اخیر") == 7
+
+
+def test_detect_investigation_themes_from_attack_request() -> None:
+    themes = detect_investigation_themes(
+        "گزارش دو ماه اخیر برای shell، وب‌شل، RCE و PowerShell و php"
+    )
+    assert themes[:4] == ["webshell", "rce", "powershell", "php"]
+    assert "shell" in themes
+    assert detect_investigation_themes("weekly executive digest") == []
 
 
 def test_digest_for_llm_is_compact() -> None:

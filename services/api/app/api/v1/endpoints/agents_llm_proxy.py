@@ -107,7 +107,9 @@ async def _enrich_copilot_report_context(raw_body: bytes, tenant_id: uuid.UUID) 
 
     try:
         async with AsyncSessionLocal() as db:
-            grounding = await build_copilot_grounding(db, tenant_id, kind)
+            grounding = await build_copilot_grounding(
+                db, tenant_id, kind, message=message
+            )
     except Exception:  # noqa: BLE001 — never block chat on digest failures
         logger.warning(
             "agent_llm.copilot_digest_failed tenant_id=%s",
