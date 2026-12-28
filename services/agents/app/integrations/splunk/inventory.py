@@ -158,17 +158,20 @@ def normalize_inventory_payload(
 class _TokenSplunkClient:
     """Ones-shot search against a connector-scoped Splunk (Bearer token)."""
 
-    def __init__(self, *, base_url: str, token: str, ssl_verify: bool = True) -> None:
+    def __init__(self, *, base_url: str, token: str, ssl_verify: bool = True, username="", password="", connector_id=None) -> None:
         self._base = base_url.rstrip("/")
-        self._token = token
+        self.connector_id = connector_id
+        self._basic = httpx.BasicAuth(username, password) if username and password else None
+        self._token = "" if self._basic else token
         self._verify = ssl_verify
 
     async def search(self, spl: str, *, earliest: str = "-7d", latest: str = "now") -> list[dict[str, Any]]:
         async with httpx.AsyncClient(timeout=_TIMEOUT_S, verify=self._verify) as client:
             resp = await client.post(
                 f"{self._base}/services/search/jobs",
+                auth=self._basic,
                 headers={
-                    "Authorization": f"Bearer {self._token}",
+                    **({"Authorization": f"Bearer {self._token}"} if self._token else {}),
                     "Content-Type": "application/x-www-form-urlencoded",
                 },
                 data={
@@ -182,7 +185,10 @@ class _TokenSplunkClient:
             )
             resp.raise_for_status()
             data = resp.json()
-            results = data.get("results", []) if isinstance(data, dict) else []
+            results = data.get("results") if isinstance(data, dict) else None
+            if (not isinstance(results, list) or any(not isinstance(row, dict) for row in results)
+                    or any(m.get("type") in {"ERROR", "FATAL"} for m in data.get("messages", []))):
+                raise ValueError("invalid_splunk_result")
             return [r for r in results if isinstance(r, dict)][:_MAX_RESULTS]
 
 
@@ -213,6 +219,8 @@ async def list_enabled_splunk_connectors() -> list[dict[str, Any]]:
         )
     out: list[dict[str, Any]] = []
     vault = get_vault()
+    if vault is None:
+        return []
     for row in rows:
         auth = _as_dict(row["auth_config"])
         cfg = _as_dict(row["connector_config"])
@@ -224,15 +232,17 @@ async def list_enabled_splunk_connectors() -> list[dict[str, Any]]:
                 continue
         merged = {**cfg, **auth}
         base_url = str(merged.get("base_url") or "").strip()
-        token = str(merged.get("token") or "").strip()
-        if not base_url or not token:
+        username = str(merged.get("username") or "").strip()
+        password = str(auth.get("password") or "")
+        token = str(auth.get("token") or "").strip()
+        if not base_url or not (token or (username and password)):
             continue
         out.append(
             {
                 "connector_id": row["id"],
                 "tenant_id": row["tenant_id"],
                 "base_url": base_url,
-                "token": token,
+                "token": token, "username": username, "password": password,
                 "ssl_verify": bool(merged.get("ssl_verify", True)),
             }
         )
@@ -320,6 +330,7 @@ async def refresh_connector_inventory(connector: dict[str, Any]) -> dict[str, An
     client = _TokenSplunkClient(
         base_url=connector["base_url"],
         token=connector["token"],
+        username=connector.get("username", ""), password=connector.get("password", ""),
         ssl_verify=bool(connector.get("ssl_verify", True)),
     )
     tstats_rows: list[dict[str, Any]] = []

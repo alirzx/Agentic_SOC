@@ -52,6 +52,19 @@ services=data["services"]
 tkg=sys.argv[1]
 expected={"postgres","redis","kafka","zookeeper","api","agents","web","fusion","connectors","realtime","ingest-worker","correlation"}
 assert expected <= services.keys(), "missing services"
+import base64, hashlib
+def vault(name):
+  env=services[name]["environment"]
+  keys=[env.get("AISOC_CREDENTIAL_KEY","")]+[k.strip() for k in env.get("AISOC_CREDENTIAL_KEY_ROTATION_FROM","").split(",") if k.strip()]
+  try:
+    material=[base64.b64decode(k,altchars=b"-_",validate=True) for k in keys]
+    # The former public demo key must never be used in a deployment.
+    valid=all(len(k)==32 and hashlib.sha256(k).hexdigest()!="0ab0a4122659bf9bad0520b9c84d276e606625231a2a338f0d6b8b817d1b6f85" for k in material)
+  except ValueError:
+    valid=False
+  assert valid, f"{name}: missing or invalid vault key"
+  return keys
+assert vault("api")==vault("agents")==vault("connectors"), "credential vault drift"
 assert data["networks"]["privacy_gateway"]["name"]=="aisoc-privacy"
 for name in ("api","agents"):
   service=services[name]

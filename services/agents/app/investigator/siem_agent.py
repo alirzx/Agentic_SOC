@@ -284,72 +284,49 @@ async def _resolve_connector_client(state: InvestigatorState):
     from app.integrations.splunk.inventory import (
         _TokenSplunkClient,
         _as_dict,
-        list_enabled_splunk_connectors,
+
     )
     from app.investigator import ledger as ledger_module
     from app.security.credential_vault import get_vault
 
     raw = state.raw_alert if isinstance(state.raw_alert, dict) else {}
     connector_id = raw.get("connector_id")
-    if connector_id:
-        pool = await ledger_module.get_pool()
-        if pool is None:
-            return None
-        try:
-            import uuid as _uuid
-
-            cid = _uuid.UUID(str(connector_id))
-            tid = _uuid.UUID(str(state.tenant_id)) if _looks_uuid(state.tenant_id) else None
-        except (ValueError, TypeError):
-            return None
-        async with pool.acquire() as conn:
-            if tid is not None:
-                row = await conn.fetchrow(
-                    """
-                    SELECT auth_config, connector_config
-                      FROM connectors
-                     WHERE id = $1 AND tenant_id = $2 AND connector_type = 'splunk'
-                    """,
-                    cid,
-                    tid,
-                )
-            else:
-                row = await conn.fetchrow(
-                    """
-                    SELECT auth_config, connector_config
-                      FROM connectors
-                     WHERE id = $1 AND connector_type = 'splunk'
-                    """,
-                    cid,
-                )
-        if row is None:
-            return None
-        auth = _as_dict(row["auth_config"])
-        cfg = _as_dict(row["connector_config"])
-        vault = get_vault()
-        if vault is not None:
-            auth = vault.decrypt_dict(auth)
-        merged = {**cfg, **auth}
-        base_url = str(merged.get("base_url") or "").strip()
-        token = str(merged.get("token") or "").strip()
-        if not base_url or not token:
-            return None
-        return _TokenSplunkClient(
-            base_url=base_url,
-            token=token,
-            ssl_verify=bool(merged.get("ssl_verify", True)),
+    if not _looks_uuid(state.tenant_id):
+        return None
+    import uuid
+    if connector_id and not _looks_uuid(connector_id):
+        return None
+    pool = await ledger_module.get_pool()
+    if pool is None:
+        return None
+    async with pool.acquire() as conn, conn.transaction():
+        from app.coordinator.intents import scope
+        await scope(conn, state.tenant_id)
+        rows = await conn.fetch(
+            """SELECT id, auth_config, connector_config FROM connectors
+               WHERE ($1::uuid IS NULL OR id=$1) AND tenant_id=$2
+               AND connector_type='splunk' AND is_enabled LIMIT 2""",
+            uuid.UUID(str(connector_id)) if connector_id else None, uuid.UUID(str(state.tenant_id)),
         )
-
-    # No connector on the alert — try any enabled Splunk connector for the tenant.
-    for connector in await list_enabled_splunk_connectors():
-        if _looks_uuid(state.tenant_id) and str(connector["tenant_id"]) != str(state.tenant_id):
-            continue
-        return _TokenSplunkClient(
-            base_url=connector["base_url"],
-            token=connector["token"],
-            ssl_verify=bool(connector.get("ssl_verify", True)),
-        )
-    return None
+    # Never substitute another source or select ambiguously for a case.
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    vault = get_vault()
+    if vault is None:
+        raise PermissionError("vault_unavailable")
+    auth = vault.decrypt_dict(_as_dict(row["auth_config"]))
+    merged = {**_as_dict(row["connector_config"]), **auth}
+    base_url = str(merged.get("base_url") or "").strip()
+    token = str(auth.get("token") or "").strip()
+    username = str(merged.get("username") or "").strip()
+    password = str(auth.get("password") or "")
+    if not base_url or not (token or (username and password)):
+        raise PermissionError("credential_unavailable")
+    return _TokenSplunkClient(
+        base_url=base_url, token=token, username=username, password=password,
+        connector_id=str(row["id"]), ssl_verify=merged.get("ssl_verify") is not False,
+    )
 
 
 def _looks_uuid(value: Any) -> bool:
@@ -389,7 +366,7 @@ async def _execute_via_connector(
         "digest": digest,
         "error": None,
         "query_hash": hashlib.sha256(spl.encode()).hexdigest()[:16],
-        "via": "connector",
+        "via": "connector", "connector_id": client.connector_id,
     }
 
 
@@ -433,50 +410,24 @@ async def _execute_search(
     result_payload: dict[str, Any] | None = None
     try:
         result_payload = await _execute_via_connector(state, spl=spl, earliest=earliest)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("siem_agent.connector_search_failed", error=type(exc).__name__)
-
+    except Exception as exc:
+        import httpx
+        from app.security.credential_vault import CredentialVaultError
+        status = "TRANSPORT_FAILURE"
+        if isinstance(exc, (PermissionError, CredentialVaultError)):
+            status = "CREDENTIAL_UNAVAILABLE"
+        elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+            status = "SEARCH_TIMEOUT"
+        elif isinstance(exc, httpx.HTTPStatusError):
+            if exc.response.status_code in (401, 403):
+                status = "AUTHENTICATION_FAILURE"
+            elif exc.response.status_code < 500:
+                status = "SPLUNK_QUERY_REJECTED"
+        elif isinstance(exc, ValueError):
+            status = "INVALID_RESPONSE"
+        result_payload = {"status": status, "error": status}
     if result_payload is None:
-        # Lazy import avoids circular import through runtime → investigator.
-        from app.integrations.splunk.tool import run_splunk_search
-        from app.runtime.contracts import AgentContext
-
-        ctx = AgentContext(
-            incident_id=state.case_id,
-            tenant_id=str(state.tenant_id),
-            objective=reason,
-            metadata={"splunk_tool_calls": 0, "splunk_query_hashes": []},
-        )
-        search_result = await run_splunk_search(
-            spl,
-            earliest=earliest,
-            latest="now",
-            max_events=_MAX_EVENTS,
-            context=ctx,
-            agent_name="SiemInvestigateAgent",
-            agent_version="1.0",
-        )
-        sample_ids = [
-            e.evidence_id for e in (search_result.events or [])[:5] if getattr(e, "evidence_id", None)
-        ]
-        digest_src = {
-            "status": search_result.status,
-            "count": search_result.event_count,
-            "query_hash": search_result.query_hash,
-            "samples": sample_ids,
-        }
-        digest = hashlib.sha256(json.dumps(digest_src, sort_keys=True).encode()).hexdigest()[:16]
-        result_payload = {
-            "status": search_result.status,
-            "event_count": search_result.event_count,
-            "search_id": search_result.search_id,
-            "truncated": search_result.truncated,
-            "sample_ids": sample_ids,
-            "digest": digest,
-            "error": search_result.error,
-            "query_hash": search_result.query_hash,
-            "via": "env",
-        }
+        result_payload = {"status": "CONNECTOR_UNAVAILABLE", "error": "CONNECTOR_UNAVAILABLE"}
 
     ok = result_payload.get("status") in {
         "SUCCESS_WITH_RESULTS",

@@ -155,9 +155,7 @@ def get_vault() -> CredentialVault | None:
     """Return the process-wide vault, lazily constructed from env vars.
 
     Returns ``None`` (with a single warning log line per process) when
-    ``AISOC_CREDENTIAL_KEY`` is missing. Callers should treat that as
-    "BYOK decryption not configured" and fall through to the environment
-    baseline rather than failing the request.
+    ``AISOC_CREDENTIAL_KEY`` is missing. Callers must reject encrypted credentials when the vault is unavailable.
     """
     if _vault_state["singleton"] is not None:
         return _vault_state["singleton"]  # type: ignore[return-value]
@@ -169,8 +167,7 @@ def get_vault() -> CredentialVault | None:
             if not _vault_state["warned_missing_key"]:
                 logger.warning(
                     "AISOC_CREDENTIAL_KEY not set; tenant LLM BYOK overrides "
-                    "will be ignored and explain will use the environment "
-                    "baseline only"
+                    "cannot be decrypted"
                 )
                 _vault_state["warned_missing_key"] = True
             return None

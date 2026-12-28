@@ -60,15 +60,9 @@ deployment story promises.
 Failure modes
 -------------
 
-This module is on the explain hot path, so every failure is best-
-effort: a missing ``DATABASE_URL``, an unreachable database, an
-unconfigured ``AISOC_CREDENTIAL_KEY``, a corrupt ciphertext, or a
-tenant row with ``enabled=false`` all degrade gracefully to the env-
-only baseline. The reason for the degradation is logged once at
-``warning`` so an operator can spot misconfiguration, but the alert
-drawer never errors out — it just renders the deterministic
-fallback summary, exactly the same surface analysts already see when
-no LLM is configured.
+Missing or disabled tenant rows use the platform baseline. An unreadable
+tenant key or an alternate endpoint without its own credential disables
+inference for this resolution.
 """
 
 from __future__ import annotations
@@ -259,7 +253,7 @@ async def _fetch_tenant_credential(pool: asyncpg.Pool, tenant_ref: str) -> dict[
         logger.warning(
             "explain.llm_resolve_db_failed",
             tenant=tenant_ref,
-            error=str(exc),
+            error=type(exc).__name__,
         )
         return None
 
@@ -322,7 +316,7 @@ async def resolve_llm_config(tenant_ref: str | None) -> LlmConfig:
             logger.warning(
                 "explain.llm_resolve_ledger_unavailable",
                 tenant=tenant_ref,
-                error=str(exc),
+                error=type(exc).__name__,
             )
 
         if pool is not None:
@@ -339,12 +333,10 @@ async def resolve_llm_config(tenant_ref: str | None) -> LlmConfig:
                     api_key = _decrypt_vault_token(vault_token, tenant_ref)
                     if api_key is not None:
                         tenant_contributed_key = True
-                    else:
-                        # Decrypt failed (already logged) — fall back to
-                        # the env key so a corrupt tenant ciphertext
-                        # doesn't break a tenant that also has a working
-                        # env baseline.
-                        api_key = env_key
+
+    # Never send a platform credential to a tenant-selected endpoint.
+    if tenant_contributed_base_url and base_url != env_base_url and not tenant_contributed_key:
+        api_key = None
 
     source = _classify_source(
         env_base_url=env_base_url,
@@ -397,17 +389,17 @@ async def resolve_llm_config(tenant_ref: str | None) -> LlmConfig:
 def _decrypt_vault_token(vault_token: str, tenant_ref: str) -> str | None:
     """Decrypt a stored ``vault:v1:<base64>`` token. Returns ``None`` on failure.
 
-    The vault may be unconfigured (``AISOC_CREDENTIAL_KEY`` not set) on
-    operator boxes that haven't migrated to BYOK yet — that's a
-    legitimate configuration, so we log once and fall back rather than
-    treating it as an error.
+    An unreadable tenant key blocks inference.
     """
-    vault = get_vault()
+    try:
+        vault = get_vault()
+    except (CredentialVaultError, UnicodeError):
+        vault = None
     if vault is None:
         logger.warning(
             "explain.llm_resolve_vault_disabled",
             tenant=tenant_ref,
-            reason=("AISOC_CREDENTIAL_KEY not set; tenant BYOK key cannot be decrypted, falling back to environment baseline"),
+            reason="tenant credential unavailable",
         )
         return None
     try:
@@ -416,7 +408,7 @@ def _decrypt_vault_token(vault_token: str, tenant_ref: str) -> str | None:
         logger.warning(
             "explain.llm_resolve_decrypt_failed",
             tenant=tenant_ref,
-            error=str(exc),
+            error=type(exc).__name__,
         )
         return None
 

@@ -557,15 +557,10 @@ class TestResolveWithTenant:
         assert cfg.source == "environment"
 
     @pytest.mark.asyncio
-    async def test_corrupt_ciphertext_falls_back_to_env_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # If the tenant's stored ciphertext can't be decrypted with the
-        # current vault key (mid-rotation, mistyped secret, etc.), the
-        # resolver must fall back to the env key — *not* fail open and
-        # *not* error out the explain request.
+    async def test_corrupt_ciphertext_blocks_dispatch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("OPENAI_API_KEY", "sk-env-fallback")
         _set_vault_key(monkeypatch)
 
-        # Build a ciphertext under a *different* key, simulating drift.
         wrong_key = Fernet.generate_key()
         wrong_fernet = Fernet(wrong_key)
         bogus_token = "vault:v1:" + wrong_fernet.encrypt(b"sk-tenant").decode("ascii")
@@ -584,18 +579,13 @@ class TestResolveWithTenant:
         resolver = _import_resolver()
         cfg = await resolver.resolve_llm_config("tenant-a")
 
-        # Tenant base_url + model still apply (they decrypt fine), but
-        # the api_key fell back to the env value, so source is "mixed".
-        assert cfg.allowed is True
-        assert cfg.api_key == "sk-env-fallback"
+        assert cfg.allowed is False
+        assert cfg.api_key is None
         assert cfg.base_url == "http://tenant-llm.example/v1"
         assert cfg.model == "tenant-model"
-        assert cfg.source == "mixed"
 
     @pytest.mark.asyncio
-    async def test_vault_disabled_falls_back_to_env_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # AISOC_CREDENTIAL_KEY missing → vault.get_vault() returns None.
-        # Resolver must still surface tenant base_url/model and use env key.
+    async def test_vault_disabled_blocks_dispatch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("OPENAI_API_KEY", "sk-env-fallback")
         monkeypatch.delenv("AISOC_CREDENTIAL_KEY", raising=False)
         _reset_vault()
@@ -604,8 +594,6 @@ class TestResolveWithTenant:
             "provider": "openai_compatible",
             "base_url": "http://tenant-llm.example/v1",
             "model": "tenant-model",
-            # Some token — does not need to be valid because the vault
-            # can't even attempt decryption without a key.
             "api_key_vault": "vault:v1:opaque",
             "settings": {},
             "enabled": True,
@@ -616,10 +604,9 @@ class TestResolveWithTenant:
         resolver = _import_resolver()
         cfg = await resolver.resolve_llm_config("tenant-a")
 
-        assert cfg.allowed is True
-        assert cfg.api_key == "sk-env-fallback"
+        assert cfg.allowed is False
+        assert cfg.api_key is None
         assert cfg.base_url == "http://tenant-llm.example/v1"
-        assert cfg.source == "mixed"
 
     @pytest.mark.asyncio
     async def test_no_tenant_row_uses_env_baseline(self, monkeypatch: pytest.MonkeyPatch) -> None:

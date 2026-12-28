@@ -63,10 +63,9 @@ async def test_siem_agent_logs_tool_calls_for_each_spl() -> None:
             ),
         ),
         patch("app.investigator.siem_agent._propose_searches", new=AsyncMock(return_value=proposal)),
-        patch("app.investigator.siem_agent._execute_via_connector", new=AsyncMock(return_value=None)),
         patch(
-            "app.integrations.splunk.tool.run_splunk_search",
-            new=AsyncMock(return_value=search_result),
+            "app.investigator.siem_agent._execute_via_connector",
+            new=AsyncMock(return_value=search_result.model_dump()),
         ) as mock_search,
         patch("app.investigator.siem_agent.validate_spl_query"),
     ):
@@ -110,10 +109,9 @@ async def test_siem_agent_fallback_when_llm_empty() -> None:
             ),
         ),
         patch("app.investigator.siem_agent._propose_searches", new=AsyncMock(return_value={"searches": []})),
-        patch("app.investigator.siem_agent._execute_via_connector", new=AsyncMock(return_value=None)),
         patch(
-            "app.integrations.splunk.tool.run_splunk_search",
-            new=AsyncMock(return_value=search_result),
+            "app.investigator.siem_agent._execute_via_connector",
+            new=AsyncMock(return_value=search_result.model_dump()),
         ) as mock_search,
         patch("app.investigator.siem_agent.validate_spl_query"),
     ):

@@ -135,7 +135,7 @@ def _decrypt_vault_token(vault_token: str, tenant_id: uuid.UUID) -> str | None:
 
     The vault may be unconfigured on operator boxes that haven't
     migrated to BYOK yet (``AISOC_CREDENTIAL_KEY`` not set) — log
-    once and fall back rather than treating it as an error.
+    the failure category and block dispatch.
     """
     try:
         vault = get_vault()
@@ -143,7 +143,7 @@ def _decrypt_vault_token(vault_token: str, tenant_id: uuid.UUID) -> str | None:
         logger.warning(
             "explain.llm_resolve_vault_disabled tenant=%s reason=%s",
             tenant_id,
-            exc,
+            type(exc).__name__,
         )
         return None
     try:
@@ -152,7 +152,7 @@ def _decrypt_vault_token(vault_token: str, tenant_id: uuid.UUID) -> str | None:
         logger.warning(
             "explain.llm_resolve_decrypt_failed tenant=%s error=%s",
             tenant_id,
-            exc,
+            type(exc).__name__,
         )
         return None
 
@@ -218,7 +218,7 @@ async def resolve_llm_config(db: AsyncSession, tenant_id: uuid.UUID) -> LlmConfi
         )
         cred = result.scalar_one_or_none()
     except Exception as exc:  # noqa: BLE001
-        logger.warning("explain.llm_resolve_db_failed tenant=%s error=%s", tenant_id, exc)
+        logger.warning("explain.llm_resolve_db_failed tenant=%s error=%s", tenant_id, type(exc).__name__)
         cred = None
 
     if cred is not None:
@@ -233,8 +233,12 @@ async def resolve_llm_config(db: AsyncSession, tenant_id: uuid.UUID) -> LlmConfi
             if decrypted is not None:
                 api_key = decrypted
                 tenant_contributed_key = True
-            # else: fall through to env_key — corrupt tenant ciphertext
-            # should not break a tenant that has a working env baseline.
+            else:
+                api_key = None
+
+    # Never send a platform credential to a tenant-selected endpoint.
+    if tenant_contributed_base_url and base_url != env_base_url and not tenant_contributed_key:
+        api_key = None
 
     source = _classify_source(
         env_base_url=env_base_url,

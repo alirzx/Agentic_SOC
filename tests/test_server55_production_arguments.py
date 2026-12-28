@@ -61,6 +61,7 @@ def test_static_production_matrix(tmp_path, cross_repository):
     exposed.write_text(runtime.read_text() + "  ingest-worker:\n    ports: ['0.0.0.0:18888:8080']\n")
     settings = {
         **os.environ, "SOC_COMPOSE_ENV": str(env_file), "SOC_RUNTIME_OVERRIDE": str(runtime),
+        "AISOC_CREDENTIAL_KEY": "A"*43+"=", "AISOC_CREDENTIAL_KEY_ROTATION_FROM": "",
         "AISOC_BIND_ADDR": "127.0.0.1", "AISOC_PRIVACY_CA_BUNDLE_HOST": str(tmp_path / "fake-dlp-ca"),
         "AISOC_TKG_CA_FILE_HOST": str(tmp_path / "fake-tkg-ca"), "SOORIN_PROD_ENV_FILE": str(env_file),
         "SOORIN_DB_IMAGE": "example.invalid/postgres@sha256:" + "1" * 64,
@@ -92,6 +93,11 @@ def test_static_production_matrix(tmp_path, cross_repository):
                  "SOC_ENGINE_KEY_FILE":str(tmp_path / "engine-key"),
                  "SOC_ENGINE_IMAGE":"example.invalid/engine@sha256:" + "4"*64}
     check(soc, ROOT, candidate, True)
+    for invalid in ("", "bad"):
+        check(soc, ROOT, {**candidate, "AISOC_CREDENTIAL_KEY": invalid}, False)
+    mismatch = tmp_path / "mismatch.yml"
+    mismatch.write_text(runtime.read_text() + "      AISOC_CREDENTIAL_KEY: " + "B"*43 + "=\n")
+    check(soc, ROOT, {**candidate,"SOC_RUNTIME_OVERRIDE":str(mismatch)}, False)
     check(soc, ROOT, {**candidate, "SOC_ENGINE_IMAGE":"example.invalid/engine:latest"}, False)
     leaked = tmp_path / "leaked.yml"
     leaked.write_text(runtime.read_text() + "  agent-engine:\n    networks: [privacy_gateway]\n")
