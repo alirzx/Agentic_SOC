@@ -28,6 +28,8 @@ class InvestigationSettings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_run_ttl(self):
+        if self.workflow_tokens and self.finalization_tokens >= self.workflow_tokens:
+            raise ValueError("finalization reserve must leave room for investigation")
         if self.run_ttl_seconds <= self.deadline_seconds:
             raise ValueError("Run TTL must exceed the investigation deadline")
         return self

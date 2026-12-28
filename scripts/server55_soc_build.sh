@@ -90,6 +90,11 @@ for name in ("ingest-worker","correlation","fusion","connectors"):
   assert all(p.get("host_ip") in {"127.0.0.1","::1"} for p in services[name].get("ports",[])), f"{name} must be private"
 enabled=lambda env,key: str(env.get(key,"")).lower() in {"1","true","on","yes"}
 agents=services["agents"]["environment"]
+workflow=agents.get("AISOC_INVESTIGATION_WORKFLOW_TOKENS")
+reserve=int(agents.get("AISOC_INVESTIGATION_FINALIZATION_TOKENS") or 12000)
+assert 2048<=reserve<=50000 and 6<=int(agents.get("AISOC_INVESTIGATION_WORKFLOW_CALLS") or 14)<=50, "invalid workflow limits"
+if workflow:
+  assert 16000<=int(workflow)<=500000 and reserve<int(workflow), "invalid workflow reserve"
 for flag in ("AISOC_AGENTS_ALLOW_UNSIGNED_TENANT_HEADER", "AISOC_LLM_HUMAN_TRACE_ENABLED"):
   assert agents.get(flag)=="0", f"agents: invalid {flag}"
 if tkg=="off":

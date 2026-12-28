@@ -93,6 +93,8 @@ def test_static_production_matrix(tmp_path, cross_repository):
                  "SOC_ENGINE_KEY_FILE":str(tmp_path / "engine-key"),
                  "SOC_ENGINE_IMAGE":"example.invalid/engine@sha256:" + "4"*64}
     check(soc, ROOT, candidate, True)
+    check(soc, ROOT, {**candidate, "AISOC_INVESTIGATION_WORKFLOW_TOKENS": "32000",
+                      "AISOC_INVESTIGATION_FINALIZATION_TOKENS": "32000"}, False)
     for invalid in ("", "bad"):
         check(soc, ROOT, {**candidate, "AISOC_CREDENTIAL_KEY": invalid}, False)
     mismatch = tmp_path / "mismatch.yml"

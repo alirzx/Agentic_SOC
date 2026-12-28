@@ -1,3 +1,4 @@
+import os
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -82,7 +83,7 @@ async def test_failure_is_not_empty_evidence(monkeypatch, exc, status):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["smoke", "investigation"])
+@pytest.mark.parametrize("name", [*bench.GROUPS, "investigation"] if os.getenv("A06_LOOPBACK_KEY_FILE") else ["smoke", "investigation"])
 async def test_offline_http_benchmark(name, monkeypatch, privacy_enabled, capsys):
     import httpx
     from app.privacy.gateway import PrivacyGateway
@@ -93,9 +94,22 @@ async def test_offline_http_benchmark(name, monkeypatch, privacy_enabled, capsys
     monkeypatch.setenv("AISOC_AGENTS_LLM_CONTRACT_ENFORCED", "1")
     monkeypatch.delenv("AISOC_RUNTIME_OPERATIONAL", raising=False)
     monkeypatch.setenv("AISOC_PRIVACY_BACKEND", "local")
+    backend = "native"
+    if key := os.getenv("A06_LOOPBACK_KEY_FILE"):
+        import json
+        from app.runtime.engine.dispatch import FIXTURE
+        from app.runtime.engine.v2 import PROFILES
+
+        backend = "hermes"
+        for k, v in dict(AISOC_LLM_PRIVACY_REQUIRED="1", AISOC_RUNTIME_OPERATIONAL="1",
+                         AISOC_RUNTIME_HERMES_ENABLED="true", AISOC_RUNTIME_KEY_FILE=key,
+                         AISOC_RUNTIME_URL="http://127.0.0.1:8097",
+                         AISOC_RUNTIME_WORKSPACES=json.dumps([FIXTURE]),
+                         AISOC_RUNTIME_ROUTES=json.dumps(dict.fromkeys(PROFILES, "hermes"))).items():
+            monkeypatch.setenv(k, v)
     outputs = iter(
         ['{"ok":true}']
-        if name == "smoke"
+        if name != "investigation"
         else [
             '{"summary":"synthetic","confidence":0.55}',
             '{"summary":"plan","searches":[{"query":"index=fixture host=synthetic"}]}',
@@ -106,7 +120,12 @@ async def test_offline_http_benchmark(name, monkeypatch, privacy_enabled, capsys
         ]
     )
 
+    transport = httpx.AsyncHTTPTransport.handle_async_request
+
     async def simulate(self, request):
+        if backend == "hermes" and request.url.host == "127.0.0.1" and request.url.port == 8097:
+            assert b"synthetic-only" not in request.content and "synthetic-only" not in str(request.headers)
+            return await transport(self, request)
         assert request.url.host == "freemodel.in"
         return httpx.Response(
             200,
@@ -124,6 +143,6 @@ async def test_offline_http_benchmark(name, monkeypatch, privacy_enabled, capsys
     db = sqlite3.connect(":memory:")
     import asyncio
 
-    await asyncio.wait_for(bench.run(name, "native", 150000, db), 12)
-    assert db.execute("SELECT sum(actual) FROM calls").fetchone()[0] == (25 if name == "smoke" else 150)
+    await asyncio.wait_for(bench.run(name, backend, 150000, db), 330 if backend == "hermes" else 15)
+    assert db.execute("SELECT sum(actual) FROM calls").fetchone()[0] == (25 if name != "investigation" else 150)
     assert "synthetic-only" not in capsys.readouterr().out
