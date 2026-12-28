@@ -400,11 +400,25 @@ export function CopilotView() {
       ]);
       void conversationsState.mutate();
     } catch (err) {
-      // Backend not reachable / not implemented yet — fall back to a demo
-      // reply so the dock still feels alive in local dev.
-      const demo = buildDemoReply(trimmed);
-      setMessages((prev) => [...prev, demo]);
+      // A live API error must stay an error. The demo stub is only for a
+      // console that cannot reach the API at all (local dev, no network).
+      const offline = err instanceof Error && /Network error/.test(err.message);
+      if (offline) {
+        setMessages((prev) => [...prev, buildDemoReply(trimmed)]);
+      } else {
+        const detail = err instanceof Error ? err.message : 'Copilot request failed';
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `err-${Date.now()}`,
+            role: 'assistant',
+            content: detail,
+            createdAt: new Date().toISOString(),
+          },
+        ]);
+      }
       setError(err);
+      void conversationsState.mutate();
     } finally {
       setSending(false);
     }
@@ -425,7 +439,6 @@ export function CopilotView() {
 
   const openConversation = async (id: string) => {
     if (!id || sending) return;
-    setConversationId(id);
     setError(null);
     setSending(true);
     try {
@@ -441,10 +454,10 @@ export function CopilotView() {
           suggestions: raw.suggestions,
         };
       });
+      setConversationId(id);
       setMessages(loaded);
     } catch (err) {
       setError(err);
-      setMessages([]);
     } finally {
       setSending(false);
     }

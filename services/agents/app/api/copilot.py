@@ -134,11 +134,69 @@ def _conversation_owner(request: Request) -> tuple[str, str | None]:
     return _ANONYMOUS_DEVELOPMENT_OWNER, None
 
 
+async def _remember(conversation: dict[str, Any]) -> None:
+    from app.api.copilot_store import save_conversation
+
+    await save_conversation(conversation)
+
+
+async def _open_conversation(owner: str, conversation_id: str, message: str) -> dict[str, Any]:
+    """Return the caller's transcript, restoring it from Redis after a restart."""
+    from app.api.copilot_store import load_conversation
+
+    existing = _owned_conversation(conversation_id, owner)
+    if existing is not None:
+        return existing
+    loaded = await load_conversation(owner, conversation_id)
+    if loaded is not None:
+        _CONVERSATIONS[conversation_id] = loaded
+        return loaded
+    if conversation_id in _CONVERSATIONS:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    created = {
+        "id": conversation_id,
+        "owner": owner,
+        "title": _title_from_message(message),
+        "messages": [],
+        "updatedAt": datetime.now(UTC).isoformat(),
+    }
+    _CONVERSATIONS[conversation_id] = created
+    return created
+
+
 def _owned_conversation(conversation_id: str, owner: str) -> dict[str, Any] | None:
     conversation = _CONVERSATIONS.get(conversation_id)
     if conversation is None or conversation.get("owner") != owner:
         return None
     return conversation
+
+
+def _llm_messages(
+    conversation: dict[str, Any],
+    user_message: str,
+    context: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """One system prompt plus the stored turns.
+
+    The current user message is already appended to the conversation before
+    this runs. Adding it again made the protected runtime reject the next turn.
+    """
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": _system_prompt(context)},
+    ]
+    history = [
+        item
+        for item in conversation.get("messages", [])
+        if isinstance(item, dict)
+        and item.get("role") in {"user", "assistant"}
+        and isinstance(item.get("content"), str)
+        and item["content"].strip()
+    ]
+    for item in history[-10:]:
+        messages.append({"role": item["role"], "content": item["content"]})
+    if not history or history[-1]["content"] != user_message or history[-1]["role"] != "user":
+        messages.append({"role": "user", "content": user_message})
+    return messages
 
 
 def _system_prompt(context: dict[str, Any] | None) -> str:
@@ -224,22 +282,20 @@ async def _get_openai_reply(
         reporting = bool(
             context and (context.get("digest") or context.get("funnel") or context.get("evidence"))
         )
-        kind = (context or {}).get("report_kind") if context else None
+        # The copilot profile rejects outputs above 2200 when the turn is
+        # routed through the protected runtime. Stay under that ceiling.
+        # Follow-up turns used to drop to 700 and come back finish_reason=length,
+        # which this function treated as a hard failure.
         if reporting and context and context.get("evidence"):
-            max_tokens = 3500
-        elif reporting and kind in {"monthly", "management"}:
-            max_tokens = 2500
+            max_tokens = 2000
         elif reporting:
+            max_tokens = 1800
+        elif any(m.get("role") == "assistant" for m in conversation.get("messages", [])):
             max_tokens = 1800
         else:
             max_tokens = 700
 
-        messages: list[dict[str, str]] = [
-            {"role": "system", "content": _system_prompt(context)},
-        ]
-        for m in conversation.get("messages", [])[-10:]:  # last 10 for context
-            messages.append({"role": m["role"], "content": m["content"]})
-        messages.append({"role": "user", "content": user_message})
+        messages = _llm_messages(conversation, user_message, context)
 
         from app.privacy.context import async_privacy_context
 
@@ -264,7 +320,18 @@ async def _get_openai_reply(
         if current.get() is not None:
             raise
         if strict:
-            raise HTTPException(status_code=503, detail="Copilot unavailable") from None
+            # A 503 makes the console replace the turn with a fabricated demo
+            # reply and drop the thread off Recent. Keep the turn, and say
+            # the model call failed.
+            if any("\u0600" <= ch <= "\u06FF" for ch in user_message):
+                return (
+                    "پاسخ مدل در این نوبت کامل نشد. گفتگو در تاریخچه مانده است؛ "
+                    "همین پیام را یک‌بار دیگر بفرستید."
+                )
+            return (
+                "The model call did not finish. This conversation is still in "
+                "Recent; send the message once more."
+            )
         return _synthetic_reply(user_message)
 
 
@@ -275,12 +342,19 @@ async def _get_openai_reply(
 
 @router.get("/conversations")
 async def list_conversations(request: Request, limit: int = 20) -> dict[str, Any]:
+    from app.api.copilot_store import list_conversations as list_stored
+
     owner, _tenant_id = _conversation_owner(request)
-    convs = sorted(
-        (conversation for conversation in _CONVERSATIONS.values() if conversation.get("owner") == owner),
-        key=lambda c: c["updatedAt"],
-        reverse=True,
-    )[:limit]
+    merged: dict[str, dict[str, Any]] = {}
+    for conversation in await list_stored(owner, limit):
+        merged[str(conversation.get("id"))] = conversation
+    for conversation in _CONVERSATIONS.values():
+        if conversation.get("owner") != owner:
+            continue
+        current = merged.get(str(conversation.get("id")))
+        if current is None or str(conversation.get("updatedAt") or "") >= str(current.get("updatedAt") or ""):
+            merged[str(conversation.get("id"))] = conversation
+    convs = sorted(merged.values(), key=lambda c: c.get("updatedAt") or "", reverse=True)[:limit]
     return {
         "conversations": [
             {
@@ -296,12 +370,16 @@ async def list_conversations(request: Request, limit: int = 20) -> dict[str, Any
 
 @router.get("/conversations/{conversation_id}")
 async def get_conversation(conversation_id: str, request: Request) -> dict[str, Any]:
+    from app.api.copilot_store import load_conversation
+
     owner, _tenant_id = _conversation_owner(request)
     conv = _owned_conversation(conversation_id, owner)
     if conv is None:
-        if conversation_id in _CONVERSATIONS:
-            raise HTTPException(status_code=404, detail="Conversation not found")
-        return {"id": conversation_id, "title": "Not found", "messages": []}
+        conv = await load_conversation(owner, conversation_id)
+        if conv is not None:
+            _CONVERSATIONS[conversation_id] = conv
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
     # Normalize timestamp → createdAt so the web CopilotView can hydrate
     # Recent chats without a separate client-side field shim forever.
     messages: list[dict[str, Any]] = []
@@ -324,19 +402,7 @@ async def chat(req: CopilotChatRequest, request: Request) -> CopilotChatResponse
     owner, tenant_id = _conversation_owner(request)
     conv_id = req.conversationId or str(uuid.uuid4())
     now = datetime.now(UTC).isoformat()
-
-    if conv_id not in _CONVERSATIONS:
-        _CONVERSATIONS[conv_id] = {
-            "id": conv_id,
-            "owner": owner,
-            "title": _title_from_message(req.message),
-            "messages": [],
-            "updatedAt": now,
-        }
-
-    conv = _owned_conversation(conv_id, owner)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = await _open_conversation(owner, conv_id, req.message)
 
     user_msg: dict[str, Any] = {
         "id": str(uuid.uuid4()),
@@ -345,6 +411,7 @@ async def chat(req: CopilotChatRequest, request: Request) -> CopilotChatResponse
         "timestamp": now,
     }
     conv["messages"].append(user_msg)
+    await _remember(conv)
 
     reply_text = await _get_openai_reply(
         conv, req.message, tenant_id, context=req.context
@@ -358,6 +425,7 @@ async def chat(req: CopilotChatRequest, request: Request) -> CopilotChatResponse
     }
     conv["messages"].append(assistant_msg)
     conv["updatedAt"] = assistant_msg["timestamp"]
+    await _remember(conv)
 
     return CopilotChatResponse(
         conversationId=conv_id,
@@ -372,19 +440,7 @@ async def chat_stream(req: CopilotChatRequest, request: Request) -> StreamingRes
 
     conv_id = req.conversationId or str(uuid.uuid4())
     now = datetime.now(UTC).isoformat()
-
-    if conv_id not in _CONVERSATIONS:
-        _CONVERSATIONS[conv_id] = {
-            "id": conv_id,
-            "owner": owner,
-            "title": _title_from_message(req.message),
-            "messages": [],
-            "updatedAt": now,
-        }
-
-    conv = _owned_conversation(conv_id, owner)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = await _open_conversation(owner, conv_id, req.message)
     user_msg: dict[str, Any] = {
         "id": str(uuid.uuid4()),
         "role": "user",
@@ -392,6 +448,7 @@ async def chat_stream(req: CopilotChatRequest, request: Request) -> StreamingRes
         "timestamp": now,
     }
     conv["messages"].append(user_msg)
+    await _remember(conv)
 
     reply_text = await _get_openai_reply(
         conv, req.message, tenant_id, context=req.context
@@ -416,6 +473,7 @@ async def chat_stream(req: CopilotChatRequest, request: Request) -> StreamingRes
         }
         conv["messages"].append(assistant_msg)
         conv["updatedAt"] = assistant_msg["timestamp"]
+        await _remember(conv)
 
         yield (
             json.dumps(
