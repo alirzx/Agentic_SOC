@@ -21,7 +21,7 @@ from app.llm.factory import make_chat_model
 from app.llm.prompt_registry import default_registry
 from app.privacy.context import PrivacyConfigurationError, current_privacy_gateway, privacy_required
 from app.privacy.remote import RemotePrivacyError
-from app.runtime.tools import ToolContext
+from app.runtime.tools import ToolContext, ToolPermissionDenied
 
 from .binding import Binding, BindingError, tls_context
 from .budget import ModelBudgetStop
@@ -389,6 +389,10 @@ class PlannerTruncated(ValueError):
 REPAIR_HINTS = {
     "malformed_json": "Return one JSON object with quoted keys and values. Omit surrounding prose.",
     "invalid_reasoning_schema": "Use the declared action and fields. Omit unsupported fields.",
+    "invalid_action": "Use a declared action only.",
+    "unknown_tool": "Use one exact tool name from the schemas without a prefix.",
+    "unexpected_arguments": "Omit tool fields on terminal actions. Use only declared parameters on calls.",
+    "invalid_tool_arguments": "Check the selected tool's required fields and types.",
     "invalid_action_use_schema": "Use the selected tool's exact argument names, or conclude without tool fields.",
     "planner_output_truncated": "Use only action, tool and arguments. Omit optional planning fields.",
 }
@@ -531,6 +535,7 @@ async def reason(state, session, registry, assess, planner=choose):
     reserve = min(limits.assessment_timeout_seconds, limits.timeout_seconds)
     llm_calls = 0
     planner_attempts = 0
+    planner_failure = None
     preflight_tool_calls = 0
     assessment_status = "not_started"
     repairs_remaining = limits.planner_repair_attempts
@@ -560,6 +565,7 @@ async def reason(state, session, registry, assess, planner=choose):
             "tool_requests": session.requests,
             "llm_calls": llm_calls,
             "planner_attempts": planner_attempts,
+            "planner_failure": planner_failure,
             "preflight_tool_calls": preflight_tool_calls,
             "assessment_status": assessment_status,
             "provider_calls": session.model_budget.provider_calls,
@@ -610,6 +616,7 @@ async def reason(state, session, registry, assess, planner=choose):
         preflight_tool_calls += 1
         await explore(name, args)
 
+    session.exploration_deadline = deadline - reserve
     try:
         try:
             if pending:
@@ -634,7 +641,7 @@ async def reason(state, session, registry, assess, planner=choose):
                 if anchor and session.calls < limits.max_tool_calls - 1:
                     await preflight("search_history", {"q": anchor, "top_k": limits.max_results})
                 await activity("preflight_completed")
-            for _ in range(limits.max_iterations if limits.loop_enabled and session.bindings and not pending else 0):
+            for _ in range(limits.max_iterations if limits.loop_enabled and session.bindings and (session.seeds or session.case_bindings) and not pending else 0):
                 if clock.time() >= deadline - reserve:
                     outcome = "exploration_deadline"
                     break
@@ -652,25 +659,42 @@ async def reason(state, session, registry, assess, planner=choose):
                 try:
                     async with asyncio.timeout(min(limits.planner_timeout_seconds, max(0, deadline - clock.time() - reserve))):
                         await activity("planner_started", iteration=planner_attempts)
-                        session.exploration_deadline = deadline - reserve
                         step = parse_planner_step(await planner(state, session))
                         await activity("planner_completed", iteration=planner_attempts)
                     if step.action != "call_tool":
-                        if step.tool or step.arguments:
+                        if step.model_fields_set & {"tool", "arguments"}:
                             raise ValueError("unexpected arguments")
                         outcome = step.action
                         break
                     if step.tool not in SCHEMAS:
                         raise ValueError("unknown tool")
+                    SCHEMAS[step.tool].model_validate(step.arguments)
                     output = await explore(step.tool, step.arguments)
+                    if any(row.get("status") in {"unauthorized_seed", "unverified_entity"} for row in output):
+                        planner_failure = outcome = "unauthorized_request"
+                        break
+                except ToolPermissionDenied:
+                    planner_failure = outcome = "unauthorized_request"
+                    break
                 except (ValueError, TypeError) as exc:
-                    category = "invalid_action_use_schema"
+                    category = "invalid_reasoning_schema"
                     if isinstance(exc, PlannerTruncated):
                         category = "planner_output_truncated"
                     elif isinstance(exc, ValidationError):
-                        category = "malformed_json" if any(
-                            e["type"] == "json_invalid" for e in exc.errors(include_input=False)
-                        ) else "invalid_reasoning_schema"
+                        errors = exc.errors(include_input=False)
+                        if any(e["type"] == "json_invalid" for e in errors):
+                            category = "malformed_json"
+                        elif any(e["loc"] == ("action",) and e["type"] == "literal_error" for e in errors):
+                            category = "invalid_action"
+                        elif any(e["type"] == "extra_forbidden" for e in errors):
+                            category = "unexpected_arguments"
+                        elif exc.title in {schema.__name__ for schema in SCHEMAS.values()}:
+                            category = "invalid_tool_arguments"
+                    elif str(exc) == "unknown tool":
+                        category = "unknown_tool"
+                    elif str(exc) == "unexpected arguments":
+                        category = "unexpected_arguments"
+                    planner_failure = category
                     session.evidence.append({"tool": "planner", "status": category})
                     if not repairs_remaining:
                         outcome = "invalid_reasoning_step"

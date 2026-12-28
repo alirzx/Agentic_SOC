@@ -19,6 +19,7 @@ def history_for_ledger(state):
         evidence.append({
             "tool": view["tool"], "status": view["status"], "seed_id": view.get("seed_id"),
             "duration_ms": item.get("duration_ms"), "fact_count": len(view["facts"]),
+            "failure_category": item.get("failure_category"),
             "truncated": view["truncated"],
         })
         if view["tool"] == "tkg.resolve_entity" and view["status"] == "resolved":
@@ -53,7 +54,7 @@ def history_for_ledger(state):
                 "llm_calls", "provider_calls", "admitted_tokens", "reported_tokens", "reported_calls", "reserved_tokens_charged", "estimated_cost_usd", "limits",
                 "reported_input_tokens", "reported_output_tokens", "reported_cost_usd", "cost_ceiling_usd",
                 "unknown_input_usd_per_1k", "unknown_output_usd_per_1k",
-                "planner_attempts", "preflight_tool_calls", "assessment_status",
+                "planner_attempts", "planner_failure", "preflight_tool_calls", "assessment_status",
             ) if key in history},
             "tools": evidence, "facts": list(facts.values()), "entities": list(entities.values())[:25],
             "candidates": list(candidates.values()), "claims": claims,
