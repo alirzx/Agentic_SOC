@@ -7,7 +7,7 @@ import os
 import structlog
 from prometheus_client import Counter, Histogram
 
-from app.core.cost_telemetry import CostTracker
+from app.investigator.orchestrator import _tracker
 from app.core.investigation_settings import investigation_settings
 from app.integrations.tkg import recon
 from app.integrations.tkg.tools import Limits, case_grant, grant
@@ -72,7 +72,7 @@ async def followup(state, parent_id=None, previous=()):
             raise Denied
         return await _llm_recon(current)
 
-    async with CostTracker(run_id=str(state.run_id), tenant_id=state.tenant_id) as tracker:
+    async with _tracker(state.run_id, state.tenant_id) as tracker:
         answer = await recon.assess_with_history(state, assessment)
         state.cost_summary = tracker.summary()
     history = state.recon.history

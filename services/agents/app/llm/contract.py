@@ -569,18 +569,39 @@ async def safe_ainvoke(
     tracker = current_cost_tracker()
     profile = getattr(llm, "_soc_profile", None)
 
+    from uuid import uuid4
+    from app.runtime.engine import operational
+
+    attempt_id = uuid4()
+    reconcile_usage = None
+
     async def dispatch_provider():
-        if getattr(tracker, "budget", None):
-            return await tracker.budget.invoke(llm, provider_messages, provider_kwargs, profile, tracker)
+        nonlocal reconcile_usage, attempt_id, t0
+        protected = operational.provider_attempt.get()
+        attempt_id = protected or attempt_id
+        budget = getattr(tracker, "budget", None)
+        # No await between the parent check, child admission and parent charge.
+        # A failed discovery or lease fence therefore spends neither allowance.
+        try:
+            if budget:
+                budget.check(llm, provider_messages, provider_kwargs, profile)
+            if admit_provider_call:
+                reconcile_usage = admit_provider_call(model, provider_messages)
+        except RuntimeError as exc:
+            if protected:
+                raise operational.AdmissionDenied() from exc
+            raise
+        t0 = time.monotonic()
+        if budget:
+            return await budget.invoke(llm, provider_messages, provider_kwargs, profile, tracker, attempt_id=attempt_id)
         return await llm.ainvoke(provider_messages, **provider_kwargs)
 
-    reconcile_usage = admit_provider_call(model, provider_messages) if admit_provider_call else None
     t0 = time.monotonic()
     if scoped is not None:
+        reconcile_usage = admit_provider_call(model, provider_messages) if admit_provider_call else None
         result = await llm.protected(gateway, normalized, repair=runtime_repair, retry_of=runtime_retry_of)
     elif isinstance(getattr(llm, "_soc_workspace", None), str):
         from app.privacy.gateway import PRIVACY_SYSTEM_GUIDANCE
-        from app.runtime.engine import operational
 
         if (getattr(llm, "_soc_uncertain", False) or not gateway or gateway.tenant_id != llm._soc_workspace or provider_kwargs
                 or not is_contract_enforced() or any(getattr(m, "additional_kwargs", None)
@@ -603,7 +624,7 @@ async def safe_ainvoke(
             if callable(reconcile_usage):
                 reconcile_usage(response)
             try:
-                record_llm_call(response, model=model, step=profile, latency_ms=(time.monotonic() - t0) * 1000)
+                record_llm_call(response, model=model, step=profile, call_id=attempt_id, latency_ms=(time.monotonic() - t0) * 1000)
             except Exception:
                 pass  # Cost telemetry is best effort, as in the native path.
             return response
@@ -631,7 +652,7 @@ async def safe_ainvoke(
     # Record token/cost against the active CostTracker (no-op if none bound), so
     # the high-volume auto-triage path is finally visible in the cost dashboard.
     try:
-        record_llm_call(result, model=model, step=profile, latency_ms=latency_ms)
+        record_llm_call(result, model=model, step=profile, call_id=attempt_id, latency_ms=latency_ms)
     except Exception:  # noqa: BLE001 — telemetry must never break an LLM call
         pass
 

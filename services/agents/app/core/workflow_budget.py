@@ -17,7 +17,7 @@ class WorkflowBudget:
     admitted: int = 0
     uncertain: bool = False
 
-    async def invoke(self, llm, messages, kwargs, profile, tracker):
+    def check(self, llm, messages, kwargs, profile):
         # No await between checking capacity and charging it. Count the projected
         # bytes conservatively, including role framing and provider options.
         output = getattr(llm, "max_tokens", None)
@@ -32,6 +32,10 @@ class WorkflowBudget:
         remaining = 0 if profile == "persian" else (self.reserve // 2 if final else self.reserve)
         if self.used + estimate + remaining > self.limit or self.admitted + (1 if profile == "persian" else 2 if final else 3) > self.calls:
             raise RuntimeError("workflow_budget_exhausted")
+        return estimate
+
+    async def invoke(self, llm, messages, kwargs, profile, tracker, *, attempt_id=None):
+        estimate = self.check(llm, messages, kwargs, profile)
         self.used += estimate
         self.admitted += 1
         start = monotonic()
@@ -45,13 +49,19 @@ class WorkflowBudget:
                 actual = prompt + completion
                 self.used += actual - estimate
             status = "reported" if reported else "reserved_unknown"
+            if reported and actual > estimate:
+                status = "reported_over_reservation"
             return result
         finally:
             if status == "unknown_completion":
                 self.uncertain = True
+                from app.runtime.engine.operational import workflow_uncertainty
+                marker = workflow_uncertainty.get()
+                if marker is not None:
+                    marker["uncertain"] = True
             tracker.attempts.append(
                 {
-                    "attempt": str(uuid4()),
+                    "attempt": str(attempt_id or uuid4()),
                     "profile": profile,
                     "status": status,
                     "backend": "hermes" if getattr(llm, "_soc_workspace", None) else "native",

@@ -3,6 +3,8 @@
 import asyncio
 import json
 import os
+import time
+import re
 from uuid import UUID, uuid4
 from contextvars import ContextVar
 
@@ -12,6 +14,13 @@ from .audit import emit
 from .dispatch import SERVICE, ExecutionError, current
 from .settings import RuntimeSettings
 from .v2 import PROFILES, VERSION, Attempt, Identity, Message, Options, Result, Usage
+
+
+provider_attempt: ContextVar[UUID | None] = ContextVar("protected_provider_attempt", default=None)
+
+
+class AdmissionDenied(Exception):
+    """The SOC guard stopped this attempt before provider dispatch."""
 
 
 workflow_id: ContextVar[UUID | None] = ContextVar("hermes_workflow_id", default=None)
@@ -78,6 +87,10 @@ def completion(request, response):
 
 
 async def execute(config, profile, body, guidance, invoke, *, run_id=None):
+    started = time.monotonic()
+    model = body.get("model") if isinstance(body, dict) else None
+    if not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9._/-]{1,96}", model):
+        model = None
     request = None
     called = False
     uncertainty = workflow_uncertainty.get()
@@ -146,7 +159,11 @@ async def execute(config, profile, body, guidance, invoke, *, run_id=None):
                 if signal != (str(request.attempt_id) + "\n").encode():
                     raise ValueError
                 called = True
-                response = await invoke()
+                token = provider_attempt.set(request.attempt_id)
+                try:
+                    response = await invoke()
+                finally:
+                    provider_attempt.reset(token)
                 expected = completion(request, response)
                 async with client.stream("POST", "/v1/soc/result", content=expected.model_dump_json()) as receipt:
                     if receipt.status_code != 204:
@@ -158,16 +175,19 @@ async def execute(config, profile, body, guidance, invoke, *, run_id=None):
                         raise ValueError
                 if Result.model_validate_json(bytes(final)) != expected:
                     raise ValueError
+    except AdmissionDenied as exc:
+        emit(SERVICE, "denied", identity=request, error="admission_denied", started=started, retries=0)
+        raise exc.__cause__ or exc
     except asyncio.CancelledError:
         if called and uncertainty is not None:
             uncertainty["uncertain"] = True
-        emit(SERVICE, "cancelled", identity=request, error="cancelled")
+        emit(SERVICE, "cancelled", identity=request, error="cancelled", started=started, retries=0)
         raise
     except Exception:
         if called and uncertainty is not None:
             uncertainty["uncertain"] = True
         code = "unknown_completion" if called else "engine_denied"
-        emit(SERVICE, "failed", identity=request, error=code)
+        emit(SERVICE, "failed", identity=request, error=code, started=started, retries=0)
         raise ExecutionError(code) from None
-    emit(SERVICE, "completed", identity=request, usage=expected.usage)
+    emit(SERVICE, "completed", identity=request, usage=expected.usage, started=started, model=model, retries=0)
     return response
