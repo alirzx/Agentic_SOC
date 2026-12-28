@@ -67,14 +67,6 @@ const nextConfig = {
     ].filter(Boolean);
     return Array.from(new Set(values));
   })(),
-  // Mock data in views uses shapes that diverge from the strict typed API
-  // contracts. We rely on per-package type-checks (pnpm --filter <pkg> tsc)
-  // for correctness; during the production build we skip Next.js's strict
-  // gate so the dev container ships even when mock fixtures lag behind a
-  // type change. Real API responses are validated at runtime.
-  typescript: {
-    ignoreBuildErrors: true,
-  },
   // ─── Client-side env (baked into the JS bundle at build time) ────────────
   //
   // Defaults are empty strings, which makes every fetch in `lib/api.ts`
