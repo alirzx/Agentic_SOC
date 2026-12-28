@@ -119,6 +119,7 @@ def _alert(
         affected_ips=affected_ips or [],
         ai_recommendations=ai_recommendations or [],
         first_seen=first_seen or datetime.now(UTC) - timedelta(minutes=10),
+        first_seen_at=None,
         assigned_at=assigned_at,
         snoozed_until=snoozed_until,
     )

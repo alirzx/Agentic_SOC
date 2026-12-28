@@ -156,7 +156,7 @@ def test_explicit_recon_limits_override_deep_case(monkeypatch):
     monkeypatch.setenv("AISOC_TKG_RECON_HISTORY_CONTEXT_TOKENS", "")
     limits = Limits()
     assert limits.max_planner_output_tokens == 1536
-    assert limits.assessment_reserved_input == 21000
+    assert limits.assessment_reserved_input == 13000
 
 
 def test_workspace_capacity_is_independent_and_released(monkeypatch):

@@ -48,6 +48,12 @@ from app.orchestrator import PARALLEL_TOPOLOGY_FLAG  # noqa: E402
 
 SUBAGENT_SLEEP_MS = 10
 AUTO_TRIAGE_SLEEP_MS = 5
+TENANT_HEADERS = {"X-Tenant-Id": "acme"}
+
+
+@pytest.fixture(autouse=True)
+def _allow_unsigned_tenant_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AISOC_AGENTS_ALLOW_UNSIGNED_TENANT_HEADER", "1")
 
 
 def _build_app() -> FastAPI:
@@ -173,7 +179,7 @@ def _poll_until_done(
     deadline = time.perf_counter() + timeout_s
     last: dict[str, Any] = {}
     while time.perf_counter() < deadline:
-        resp = client.get(f"/api/v1/triage/{run_id}", params={"tenant_id": tenant_id})
+        resp = client.get(f"/api/v1/triage/{run_id}", headers={"X-Tenant-Id": tenant_id})
         assert resp.status_code == 200, resp.text
         last = resp.json()
         if last.get("status") != "running":
@@ -200,7 +206,7 @@ def test_post_launches_run_and_defaults_to_parallel(
     _patch_runners(monkeypatch)
     client = TestClient(_build_app())
 
-    resp = client.post("/api/v1/cases/CASE-001/triage", json=_multi_signal_payload())
+    resp = client.post("/api/v1/cases/CASE-001/triage", json=_multi_signal_payload(), headers=TENANT_HEADERS)
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["status"] == "running"
@@ -218,7 +224,7 @@ def test_flag_off_runs_sequential_topology(
     _patch_runners(monkeypatch)
     client = TestClient(_build_app())
 
-    resp = client.post("/api/v1/cases/CASE-002/triage", json=_multi_signal_payload())
+    resp = client.post("/api/v1/cases/CASE-002/triage", json=_multi_signal_payload(), headers=TENANT_HEADERS)
     assert resp.status_code == 200, resp.text
     assert resp.json()["topology"] == "sequential"
 
@@ -237,7 +243,7 @@ def test_explicit_topology_override_beats_env_flag(
 
     body = _multi_signal_payload()
     body["topology"] = "parallel"
-    resp = client.post("/api/v1/cases/CASE-003/triage", json=body)
+    resp = client.post("/api/v1/cases/CASE-003/triage", json=body, headers=TENANT_HEADERS)
     assert resp.status_code == 200
     assert resp.json()["topology"] == "parallel"
 
@@ -254,7 +260,7 @@ def test_invalid_topology_value_returns_400(
 
     body = _multi_signal_payload()
     body["topology"] = "diagonal"
-    resp = client.post("/api/v1/cases/CASE-004/triage", json=body)
+    resp = client.post("/api/v1/cases/CASE-004/triage", json=body, headers=TENANT_HEADERS)
     assert resp.status_code == 400
     assert "diagonal" in resp.json()["detail"]
 
@@ -273,7 +279,7 @@ def test_run_completes_and_exposes_router_telemetry(
     _patch_runners(monkeypatch)
     client = TestClient(_build_app())
 
-    resp = client.post("/api/v1/cases/CASE-005/triage", json=_multi_signal_payload())
+    resp = client.post("/api/v1/cases/CASE-005/triage", json=_multi_signal_payload(), headers=TENANT_HEADERS)
     assert resp.status_code == 200
     run_id = resp.json()["run_id"]
 
@@ -299,7 +305,7 @@ def test_auto_close_short_circuits_router(
     _patch_runners(monkeypatch, auto_close=True)
     client = TestClient(_build_app())
 
-    resp = client.post("/api/v1/cases/CASE-006/triage", json=_multi_signal_payload())
+    resp = client.post("/api/v1/cases/CASE-006/triage", json=_multi_signal_payload(), headers=TENANT_HEADERS)
     assert resp.status_code == 200
     run_id = resp.json()["run_id"]
 
@@ -333,7 +339,7 @@ def test_post_accepts_minimal_body_with_only_case_path(
     _patch_runners(monkeypatch)
     client = TestClient(_build_app())
 
-    resp = client.post("/api/v1/cases/CASE-007/triage", json={})
+    resp = client.post("/api/v1/cases/CASE-007/triage", json={}, headers=TENANT_HEADERS)
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["topology"] == "parallel"
@@ -364,21 +370,28 @@ def test_get_with_mismatched_tenant_returns_404(
     resp = client.post(
         "/api/v1/cases/CASE-TENANT-A/triage",
         json={**_multi_signal_payload(), "tenant_id": "acme"},
+        headers=TENANT_HEADERS,
     )
     assert resp.status_code == 200, resp.text
     run_id = resp.json()["run_id"]
 
     # Owning tenant gets 200.
-    own = client.get(f"/api/v1/triage/{run_id}", params={"tenant_id": "acme"})
+    own = client.get(f"/api/v1/triage/{run_id}", headers=TENANT_HEADERS)
     assert own.status_code == 200, own.text
-    assert own.json()["tenant_id"] == "acme"
+    assert own.json()["run_id"] == run_id
+    assert "_tenant_owner" not in own.json()
 
     # Different tenant gets 404, NOT 200 with the other tenant's findings.
-    other = client.get(f"/api/v1/triage/{run_id}", params={"tenant_id": "evilcorp"})
+    other = client.get(f"/api/v1/triage/{run_id}", headers={"X-Tenant-Id": "evilcorp"})
     assert other.status_code == 404
-    assert other.json()["detail"] == "Triage run not found"
+    assert other.json()["detail"] == "Run not found"
 
-    # Absent tenant_id falls back to "default" and still 404s — fail closed.
+    # Query parameters never authorize retrieval.
+    query_only = client.get(f"/api/v1/triage/{run_id}", params={"tenant_id": "acme"})
+    assert query_only.status_code == 404
+    assert query_only.json()["detail"] == "Run not found"
+
+    # Absent trusted tenant still 404s — fail closed.
     no_tenant = client.get(f"/api/v1/triage/{run_id}")
     assert no_tenant.status_code == 404
-    assert no_tenant.json()["detail"] == "Triage run not found"
+    assert no_tenant.json()["detail"] == "Run not found"
