@@ -404,7 +404,7 @@ def _decrypt_vault_token(vault_token: str, tenant_ref: str) -> str | None:
         return None
     try:
         return vault.decrypt(vault_token)
-    except CredentialVaultError as exc:
+    except (CredentialVaultError, UnicodeError) as exc:
         logger.warning(
             "explain.llm_resolve_decrypt_failed",
             tenant=tenant_ref,

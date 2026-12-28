@@ -185,11 +185,18 @@ class _TokenSplunkClient:
             )
             resp.raise_for_status()
             data = resp.json()
-            results = data.get("results") if isinstance(data, dict) else None
-            if (not isinstance(results, list) or any(not isinstance(row, dict) for row in results)
-                    or any(m.get("type") in {"ERROR", "FATAL"} for m in data.get("messages", []))):
+            if not isinstance(data, dict):
                 raise ValueError("invalid_splunk_result")
-            return [r for r in results if isinstance(r, dict)][:_MAX_RESULTS]
+            results = data.get("results")
+            messages = data.get("messages")
+            if messages is None:
+                messages = []
+            if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
+                raise ValueError("invalid_splunk_result")
+            if (not isinstance(results, list) or any(not isinstance(row, dict) for row in results)
+                    or any(m.get("type") in {"ERROR", "FATAL"} for m in messages)):
+                raise ValueError("invalid_splunk_result")
+            return list(results)[:_MAX_RESULTS]
 
 
 def _as_dict(value: Any) -> dict[str, Any]:

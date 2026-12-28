@@ -52,6 +52,30 @@ async def test_finalization_and_unknown():
 
 
 @pytest.mark.asyncio
+async def test_run_and_store_persists_persian_report(monkeypatch):
+    async def stream(**_kwargs):
+        yield {
+            "type": "done",
+            "state": {
+                "status": "completed",
+                "report_md": "English report",
+                "report_md_fa": "گزارش فارسی",
+            },
+        }
+
+    update = AsyncMock()
+    monkeypatch.setattr(investigate, "_investigate_stream", stream)
+    monkeypatch.setattr(investigate.run_store, "update_run", update)
+    monkeypatch.setattr(investigate, "_emit_event", AsyncMock())
+    await investigate._run_and_store(
+        "synthetic-run",
+        "synthetic-case",
+        investigate.InvestigateRequest(alert_summary="synthetic"),
+    )
+    assert update.await_args.args[1]["report_md_fa"] == "گزارش فارسی"
+
+
+@pytest.mark.asyncio
 async def test_partial_report(monkeypatch):
     run = dict(status="failed", report_md="synthetic", report_md_fa="متن", _tenant_owner="owner")
     authorize = AsyncMock()
@@ -70,6 +94,7 @@ async def test_partial_report(monkeypatch):
     ("exc", "status"),
     [
         (PermissionError, "CREDENTIAL_UNAVAILABLE"),
+        (UnicodeError, "CREDENTIAL_UNAVAILABLE"),
         (TimeoutError, "SEARCH_TIMEOUT"),
         (ValueError, "INVALID_RESPONSE"),
         (OSError, "TRANSPORT_FAILURE"),
@@ -80,6 +105,128 @@ async def test_failure_is_not_empty_evidence(monkeypatch, exc, status):
     monkeypatch.setattr(siem_agent, "_execute_via_connector", AsyncMock(side_effect=exc("private")))
     result = await siem_agent._execute_search(Mock(), query="index=fixture", earliest="-1h", reason="test")
     assert result["status"] == status and "private" not in str(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"results": [{}], "messages": {"type": "ERROR"}},
+        {"results": [{}], "messages": ["bad"]},
+        {"results": [{}], "messages": [{"type": "FATAL"}]},
+        ["not", "a", "mapping"],
+    ],
+)
+async def test_splunk_client_rejects_malformed_response(monkeypatch, payload):
+    from app.integrations.splunk import inventory
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return payload
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return Response()
+
+    monkeypatch.setattr(inventory.httpx, "AsyncClient", Client)
+    with pytest.raises(ValueError, match="invalid_splunk_result"):
+        await inventory._TokenSplunkClient(
+            base_url="https://splunk.invalid", token="synthetic"
+        ).search("index=fixture")
+
+
+@pytest.mark.asyncio
+async def test_splunk_client_accepts_missing_messages(monkeypatch):
+    from app.integrations.splunk import inventory
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"results": [{"_raw": "synthetic"}], "messages": None}
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return Response()
+
+    monkeypatch.setattr(inventory.httpx, "AsyncClient", Client)
+    rows = await inventory._TokenSplunkClient(
+        base_url="https://splunk.invalid", token="synthetic"
+    ).search("index=fixture")
+    assert rows == [{"_raw": "synthetic"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["key", "decrypt"])
+async def test_connector_vault_errors_are_credential_unavailable(monkeypatch, failure):
+    from uuid import uuid4
+
+    from app.investigator import ledger
+    from app.investigator import siem_agent as siem
+    from app.security import credential_vault
+
+    class Transaction:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class Connection:
+        def transaction(self):
+            return Transaction()
+
+        async def fetch(self, *args):
+            return [{"id": str(uuid4()), "auth_config": {}, "connector_config": {}}]
+
+    class Acquire:
+        async def __aenter__(self):
+            return Connection()
+
+        async def __aexit__(self, *args):
+            return False
+
+    class Pool:
+        def acquire(self):
+            return Acquire()
+
+    class BadVault:
+        def decrypt_dict(self, payload):
+            raise UnicodeError("invalid vault material")
+
+    monkeypatch.setattr(ledger, "get_pool", AsyncMock(return_value=Pool()))
+    monkeypatch.setattr("app.coordinator.intents.scope", AsyncMock())
+    if failure == "key":
+        monkeypatch.setattr(credential_vault, "get_vault", Mock(side_effect=UnicodeError("bad key")))
+        expected = "vault_unavailable"
+    else:
+        monkeypatch.setattr(credential_vault, "get_vault", lambda: BadVault())
+        expected = "credential_unavailable"
+    state = SimpleNamespace(tenant_id=str(uuid4()), raw_alert={})
+    with pytest.raises(PermissionError, match=expected):
+        await siem._resolve_connector_client(state)
 
 
 @pytest.mark.asyncio

@@ -284,6 +284,19 @@ class TestDecryptVaultToken:
         result = resolver._decrypt_vault_token("vault:v1:something", "tenant-a")
         assert result is None
 
+    def test_returns_none_on_non_ascii_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("AISOC_CREDENTIAL_KEY", "invalid-key-é")
+        _reset_vault()
+
+        resolver = _import_resolver()
+        assert resolver._decrypt_vault_token("vault:v1:something", "tenant-a") is None
+
+    def test_returns_none_on_non_ascii_ciphertext(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _set_vault_key(monkeypatch)
+
+        resolver = _import_resolver()
+        assert resolver._decrypt_vault_token("vault:v1:é", "tenant-a") is None
+
     def test_round_trip_with_configured_vault(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _set_vault_key(monkeypatch)
         from app.security.credential_vault import get_vault  # noqa: PLC0415

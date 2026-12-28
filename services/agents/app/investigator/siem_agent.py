@@ -287,7 +287,7 @@ async def _resolve_connector_client(state: InvestigatorState):
 
     )
     from app.investigator import ledger as ledger_module
-    from app.security.credential_vault import get_vault
+    from app.security.credential_vault import CredentialVaultError, get_vault
 
     raw = state.raw_alert if isinstance(state.raw_alert, dict) else {}
     connector_id = raw.get("connector_id")
@@ -305,17 +305,23 @@ async def _resolve_connector_client(state: InvestigatorState):
         rows = await conn.fetch(
             """SELECT id, auth_config, connector_config FROM connectors
                WHERE ($1::uuid IS NULL OR id=$1) AND tenant_id=$2
-               AND connector_type='splunk' AND is_enabled LIMIT 2""",
+               AND connector_type='splunk' AND COALESCE(is_enabled, TRUE) = TRUE LIMIT 2""",
             uuid.UUID(str(connector_id)) if connector_id else None, uuid.UUID(str(state.tenant_id)),
         )
     # Never substitute another source or select ambiguously for a case.
     if len(rows) != 1:
         return None
     row = rows[0]
-    vault = get_vault()
+    try:
+        vault = get_vault()
+    except (CredentialVaultError, UnicodeError) as exc:
+        raise PermissionError("vault_unavailable") from exc
     if vault is None:
         raise PermissionError("vault_unavailable")
-    auth = vault.decrypt_dict(_as_dict(row["auth_config"]))
+    try:
+        auth = vault.decrypt_dict(_as_dict(row["auth_config"]))
+    except (CredentialVaultError, UnicodeError) as exc:
+        raise PermissionError("credential_unavailable") from exc
     merged = {**_as_dict(row["connector_config"]), **auth}
     base_url = str(merged.get("base_url") or "").strip()
     token = str(auth.get("token") or "").strip()
@@ -414,7 +420,7 @@ async def _execute_search(
         import httpx
         from app.security.credential_vault import CredentialVaultError
         status = "TRANSPORT_FAILURE"
-        if isinstance(exc, (PermissionError, CredentialVaultError)):
+        if isinstance(exc, (PermissionError, CredentialVaultError, UnicodeError)):
             status = "CREDENTIAL_UNAVAILABLE"
         elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
             status = "SEARCH_TIMEOUT"

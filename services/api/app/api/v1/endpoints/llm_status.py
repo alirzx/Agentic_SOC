@@ -355,7 +355,7 @@ async def tenant_llm_status(
             get_vault().decrypt(cred.api_key_vault)
             tenant_key_set = True
             tenant_contributed = True
-        except CredentialVaultError:
+        except (CredentialVaultError, UnicodeError):
             tenant_key_set = False
 
     if tenant_key_set:

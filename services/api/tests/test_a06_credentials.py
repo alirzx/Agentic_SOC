@@ -23,6 +23,44 @@ def test_api_ciphertext_rotation(service):
         reader.CredentialVault(new).decrypt(ciphertext)
 
 
+@pytest.mark.parametrize(
+    ("key", "token"),
+    [("invalid-key-é", "vault:v1:abc"), (Fernet.generate_key().decode(), "vault:v1:é")],
+)
+def test_invalid_vault_material_disables_tenant_key(monkeypatch, key, token):
+    from app.security import credential_vault as vault_module
+
+    monkeypatch.setattr(vault_module.settings, "AISOC_CREDENTIAL_KEY", key)
+    monkeypatch.setattr(vault_module.settings, "AISOC_CREDENTIAL_KEY_ROTATION_FROM", "")
+    vault_module.reset_vault_for_tests()
+    try:
+        assert llm_resolver._decrypt_vault_token(token, uuid4()) is None
+    finally:
+        vault_module.reset_vault_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_status_survives_invalid_vault_key(monkeypatch):
+    from app.api.v1.endpoints import llm_status
+    from app.security import credential_vault as vault_module
+
+    for var in ("OPENAI_API_KEY", "LLM_API_KEY", "OPENAI_BASE_URL", "LLM_BASE_URL", "OPENAI_MODEL", "LLM_MODEL", "AISOC_LLM_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(vault_module.settings, "AISOC_CREDENTIAL_KEY", "invalid-key-é")
+    monkeypatch.setattr(vault_module.settings, "AISOC_CREDENTIAL_KEY_ROTATION_FROM", "")
+    vault_module.reset_vault_for_tests()
+    row = SimpleNamespace(enabled=True, base_url=None, model=None, api_key_vault="vault:v1:abc")
+    result = Mock()
+    result.scalar_one_or_none.return_value = row
+    try:
+        status = await llm_status.tenant_llm_status(
+            SimpleNamespace(execute=AsyncMock(return_value=result)), uuid4()
+        )
+        assert status["key_set"] is False
+    finally:
+        vault_module.reset_vault_for_tests()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("token", [None, "vault:v1:invalid"])
 async def test_platform_key_cannot_follow_tenant_url(monkeypatch, token):

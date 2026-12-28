@@ -200,6 +200,7 @@ async def _run_and_store(run_id: str, case_id: str, req: InvestigateRequest) -> 
                     {
                         "status": final_status,
                         "report_md": state_data.get("report_md", ""),
+                        "report_md_fa": state_data.get("report_md_fa", ""),
                         "report_html": state_data.get("report_html", ""),
                         "audit_log": audit_log,
                         "recon": {key: value for key, value in (state_data.get("recon") or {}).items() if key != "history"},

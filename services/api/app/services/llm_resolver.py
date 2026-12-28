@@ -139,7 +139,7 @@ def _decrypt_vault_token(vault_token: str, tenant_id: uuid.UUID) -> str | None:
     """
     try:
         vault = get_vault()
-    except CredentialVaultError as exc:
+    except (CredentialVaultError, UnicodeError) as exc:
         logger.warning(
             "explain.llm_resolve_vault_disabled tenant=%s reason=%s",
             tenant_id,
@@ -148,7 +148,7 @@ def _decrypt_vault_token(vault_token: str, tenant_id: uuid.UUID) -> str | None:
         return None
     try:
         return vault.decrypt(vault_token)
-    except CredentialVaultError as exc:
+    except (CredentialVaultError, UnicodeError) as exc:
         logger.warning(
             "explain.llm_resolve_decrypt_failed tenant=%s error=%s",
             tenant_id,
