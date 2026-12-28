@@ -9,6 +9,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class InvestigationSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AISOC_INVESTIGATION_", env_ignore_empty=True)
 
+    workflow_tokens: int | None = Field(None, ge=16000, le=500000)
+    workflow_calls: int = Field(14, ge=6, le=50)
+    finalization_tokens: int = Field(12000, ge=2048, le=50000)
     deadline_seconds: float = Field(900, ge=30, le=1800)
     recon_seconds: float = Field(420, ge=5, le=900)
     siem_seconds: float = Field(300, ge=5, le=600)

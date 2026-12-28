@@ -76,3 +76,37 @@ async def test_claim_releases_pool_and_fences_cancelled_owner(monkeypatch):
         assert (await worker.triage(message))["reason"] == "canonical_verdict_already_persisted"
         assert await pool.fetchval("SELECT count(*) FROM investigation_events WHERE tenant_id=$1", tid) == 1
         assert await pool.fetchval("SELECT triage_lease_owner FROM alerts WHERE id=$1", first) is None
+
+
+@pytest.mark.asyncio
+async def test_two_workspace_claim_backlog(monkeypatch):
+    url = os.getenv("TKG_TEST_CHAIN_DSN")
+    if not url:
+        pytest.skip("requires migrated disposable database")
+    tenants = [uuid4(), uuid4()]
+    backlog = [(uuid4(), tenant) for _ in range(2) for tenant in tenants]
+    async with asyncpg.create_pool(url, min_size=1, max_size=1) as pool:
+        await pool.executemany("INSERT INTO tenants(id,name,slug) VALUES($1,'Queue',$2)",
+                               [(tenant, str(tenant)) for tenant in tenants])
+        await pool.executemany("""INSERT INTO alerts(id,tenant_id,title,canonical_content_version)
+            VALUES($1,$2,'Fixture','splunk-content-v1')""", backlog)
+
+        async def get_pool():
+            return pool
+
+        async def finish(message):
+            async with pool.acquire() as conn, conn.transaction():
+                await ledger.finish_triage_claim(conn, message["tenant_id"], message["alert_row_id"],
+                                                 ledger.triage_owner.get())
+            return {"response_dispatched": False}
+
+        worker = FusedAlertTriageWorker(bootstrap_servers="unused")
+        monkeypatch.setattr(ledger, "get_pool", get_pool)
+        monkeypatch.setattr(worker, "_triage", finish)
+        for alert, tenant in backlog:
+            message = dict(alert_row_id=alert, tenant_id=tenant, canonical_content_version="splunk-content-v1")
+            with pytest.raises(CanonicalTriagePending):
+                await worker.triage(dict(message, tenant_id=next(t for t in tenants if t != tenant)))
+            assert await worker.triage(message) == {"response_dispatched": False}
+        assert await pool.fetchval("SELECT count(*) FROM alerts WHERE tenant_id=ANY($1) AND triage_lease_owner IS NULL",
+                                   tenants) == len(backlog)

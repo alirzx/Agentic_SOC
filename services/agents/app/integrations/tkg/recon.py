@@ -353,8 +353,12 @@ async def choose(state, session):
     repair = REPAIR_HINTS.get(last.get("status")) if last.get("tool") == "planner" else None
     prompts = default_registry()
     guidance = "\n".join(prompts.get("recon." + name).text for name in (
-        "system", "planner", "tool_guide", "evidence_policy", "case_investigation"
+        "system", "planner", "tool_guide", "evidence_policy",
+        *(("case_investigation",) if session.case_bindings else ())
     )) + "\nTool argument schemas:\n" + json.dumps(schemas, separators=(",", ":"))
+    guidance += ('\nReturn one JSON object. Use {"action":"call_tool","tool":"<exact registered name>",'
+                 '"arguments":{}} with arguments matching that tool schema, or action alone: '
+                 'conclude, insufficient_evidence, budget_stop. Never invent evidence.')
     content = pack_context(
         {**planner_state(session, asyncio.get_running_loop().time()),
          "alert": state.alert_summary[:1000], "seeds": session.seed_metadata or list(session.seeds),

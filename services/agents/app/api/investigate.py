@@ -388,10 +388,16 @@ async def get_report_md(run_id: str, request: Request, lang: str = "en"):
     """Download the Markdown incident report (``lang=en|fa|both``)."""
     run = await _load_run_or_404(run_id, request)
     await require_run_owner(request, run.get("_tenant_owner"))
-    if run["status"] != "completed":
+    partial = run["status"] == "failed" and bool(run.get("report_md") or run.get("report_md_fa"))
+    if run["status"] != "completed" and not partial:
         raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
     en = (run.get("report_md") or "").strip()
     fa = (run.get("report_md_fa") or "").strip()
+    if partial:
+        if en:
+            en = "> Partial report. Investigation failed. Evidence is incomplete.\n\n" + en
+        if fa:
+            fa = "> گزارش ناقص است. بررسی ناموفق بود.\n\n" + fa
     choice = (lang or "en").strip().lower()
     if choice in {"fa", "fa-ir", "persian", "farsi"}:
         if not fa:

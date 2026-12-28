@@ -23,6 +23,7 @@ from langgraph.graph import END, START, StateGraph
 from opentelemetry import trace
 
 from app.core.cost_telemetry import CostTracker
+from app.core.workflow_budget import WorkflowBudget
 from app.core.investigation_settings import investigation_settings
 from app.privacy.context import PrivacyConfigurationError, async_privacy_context
 from app.privacy.tenant import resolve_tenant_for_llm
@@ -49,6 +50,12 @@ except Exception:
 # ---------------------------------------------------------------------------
 # Error-wrapper: catches exceptions in any node and marks state as failed
 # ---------------------------------------------------------------------------
+
+
+def _tracker(run_id, tenant):
+    limits = investigation_settings()
+    budget = WorkflowBudget(limits.workflow_tokens, limits.workflow_calls, limits.finalization_tokens) if limits.workflow_tokens else None
+    return CostTracker(run_id=str(run_id), tenant_id=str(tenant), budget=budget)
 
 
 async def _publish_stage(state_dict: dict[str, Any], stage: str) -> None:
@@ -130,7 +137,8 @@ def _safe_node(fn, stage, timeout_field):
                 added = result.get("audit_log", [])[len(state_dict.get("audit_log", [])):]
                 degraded = any(entry.get("kind") == StepKind.ERROR for entry in added)
                 span.set_attribute("agent.status", "degraded" if degraded else result.get("status", "unknown"))
-                failed = degraded or result.get("status") == "failed"
+                produced_report = bool(result.get("report_md")) and any(e.get("kind") == StepKind.REPORT for e in added)
+                failed = degraded or (result.get("status") == "failed" and not produced_report)
                 await _activity(state_dict, stage, "stage_failed" if failed else "stage_completed")
                 return result
             except Exception as exc:  # noqa: BLE001
@@ -276,7 +284,7 @@ class InvestigatorOrchestrator:
 
             logger.info("investigation.start", case_id=case_id, run_id=str(run_uuid))
             scope = async_privacy_context(privacy_tenant) if privacy_tenant is not None else contextlib.nullcontext()
-            tracker = CostTracker(run_id=str(run_uuid), tenant_id=str(tenant_uuid) if tenant_uuid else tenant_id)
+            tracker = _tracker(run_uuid, tenant_uuid or tenant_id)
             try:
                 async with scope:
                     async with tracker:
@@ -422,7 +430,7 @@ class InvestigatorOrchestrator:
         last_state: InvestigatorState | None = None
         finalized = False
         emitted_count = 0  # how many audit_log entries already streamed
-        tracker = CostTracker(run_id=str(run_uuid), tenant_id=str(tenant_uuid) if tenant_uuid else tenant_id)
+        tracker = _tracker(run_uuid, tenant_uuid or tenant_id)
         try:
             await tracker.__aenter__()
             scope = async_privacy_context(privacy_tenant) if privacy_tenant is not None else contextlib.nullcontext()

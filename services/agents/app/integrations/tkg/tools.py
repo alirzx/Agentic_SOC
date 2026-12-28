@@ -38,19 +38,19 @@ class Limits(BaseSettings):
     loop_enabled: bool = False
     derived_context_enabled: bool = False
     profile: Literal["standard", "deep_case"] = "standard"
-    max_iterations: int = Field(8, ge=1, le=20)
-    max_llm_calls: int = Field(9, ge=1, le=21)
-    max_output_tokens: int = Field(2048, ge=128, le=4096)
-    max_planner_output_tokens: int = Field(1024, ge=128, le=2048)
+    max_iterations: int = Field(4, ge=1, le=20)
+    max_llm_calls: int = Field(5, ge=1, le=21)
+    max_output_tokens: int = Field(1536, ge=128, le=4096)
+    max_planner_output_tokens: int = Field(768, ge=128, le=2048)
     max_assessment_output_tokens: int | None = Field(None, ge=128, le=4096)
     assessment_input_overhead_tokens: int = Field(5000, ge=1000, le=16000)
     planner_repair_attempts: int = Field(1, ge=0, le=2)
-    max_model_tokens: int = Field(100000, ge=4096, le=500000)
+    max_model_tokens: int = Field(52000, ge=4096, le=500000)
     max_cost_usd: float = Field(0.05, gt=0, le=1)
     unknown_input_usd_per_1k: float | None = Field(None, gt=0, le=1)
     unknown_output_usd_per_1k: float | None = Field(None, gt=0, le=1)
-    max_tool_calls: int = Field(12, ge=1, le=25)
-    max_transport_requests: int = Field(32, ge=1, le=80)
+    max_tool_calls: int = Field(8, ge=1, le=25)
+    max_transport_requests: int = Field(18, ge=1, le=80)
     timeout_seconds: float = Field(120, ge=1, le=360)
     tool_timeout_seconds: float = Field(15, gt=0, le=60)
     resolve_timeout_seconds: float = Field(10, gt=0, le=60)
@@ -62,7 +62,7 @@ class Limits(BaseSettings):
     max_entities: int = Field(32, ge=1, le=100)
     max_results: int = Field(5, ge=1, le=10)
     context_bytes: int = Field(131072, ge=1024, le=524288)
-    history_context_tokens: int = Field(8000, ge=512, le=24000)
+    history_context_tokens: int = Field(4000, ge=512, le=24000)
     semantic_excerpt_chars: int = Field(360, ge=64, le=1000)
     max_case_seeds: int = Field(5, ge=1, le=12)
     max_bindings: int = Field(8, ge=1, le=16)
@@ -72,11 +72,11 @@ class Limits(BaseSettings):
     def profile_defaults(cls, values):
         if values.get("profile") == "deep_case":
             values = {
-                "max_iterations": 11, "max_llm_calls": 12, "max_tool_calls": 15,
-                "max_transport_requests": 48,
+                "max_iterations": 6, "max_llm_calls": 7, "max_tool_calls": 12,
+                "max_transport_requests": 24, "max_model_tokens": 64000, "max_cost_usd": 0.09,
                 "max_output_tokens": 3072, "max_hops": 4, "max_entities": 64,
                 "max_results": 8, "timeout_seconds": 240, "context_bytes": 262144,
-                "max_case_seeds": 10, "history_context_tokens": 16000,
+                "max_case_seeds": 10, "history_context_tokens": 8000,
                 "tool_timeout_seconds": 20, "search_timeout_seconds": 45,
                 "resolve_timeout_seconds": 15, "mcp_setup_timeout_seconds": 15,
                 **values,

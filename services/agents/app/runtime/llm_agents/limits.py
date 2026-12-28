@@ -20,19 +20,19 @@ def _float_env(name: str, default: float) -> float:
 
 
 def max_investigation_iterations() -> int:
-    return _int_env("AGENTIC_MAX_INVESTIGATION_ITERATIONS", 12)
+    return _int_env("AGENTIC_MAX_INVESTIGATION_ITERATIONS", 8)
 
 
 def max_tool_calls() -> int:
-    return _int_env("AGENTIC_MAX_TOOL_CALLS", 20)
+    return _int_env("AGENTIC_MAX_TOOL_CALLS", 12)
 
 
 def max_llm_calls() -> int:
-    return _int_env("AGENTIC_MAX_LLM_CALLS", 15)
+    return _int_env("AGENTIC_MAX_LLM_CALLS", 10)
 
 
 def max_investigation_seconds() -> float:
-    return _float_env("AGENTIC_MAX_INVESTIGATION_SECONDS", 90.0)
+    return _float_env("AGENTIC_MAX_INVESTIGATION_SECONDS", 75.0)
 
 
 def max_cost_per_incident() -> float | None:

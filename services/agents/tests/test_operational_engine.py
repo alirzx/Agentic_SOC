@@ -82,7 +82,7 @@ async def test_protected_provider(workspace, monkeypatch, profile, fault):
                 200,
                 json=dict(
                     choices=[dict(message=dict(role="assistant", content="ok"), finish_reason="stop")],
-                    usage={} if fault == "usage" else dict(prompt_tokens=15, completion_tokens=2),
+                    usage={} if fault == "usage" else dict(prompt_tokens=15, completion_tokens=2, total_tokens=17, prompt_tokens_details={"cached_tokens": 3}, completion_tokens_details={"reasoning_tokens": 1}),
                 ),
             )
         assert "dummy" not in str(req.headers) and b"tenant-alias" not in req.content
@@ -99,6 +99,7 @@ async def test_protected_provider(workspace, monkeypatch, profile, fault):
             assert turn.profile == profile and turn.role == op.PROFILES[profile].role
             return httpx.Response(200, stream=Stream())
         result = op.Result.model_validate_json(req.content)
+        assert (result.usage.cached_tokens, result.usage.reasoning_tokens) == (3, 1)
         if fault == "mismatch":
             result = result.model_copy(update={"attempt_id": uuid4()})
         return httpx.Response(204)

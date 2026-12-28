@@ -49,7 +49,7 @@ def test_ledger_projection_is_bound_to_signed_resource_and_drops_search_text():
 def test_planner_output_uses_shared_default_and_explicit_override(monkeypatch, profile):
     monkeypatch.setenv("AISOC_TKG_RECON_PROFILE", profile)
     monkeypatch.delenv("AISOC_TKG_RECON_MAX_PLANNER_OUTPUT_TOKENS", raising=False)
-    assert Limits().max_planner_output_tokens == 1024
+    assert Limits().max_planner_output_tokens == 768
     monkeypatch.setenv("AISOC_TKG_RECON_MAX_PLANNER_OUTPUT_TOKENS", "1536")
     assert Limits().max_planner_output_tokens == 1536
 
@@ -60,17 +60,17 @@ def test_profile_overrides_and_budget_reserves_final_request(monkeypatch):
     monkeypatch.setenv("AISOC_TKG_RECON_PROFILE", "deep_case")
     monkeypatch.setenv("AISOC_TKG_RECON_MAX_HOPS", "")
     monkeypatch.setenv("AISOC_TKG_RECON_MAX_RESULTS", "4")
-    # Fit one 1024-token planner call plus the deep-case assessment reserve;
+    # Fit one 768-token planner call plus the deep-case assessment reserve;
     # the large input below must still be rejected before dispatch.
     monkeypatch.delenv("AISOC_TKG_RECON_MAX_PLANNER_OUTPUT_TOKENS", raising=False)
     limits = Limits(max_model_tokens=26000, max_llm_calls=2)
-    assert limits.max_planner_output_tokens == 1024
+    assert limits.max_planner_output_tokens == 768
     assert (limits.max_hops, limits.max_results, limits.resolve_timeout_seconds) == (4, 4, 15)
     budget = ModelBudget(limits)
     with pytest.raises(ModelBudgetStop, match="model_price_unavailable"):
         budget.admit("unqualified-alias", [HumanMessage(content="synthetic")], final=False)
     with pytest.raises(ModelBudgetStop, match="model_token_budget"):
-        budget.admit("gpt-4o-mini", [HumanMessage(content="x" * 8000)], final=False)
+        budget.admit("gpt-4o-mini", [HumanMessage(content="x" * 10000)], final=False)
     budget.admit("gpt-4o-mini", [HumanMessage(content="synthetic")], final=False)
     assert budget.tokens + limits.assessment_reserved_input + limits.assessment_tokens <= limits.max_model_tokens
     with pytest.raises(ModelBudgetStop, match="llm_budget"):
@@ -128,7 +128,7 @@ def test_packing_retains_required_state_and_claims_require_visible_facts():
 
 
 @pytest.mark.asyncio
-async def test_deep_case_retains_objectives_and_reserves_twelfth_model_call(binding):
+async def test_deep_case_retains_objectives_and_reserves_seventh_model_call(binding):
     b = binding
     other = replace(b, id=uid(23), connector_id=uid(24), kb_id=uid(25))
     limits = Limits(profile="deep_case", loop_enabled=True, preflight_enabled=False)
@@ -158,14 +158,14 @@ async def test_deep_case_retains_objectives_and_reserves_twelfth_model_call(bind
                            "objective_id": "coverage", "evidence_gap": "Check the second source"})
 
     async def assess(state):
-        assert state.recon.history["llm_calls"] == 12
+        assert state.recon.history["llm_calls"] == 7
         assert state.recon.history["stop_reason"] == "iteration_budget"
         assert state.recon.history["coverage"]["resolved_seeds"] == 2
         return {"summary": "Synthetic final assessment"}
 
     session.lookup = lookup
     result = await recon.reason(state, session, build_tool_registry(), assess, planner=plan)
-    assert turns == 11 and result["summary"] == "Synthetic final assessment"
+    assert turns == 6 and result["summary"] == "Synthetic final assessment"
 
 
 @pytest.mark.asyncio

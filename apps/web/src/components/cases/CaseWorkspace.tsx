@@ -475,8 +475,9 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
             closeWs();
             stopPolling();
             setInvestigating(false);
-            if (inv.status === 'completed') {
-              if (!saved) toast.success('Investigation complete — report ready');
+            if (inv.status === 'completed' || inv.status === 'failed') {
+              if (inv.status === 'failed') toast.error(`Investigation failed: ${inv.error ?? 'unknown error'}`);
+              else if (!saved) toast.success('Investigation complete — report ready');
               try {
                 const md = await casesApi.getInvestigationReportMarkdown(
                   caseId,
@@ -486,8 +487,7 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
               } catch {
                 /* fall back to auto case report.md in ReportPanel */
               }
-            } else if (inv.status === 'failed') {
-              toast.error(`Investigation failed: ${inv.error ?? 'unknown error'}`);
+
             }
           }
         } catch (error) {
@@ -1001,7 +1001,7 @@ function ScopedCaseWorkspace({ caseId, workspace }: { caseId: string; workspace?
         <InvestigationLedger
           caseId={caseRecord.id || caseId}
           activeRunId={investigationRunId}
-          onSelectRun={(rid) => setInvestigationRunId(rid)}
+          onSelectRun={(rid) => { setReportMd(''); setInvestigationRunId(rid); }}
         />
       )}
 

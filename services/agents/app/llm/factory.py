@@ -127,6 +127,11 @@ def make_chat_model(
     if api_key:
         params["api_key"] = api_key
     params.update(kwargs)
+    from app.core.cost_telemetry import current_cost_tracker
+    if workload and getattr(current_cost_tracker(), "budget", None):
+        from app.runtime.engine.v2 import PROFILES
+        params["max_retries"] = 0
+        params.setdefault("max_tokens", PROFILES[workload].output)
     if workload and os.getenv("AISOC_RUNTIME_OPERATIONAL", "").strip().lower() in {"true", "1", "on", "yes", "y", "t"}:
         from app.privacy.context import current_privacy_gateway
         from app.runtime.engine.operational import selected
@@ -148,7 +153,10 @@ def make_chat_model(
             object.__setattr__(model, "_soc_workspace", gateway.tenant_id)
             object.__setattr__(model, "_soc_profile", workload)
             return model
-    return ChatOpenAI(**params)
+    model = ChatOpenAI(**params)
+    if workload:
+        object.__setattr__(model, "_soc_profile", workload)
+    return model
 
 
 def preflight_llm(roles: tuple[str, ...] = ("triage", "recon", "investigation", "report", "summary", "copilot", "nl")) -> list[str]:

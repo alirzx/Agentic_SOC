@@ -223,6 +223,8 @@ async def _flush_to_db(
 class CostTracker:
     run_id: str
     tenant_id: str
+    budget: Any = None
+    attempts: list[dict] = field(default_factory=list, init=False)
     _records: list[CallRecord] = field(default_factory=list, init=False)
     _start: float = field(default_factory=time.monotonic, init=False)
 
@@ -304,6 +306,8 @@ class CostTracker:
 
     def summary(self) -> dict:
         return {
+            **({"budget_limit": self.budget.limit, "budget_used": self.budget.used,
+                "provider_attempts": list(self.attempts)} if self.budget else {}),
             "run_id": self.run_id,
             "tenant_id": self.tenant_id,
             "total_cost_usd": self.total_cost_usd,
@@ -313,6 +317,12 @@ class CostTracker:
             "completion_tokens": sum(r.completion_tokens for r in self._records),
             "unsplit_tokens": sum(r.unsplit_tokens for r in self._records),
             "calls_without_reported_tokens": sum(not r.usage_reported for r in self._records),
+            "profile_tokens": {
+                profile: sum(r.prompt_tokens + r.completion_tokens + r.unsplit_tokens
+                             for r in self._records if r.step == profile and r.usage_reported)
+                for profile in {r.step for r in self._records if r.step and r.usage_reported}
+            },
+            "unpriced_models": sorted({r.model for r in self._records if not model_token_prices(r.model)}),
             "calls_without_priceable_usage": sum(not r.priced_usage for r in self._records),
             "call_count": len(self._records),
             "models": sorted({r.model for r in self._records}),

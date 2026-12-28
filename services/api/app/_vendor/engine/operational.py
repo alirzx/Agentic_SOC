@@ -53,19 +53,27 @@ def completion(request, response):
         if message.get("tool_calls") or message.get("function_call") or message.get("refusal") or message["role"] != "assistant":
             raise ValueError
         text, reason = message["content"], choice["finish_reason"]
+        usage = data["usage"]
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
         inputs, outputs = data["usage"]["prompt_tokens"], data["usage"]["completion_tokens"]
     else:
         if response.tool_calls or response.invalid_tool_calls or response.additional_kwargs.get("refusal"):
             raise ValueError
         text, reason = response.content, response.response_metadata["finish_reason"]
+        usage = response.usage_metadata
+        cached = (usage.get("input_token_details") or {}).get("cache_read")
+        reasoning = (usage.get("output_token_details") or {}).get("reasoning")
         inputs, outputs = response.usage_metadata["input_tokens"], response.usage_metadata["output_tokens"]
+    if usage.get("total_tokens", inputs + outputs) != inputs + outputs:
+        raise ValueError("inconsistent usage")
     if reason != "stop" or not text.strip() or outputs > request.options.max_tokens or outputs < 1 or inputs < 1:
         raise ValueError
     return Result(
         **{k: getattr(request, k) for k in Identity.model_fields},
         state="completed",
         text=text,
-        usage=Usage(attempts=1, input_tokens=inputs, output_tokens=outputs, tool_calls=0, auxiliary_calls=0),
+        usage=Usage(attempts=1, input_tokens=inputs, output_tokens=outputs, cached_tokens=cached, reasoning_tokens=reasoning, tool_calls=0, auxiliary_calls=0),
     )
 
 

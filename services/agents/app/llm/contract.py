@@ -565,6 +565,15 @@ async def safe_ainvoke(
             )
             return local_result
 
+    from app.core.cost_telemetry import current_cost_tracker
+    tracker = current_cost_tracker()
+    profile = getattr(llm, "_soc_profile", None)
+
+    async def dispatch_provider():
+        if getattr(tracker, "budget", None):
+            return await tracker.budget.invoke(llm, provider_messages, provider_kwargs, profile, tracker)
+        return await llm.ainvoke(provider_messages, **provider_kwargs)
+
     reconcile_usage = admit_provider_call(model, provider_messages) if admit_provider_call else None
     t0 = time.monotonic()
     if scoped is not None:
@@ -590,11 +599,11 @@ async def safe_ainvoke(
                     await scope(conn, row["tenant_id"])
                     if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM investigation_intents" + queue.FENCE + " AND execution='running' AND execution_deadline>clock_timestamp())", *queue.keys(row)):
                         raise ExecutionError("expired_scope")
-            response = await llm.ainvoke(provider_messages)
+            response = await dispatch_provider()
             if callable(reconcile_usage):
                 reconcile_usage(response)
             try:
-                record_llm_call(response, model=model, latency_ms=(time.monotonic() - t0) * 1000)
+                record_llm_call(response, model=model, step=profile, latency_ms=(time.monotonic() - t0) * 1000)
             except Exception:
                 pass  # Cost telemetry is best effort, as in the native path.
             return response
@@ -614,7 +623,7 @@ async def safe_ainvoke(
         _trace(LOCAL_RESPONSE, restored, gateway=gateway, model=model, path="ainvoke", provider_called=True)
         return restored
     else:
-        result = await llm.ainvoke(provider_messages, **provider_kwargs)
+        result = await dispatch_provider()
     if callable(reconcile_usage):
         reconcile_usage(result)
     latency_ms = (time.monotonic() - t0) * 1000.0
@@ -622,7 +631,7 @@ async def safe_ainvoke(
     # Record token/cost against the active CostTracker (no-op if none bound), so
     # the high-volume auto-triage path is finally visible in the cost dashboard.
     try:
-        record_llm_call(result, model=model, latency_ms=latency_ms)
+        record_llm_call(result, model=model, step=profile, latency_ms=latency_ms)
     except Exception:  # noqa: BLE001 — telemetry must never break an LLM call
         pass
 

@@ -37,6 +37,10 @@ class ModelBudget:
 
     def admit(self, model, messages, *, final):
         limits = self.limits
+        # Separate actual usage from the conservative byte-based preflight.
+        target = 26000 if getattr(limits, "profile", "standard") == "deep_case" else 16000
+        if not final and self.reported_tokens + limits.assessment_tokens >= target:
+            raise ModelBudgetStop("model_token_budget")
         prices = model_token_prices(model, (limits.unknown_input_usd_per_1k, limits.unknown_output_usd_per_1k))
         if prices is None:
             raise ModelBudgetStop("model_price_unavailable")
