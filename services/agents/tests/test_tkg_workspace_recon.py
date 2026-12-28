@@ -715,3 +715,9 @@ async def test_search_propagates_remaining_time(binding):
         row, = await session.execute("search_history", {"q": "fixture", "top_k": 1})
     assert row["failure_category"] == "transport_timeout"
     assert row["status"] == "unavailable" and not session.candidates
+
+
+@pytest.mark.parametrize("metadata", [{"dense_fallback_reason": "embedding_timeout"}, {"reranker_status": "fallback"}])
+def test_degraded_search_is_not_a_complete_negative(metadata):
+    observations = [{"tool": "tkg.search_history", "status": "empty", "data": {"retrieval": metadata}}]
+    assert recon.history_status({"pending_seeds": 0}, observations, "conclude") == "partial"

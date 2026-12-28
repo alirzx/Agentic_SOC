@@ -2,9 +2,9 @@
 
 Set overrides in the operator environment and recreate the service that owns the setting. Empty values use application defaults. Agents and API values pass through the base root and demo Compose files. Workspace Recon settings pass through the TKG network overlay. The private runtime override is applied last. Keep credential values out of rendered configuration captured for review.
 
-For Recon, explicit constructor values take precedence over environment overrides, which take precedence over the selected profile defaults. Standard uses the table defaults. Deep Case overrides iterations to 11, LLM calls to 12, tool calls to 15, transport requests to 48, assessment fallback to 3,072, history context to 16,000, case seeds to 10, bindings unchanged, hops to 4, entities to 64, results to 8, context bytes to 262,144, wall time to 240 seconds, request time to 20 seconds, search to 45 seconds, resolve to 15 seconds and MCP setup to 15 seconds.
+For Recon, explicit constructor values take precedence over environment overrides, which take precedence over the selected profile defaults. Standard uses the table defaults. Deep Case overrides iterations to 6, LLM calls to 7, tool calls to 12, transport requests to 24, admission tokens to 64,000, estimated cost ceiling to $0.09, assessment fallback to 3,072, history context to 8,000, case seeds to 10, bindings unchanged, hops to 4, entities to 64, results to 8, context bytes to 262,144, wall time to 240 seconds, request time to 20 seconds, search to 45 seconds, resolve to 15 seconds and MCP setup to 15 seconds.
 
-Both profiles inherit a 1,024-token planner output default; `AISOC_TKG_RECON_MAX_PLANNER_OUTPUT_TOKENS` overrides either profile within 128–2,048 tokens. Increasing the planner allowance consumes admission capacity; keep the final assessment reservation intact rather than relaxing the budget guard.
+Both profiles inherit a 768-token planner output default. `AISOC_TKG_RECON_MAX_PLANNER_OUTPUT_TOKENS` overrides either profile within 128–2,048 tokens. Increasing the planner allowance consumes admission capacity; keep the final assessment reservation intact rather than relaxing the budget guard.
 
 An explicit assessment output setting wins over the profile's general output cap. Admission reserves the history allowance plus assessment overhead for the local schema, framing and alert evidence, then reserves assessment output, one provider call and the corresponding estimated charge. Planner calls, including repairs, remain inside the remaining budget. Rates for unmapped models require both estimates when configured. A provider report with reliable split counts replaces that call's reservation. Unsplit totals enter whole-run token counts and are excluded from cost estimates. Provider billing and internal gateway retries are outside this accounting.
 
@@ -12,11 +12,17 @@ Workflow and per-stage deadlines cover primary graph execution. Prefetch, result
 
 Only browser polling fields are exposed through the workspace-authorized settings endpoint. Server startup logs carry the typed Agents and Recon effective values. Scope, privacy, response approval, delivery fencing, and maximum response sizes remain enforced independently of operator tuning.
 
+Keep the parent token ceiling unset until a protected replay shows sufficient headroom for English and Persian finalization. A Recon child reserves locally and the parent charges each dispatched turn once. Projected bytes plus output caps form the conservative reservation. Provider totals replace reservations when reliable. Missing usage keeps the reservation. Cached and reasoning counts are subsets. The ledger records estimated charges, not actual billing.
+
 ### Agents workflow
 
 | Environment suffix | Type | Default | Bounds |
 |---|---|---|---|
 | `DEADLINE_SECONDS` | `float` | `900` | ge 30, le 1800 |
+| `WORKFLOW_TOKENS` | optional integer | unset | 16000–500000 |
+| `WORKFLOW_CALLS` | integer | 14 | 6–50 |
+| `FINALIZATION_TOKENS` | integer | 12000 | 2048–50000, below the parent ceiling when configured |
+| `SIEM_SECONDS` | float | 300 | 5–600 |
 | `RECON_SECONDS` | `float` | `420` | ge 5, le 900 |
 | `FORENSIC_SECONDS` | `float` | `240` | ge 5, le 600 |
 | `RESPONDER_SECONDS` | `float` | `240` | ge 5, le 600 |
@@ -52,19 +58,19 @@ Prefix `AISOC_LLM_`.
 | `PREFLIGHT_SEEDS` | `int` | `2` | ge 0, le 3 |
 | `LOOP_ENABLED` | `bool` | `False` | — |
 | `PROFILE` | `Literal[standard, deep_case]` | `'standard'` | — |
-| `MAX_ITERATIONS` | `int` | `8` | ge 1, le 20 |
-| `MAX_LLM_CALLS` | `int` | `9` | ge 1, le 21 |
-| `MAX_OUTPUT_TOKENS` | `int` | `2048` | ge 128, le 4096 |
-| `MAX_PLANNER_OUTPUT_TOKENS` | `int` | `1024` | ge 128, le 2048 |
+| `MAX_ITERATIONS` | `int` | `4` | ge 1, le 20 |
+| `MAX_LLM_CALLS` | `int` | `5` | ge 1, le 21 |
+| `MAX_OUTPUT_TOKENS` | `int` | `1536` | ge 128, le 4096 |
+| `MAX_PLANNER_OUTPUT_TOKENS` | `int` | `768` | ge 128, le 2048 |
 | `MAX_ASSESSMENT_OUTPUT_TOKENS` | `int / None` | `None` | ge 128, le 4096 |
 | `ASSESSMENT_INPUT_OVERHEAD_TOKENS` | `int` | `5000` | ge 1000, le 16000 |
 | `PLANNER_REPAIR_ATTEMPTS` | `int` | `1` | ge 0, le 2 |
-| `MAX_MODEL_TOKENS` | `int` | `100000` | ge 4096, le 500000 |
+| `MAX_MODEL_TOKENS` | `int` | `52000` | ge 4096, le 500000 |
 | `MAX_COST_USD` | `float` | `0.05` | gt 0, le 1 |
 | `UNKNOWN_INPUT_USD_PER_1K` | `float / None` | `None` | gt 0, le 1 |
 | `UNKNOWN_OUTPUT_USD_PER_1K` | `float / None` | `None` | gt 0, le 1 |
-| `MAX_TOOL_CALLS` | `int` | `12` | ge 1, le 25 |
-| `MAX_TRANSPORT_REQUESTS` | `int` | `32` | ge 1, le 80 |
+| `MAX_TOOL_CALLS` | `int` | `8` | ge 1, le 25 |
+| `MAX_TRANSPORT_REQUESTS` | `int` | `18` | ge 1, le 80 |
 | `TIMEOUT_SECONDS` | `float` | `120` | ge 1, le 360 |
 | `TOOL_TIMEOUT_SECONDS` | `float` | `15` | gt 0, le 60 |
 | `RESOLVE_TIMEOUT_SECONDS` | `float` | `10` | gt 0, le 60 |
@@ -76,7 +82,7 @@ Prefix `AISOC_LLM_`.
 | `MAX_ENTITIES` | `int` | `32` | ge 1, le 100 |
 | `MAX_RESULTS` | `int` | `5` | ge 1, le 10 |
 | `CONTEXT_BYTES` | `int` | `131072` | ge 1024, le 524288 |
-| `HISTORY_CONTEXT_TOKENS` | `int` | `8000` | ge 512, le 24000 |
+| `HISTORY_CONTEXT_TOKENS` | `int` | `4000` | ge 512, le 24000 |
 | `SEMANTIC_EXCERPT_CHARS` | `int` | `360` | ge 64, le 1000 |
 | `MAX_CASE_SEEDS` | `int` | `5` | ge 1, le 12 |
 | `MAX_BINDINGS` | `int` | `8` | ge 1, le 16 |

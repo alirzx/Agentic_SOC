@@ -121,7 +121,7 @@ def prompt_evidence(items, excerpt_chars=360, *, derived_context=False):
         retrieval = doc.get("retrieval") or {}
         if item["tool"] == "tkg.search_history" and isinstance(retrieval, dict):
             view["retrieval"] = {field: retrieval[field] for field in (
-                "dense_executed", "lexical_method", "reranker_status", "score_type", "fallback_reason", "final_order",
+                "dense_executed", "dense_fallback_reason", "lexical_method", "reranker_status", "score_type", "fallback_reason", "final_order",
             ) if isinstance(retrieval.get(field), (str, bool))}
         for target, rows in (
             ("facts", doc.get("facts", [])),
@@ -356,9 +356,9 @@ async def choose(state, session):
         "system", "planner", "tool_guide", "evidence_policy",
         *(("case_investigation",) if session.case_bindings else ())
     )) + "\nTool argument schemas:\n" + json.dumps(schemas, separators=(",", ":"))
-    guidance += ('\nReturn one JSON object. Use {"action":"call_tool","tool":"<exact registered name>",'
-                 '"arguments":{}} with arguments matching that tool schema, or action alone: '
-                 'conclude, insufficient_evidence, budget_stop. Never invent evidence.')
+    guidance += ('\nExample terminal reply: {"action":"conclude"}. Omit tool and arguments on terminal replies.'
+                 '\nExample read shape: {"action":"call_tool","tool":"resolve_entity","arguments":{"seed_id":"seed-1"}}.'
+                 ' Only request an issued, unexamined seed. Use exact schema keys without a tkg. prefix.')
     content = pack_context(
         {**planner_state(session, asyncio.get_running_loop().time()),
          "alert": state.alert_summary[:1000], "seeds": session.seed_metadata or list(session.seeds),
@@ -491,6 +491,12 @@ def history_status(stats, observations, stop):
     usable = [item for item in observations if item.get("data")]
     if any(item.get("status") in {"ambiguous", "ambiguous_resolution"} for item in observations):
         return "partial"
+    for item in usable:
+        retrieval = item["data"].get("retrieval")
+        if isinstance(retrieval, dict) and (
+            retrieval.get("dense_fallback_reason") or retrieval.get("reranker_status") in {"fallback", "unavailable"}
+        ):
+            return "partial"
     if not usable and stats["pending_seeds"]:
         return "pending_materialization"
     if not usable:
