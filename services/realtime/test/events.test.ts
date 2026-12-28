@@ -41,3 +41,14 @@ test('agent event data defaults to null for both transports', () => {
   assert.equal(event.data, null);
   assert.equal(JSON.parse(JSON.stringify(event)).data, null);
 });
+
+test('agent events preserve the generation used to reject stale attempts', () => {
+  const input = { run_id: 'run', kind: 'completed', agent: 'orchestrator' };
+  for (const generation of [0, 7]) {
+    const event = buildAgentEvent({ ...input, generation });
+    assert.equal(JSON.parse(JSON.stringify(event)).generation, generation);
+  }
+  for (const generation of [-1, 0.25, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(buildAgentEvent({ ...input, generation }).generation, undefined);
+  }
+});

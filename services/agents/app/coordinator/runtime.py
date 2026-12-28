@@ -240,7 +240,7 @@ async def notify(row, status):
         await _emit_event(
             str(row["id"]),
             str(row["tenant_id"]),
-            {"kind": status, "agent": "orchestrator", "summary": "Investigation " + status, "data": {"status": status}},
+            {"kind": status, "generation": row["generation"], "agent": "orchestrator", "summary": "Investigation " + status, "data": {"status": status}},
         )
     except Exception as exc:
         log.warning("intent.notification_unavailable", error_type=type(exc).__name__)

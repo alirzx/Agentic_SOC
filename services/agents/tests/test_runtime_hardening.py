@@ -289,3 +289,34 @@ async def test_cost_flush_only_reports_acknowledged_aggregate_persistence(monkey
     calls = conn.execute.await_args_list
     assert calls[0].args[1:] == calls[1].args[1:] == calls[2].args[1:]
     assert "private diagnostic" not in str(logger.warning.call_args)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_generation_reaches_realtime(monkeypatch):
+    from app.api import investigate
+    from app.coordinator import runtime
+
+    factory = MagicMock()
+    client = AsyncMock()
+    client.post.return_value = MagicMock()
+    factory.return_value.__aenter__.return_value = client
+    monkeypatch.setattr(investigate.httpx, "AsyncClient", factory)
+    await runtime.notify(dict(id="run", tenant_id="tenant", generation=3), "completed")
+    assert client.post.await_args.kwargs["json"]["generation"] == 3
+
+
+@pytest.mark.asyncio
+async def test_hunt_missing_corpus_or_production_telemetry(monkeypatch):
+    from app.hunt import scheduler
+
+    monkeypatch.setenv("AISOC_ENV", "production")
+    monkeypatch.setattr(scheduler, "sync_catalog", AsyncMock())
+    monkeypatch.setattr(scheduler, "record_run", AsyncMock())
+    corpus = MagicMock()
+    for count in (0, 2):
+        corpus.reload.return_value = count
+        instance = scheduler.HuntScheduler(corpus=corpus)
+        await instance.start()
+        assert not instance._scheduler.running
+        assert (await instance.run_one("fixture"))["error"] == "telemetry_unavailable"
+    scheduler.record_run.assert_not_awaited()

@@ -96,6 +96,8 @@ async def reload_hunts() -> dict[str, Any]:
 async def run_hunt(hunt_id: str) -> dict[str, Any]:
     sched = hunt_scheduler.get_scheduler()
     out = await sched.run_one(hunt_id)
+    if out.get("error") == "telemetry_unavailable":
+        raise HTTPException(status_code=503, detail="Hunt telemetry unavailable")
     if not out.get("ok"):
         raise HTTPException(status_code=404, detail=out.get("error", "hunt run failed"))
     return out
