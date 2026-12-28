@@ -9,6 +9,7 @@ import rateLimit from 'express-rate-limit';
 
 import { PushManager } from './push';
 import { resolveTicketSecret, verifyRealtimeTicket } from './auth';
+import { buildAgentEvent, type AgentEventInput } from './events';
 
 const log = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -681,14 +682,8 @@ app.post('/internal/push', internalPushRateLimit, async (req, res) => {
 app.post('/internal/agent-event', internalEventRateLimit, (req, res) => {
   if (!requireInternal(req, res)) return;
 
-  const { tenant_id, run_id, kind, agent, summary, data } = req.body as {
-    tenant_id?: string;
-    run_id: string;
-    kind: string;
-    agent: string;
-    summary: string;
-    data?: Record<string, unknown> | null;
-  };
+  const input = req.body as AgentEventInput;
+  const { tenant_id, run_id, kind, agent, summary, data } = input;
 
   if (!run_id || !kind || !agent) {
     res.status(400).json({ error: 'run_id, kind, and agent are required' });
@@ -696,26 +691,12 @@ app.post('/internal/agent-event', internalEventRateLimit, (req, res) => {
   }
 
   const tenantId = tenant_id || 'default';
-  broadcastToTenant(tenantId, {
-    type: 'agent.event',
-    run_id,
-    kind,
-    agent,
-    summary,
-    data: data ?? null,
-    timestamp: new Date().toISOString(),
-  });
+  const event = buildAgentEvent(input);
+  broadcastToTenant(tenantId, event);
 
-  // Also publish to Redis for SSE subscribers
+  // Publish the identical event shape to Redis for SSE subscribers.
   const redisPub = new Redis(REDIS_URL);
-  const payload = JSON.stringify({
-    type: 'agent.event',
-    run_id,
-    kind,
-    agent,
-    summary,
-    timestamp: new Date().toISOString(),
-  });
+  const payload = JSON.stringify(event);
   redisPub.publish(`aisoc:events:${tenantId}`, payload)
     .catch((err: unknown) => log.warn({ err }, 'Redis publish failed'))
     .finally(() => redisPub.disconnect());
