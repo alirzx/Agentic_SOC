@@ -161,10 +161,18 @@ export function summariseCaseDescription(raw?: string | null): CaseDescriptionSu
     const entityMatch = /\b(?:on|for)\s+(.+?)\s+into one campaign/i.exec(engineSummary);
     const anchor = entityMatch?.[1] ?? primary;
     const window = windowMatch?.[1] ?? '';
+    const socLead =
+      headline &&
+      !ENGINE_SUMMARY.test(headline) &&
+      !/^graph-correlated campaign/i.test(headline)
+        ? headline
+        : '';
 
-    headline = `Graph-correlated campaign${anchor ? ` on ${anchor}` : ''}${
-      window ? `, ${window}` : ''
-    }.`;
+    headline = socLead
+      ? socLead
+      : `Graph-correlated campaign${anchor ? ` on ${anchor}` : ''}${
+          window ? `, ${window}` : ''
+        }.`;
     if (window) facts.push(window);
   } else {
     // Analyst-written notes have no engine numbers at all.

@@ -14,6 +14,12 @@ describe('Cases triage waiting and date filters', () => {
     expect(source).toContain('dateField');
     expect(source).toContain('datePreset');
     expect(source).toContain('datetime-local');
+    expect(source).toContain("useState<'created_at' | 'updated_at'>('created_at')");
+    expect(source).toContain("useState<'asc' | 'desc'>('desc')");
+    expect(source).toContain("useState<FilterStatus>('all')");
+    expect(source).toContain("useState<Case['severity'] | 'all'>('all')");
+    expect(source).toContain("useState<CreationFilter>('all')");
+    expect(source).toContain("useState<CaseDatePreset>('all')");
   });
 });
 

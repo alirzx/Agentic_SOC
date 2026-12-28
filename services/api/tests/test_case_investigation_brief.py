@@ -39,6 +39,55 @@ def test_derive_outcome_needs_review():
     assert outcome == "needs_review"
 
 
+def test_empty_case_is_not_an_incident_just_because_it_is_reportable():
+    outcome, rationale = derive_case_outcome(
+        dispositions=[],
+        case_status="new",
+        tags={"reportable": True, "needs_review": True},
+    )
+    assert outcome == "needs_review"
+    assert "No linked alert" in rationale
+
+
+def test_report_prefers_triage_rationale_over_provisional_risk():
+    alert_id = uuid4()
+    brief = build_brief_from_rows(
+        BriefInputs(
+            case=BriefCaseRow(
+                id=uuid4(),
+                case_number="INC-9",
+                title="Failed remote authentication on eccairs",
+                description=None,
+                severity="medium",
+                status="new",
+                tags={},
+                mitre_techniques=[],
+                evidence_chain=[],
+                alert_ids=[str(alert_id)],
+            ),
+            alerts=[
+                BriefAlertRow(
+                    id=alert_id,
+                    title="ESCU - Windows Multiple Users Remotely Failed To Authenticate From Host - Rule",
+                    severity="medium",
+                    disposition="true_positive",
+                    funnel_stage="triaged",
+                    ai_summary="Unified risk (provisional): score=15 band=LOW priority=P4 urgency=routine",
+                    narrative="LLM auto-triage verdict: true_positive · Rationale: repeated failed remote logons from one source.",
+                    confidence=80,
+                    mitre_techniques=["T1110"],
+                )
+            ],
+        )
+    )
+    assert brief.evidence
+    assert "repeated failed remote logons" in brief.evidence[0].text
+    assert "Unified risk" not in brief.evidence[0].text
+    md = render_case_report_markdown(brief)
+    assert "## Assessment" in md
+    assert "Failed To Authenticate" in md
+
+
 def test_build_brief_includes_alerts_evidence_and_actions():
     case_id = uuid4()
     alert_id = uuid4()

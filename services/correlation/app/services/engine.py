@@ -300,6 +300,79 @@ _THEME_TITLE: dict[str, str] = {
 }
 
 
+_RULE_THEME_NEEDLES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "credential-access",
+        (
+            "failed to authenticate",
+            "failed logon",
+            "failed login",
+            "brute force",
+            "password spray",
+            "bad user account",
+            "misspelled or bad user",
+            "account lockout",
+        ),
+    ),
+    (
+        "execution",
+        (
+            "malicious file",
+            "malware",
+            "powershell",
+            "webshell",
+            "web shell",
+            "execution policy",
+            "encoded command",
+        ),
+    ),
+    (
+        "lateral-movement",
+        ("lateral", "psexec", "wmi remote", "remote service", "pass the hash"),
+    ),
+    (
+        "command-and-control",
+        ("command and control", "c2 ", "beacon", "callback"),
+    ),
+    (
+        "initial-access",
+        ("phishing", "exploit", "initial access", "drive-by"),
+    ),
+    (
+        "discovery",
+        ("discovery", "account enumeration", "network scan", "port scan"),
+    ),
+    (
+        "privilege-escalation",
+        ("privilege escalation", "uac bypass", "potato"),
+    ),
+)
+
+_HASH_VALUE = re.compile(r"^[a-fA-F0-9]{32,64}$")
+_GUID_VALUE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _rule_blob(observations: Sequence[Observation]) -> str:
+    names: list[str] = []
+    for observation in observations:
+        names.extend(str(name) for name in (observation.rule_names or []) if name)
+        if observation.key:
+            names.append(str(observation.key))
+    return " ".join(names).lower()
+
+
+def theme_from_rule_names(observations: Sequence[Observation]) -> str | None:
+    blob = _rule_blob(observations)
+    if not blob.strip():
+        return None
+    for theme, needles in _RULE_THEME_NEEDLES:
+        if any(needle in blob for needle in needles):
+            return theme
+    return None
+
+
 def derive_case_theme(
     observations: Sequence[Observation],
     attack_chain_hint: Mapping[str, str] | None,
@@ -309,14 +382,65 @@ def derive_case_theme(
 
     role_counts = Counter(_role_family(observation.role) for observation in observations)
     if not role_counts:
-        return "unclassified"
+        return theme_from_rule_names(observations) or "unclassified"
     ranked = role_counts.most_common(2)
     top_role, top_count = ranked[0]
     if top_role in {"aggregation", "general", "general-intrusion", "unknown", "unclassified"}:
-        return "unclassified"
+        return theme_from_rule_names(observations) or "unclassified"
     if len(ranked) > 1 and ranked[1][1] == top_count:
-        return "unclassified"
+        return theme_from_rule_names(observations) or "unclassified"
     return _ROLE_THEME.get(top_role, "unclassified")
+
+
+def _is_username_dump(value: str) -> bool:
+    tokens = [part for part in value.split() if part]
+    return len(tokens) >= 3 or len(value) > 48
+
+
+def _short_indicator(value: str) -> str:
+    text = value.strip()
+    if _HASH_VALUE.match(text):
+        return f"{text[:12]}…"
+    guid = text.split("|", 1)[-1]
+    if _GUID_VALUE.match(guid):
+        return f"{guid[:8]}…"
+    return text
+
+
+def _short_rule_name(name: str) -> str:
+    text = str(name or "").strip()
+    text = re.sub(r"^ESCU\s*-\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*-\s*Rule$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"^Soorin-Endpoint-", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"^Endpoint\s*-\s*Soorin\s*-\s*", "", text, flags=re.IGNORECASE)
+    return text[:90].strip(" -")
+
+
+def _dominant_rule_names(members: Sequence[Observation]) -> list[str]:
+    counts: Counter[str] = Counter()
+    for observation in members:
+        for rule in observation.rule_names or []:
+            cleaned = str(rule).strip()
+            if cleaned:
+                counts[cleaned] += 1
+    return [name for name, _count in counts.most_common(2)]
+
+
+def _collapse_asset_aliases(values: Sequence[str]) -> list[str]:
+    chosen: dict[str, str] = {}
+    order: list[str] = []
+    for value in values:
+        key = value.strip().lower().split(".", 1)[0]
+        if not key:
+            continue
+        previous = chosen.get(key)
+        if previous is None:
+            chosen[key] = value
+            order.append(key)
+            continue
+        if "." in value and "." not in previous:
+            chosen[key] = value
+    return [chosen[key] for key in order]
 
 
 def _rank_title_entities(members: Sequence[Observation]) -> tuple[str, ...]:
@@ -329,13 +453,11 @@ def _rank_title_entities(members: Sequence[Observation]) -> tuple[str, ...]:
             if kind not in priority or key.weight < 2:
                 continue
             kind_value = str(key.value).strip()
-            if kind == "user" and is_ambient_account(kind_value):
+            if kind == "user" and (is_ambient_account(kind_value) or _is_username_dump(kind_value)):
                 continue
             support[key.token] += 1
             weights[key.token] = max(weights.get(key.token, 0), key.weight)
-    if not support:
-        return ()
-    return tuple(
+    ranked = tuple(
         sorted(
             support,
             key=lambda token: (
@@ -346,9 +468,22 @@ def _rank_title_entities(members: Sequence[Observation]) -> tuple[str, ...]:
             ),
         )
     )
+    if any(token.startswith(("host:", "domain:", "ip:")) for token in ranked):
+        return ranked
+    hosts: list[str] = []
+    for observation in members:
+        for host in observation.hosts:
+            token = f"host:{str(host).strip()}"
+            if host and token not in hosts:
+                hosts.append(token)
+    return tuple(hosts[:2]) + ranked
 
 
-def build_case_title(theme: str, ranked_entities: Sequence[str]) -> str:
+def build_case_title(
+    theme: str,
+    ranked_entities: Sequence[str],
+    rule_names: Sequence[str] | None = None,
+) -> str:
     base = _THEME_TITLE.get(theme, "Correlated security activity")
     assets: list[str] = []
     users: list[str] = []
@@ -360,14 +495,14 @@ def build_case_title(theme: str, ranked_entities: Sequence[str]) -> str:
         value = value.strip() if separator else ranked.strip()
         if not value:
             continue
-        if is_ambient_account(value):
+        if is_ambient_account(value) or _is_username_dump(value):
             continue
         if kind == "user":
             users.append(value)
         elif kind in {"host", "domain", "ip"}:
             assets.append(value.split("|", 1)[-1])
         elif kind in {"process_guid", "hash", "process", "file"}:
-            processes.append(value.split("|", 1)[-1])
+            processes.append(_short_indicator(value.split("|", 1)[-1]))
         elif not separator:
             lowered = value.lower()
             if "." in lowered or lowered.startswith(("host-", "srv", "server", "win", "dc")):
@@ -377,7 +512,7 @@ def build_case_title(theme: str, ranked_entities: Sequence[str]) -> str:
 
     entities: list[str] = []
     seen: set[str] = set()
-    for value in assets:
+    for value in _collapse_asset_aliases(assets):
         if value not in seen:
             seen.add(value)
             entities.append(value)
@@ -387,15 +522,20 @@ def build_case_title(theme: str, ranked_entities: Sequence[str]) -> str:
                 seen.add(value)
                 entities.append(value)
                 break
-    if len(entities) < 3:
+    if len(entities) < 2:
         for value in processes:
             if value not in seen:
                 seen.add(value)
                 entities.append(value)
     entities = entities[:3]
+    rules = [_short_rule_name(name) for name in (rule_names or []) if _short_rule_name(name)]
+    if rules:
+        lead = rules[0] if theme == "unclassified" else f"{base}: {rules[0]}"
+    else:
+        lead = base
     if not entities:
-        return base[:500]
-    return f"{base} involving {', '.join(entities)}"[:500]
+        return lead[:500]
+    return f"{lead} on {', '.join(entities)}"[:500]
 
 
 @dataclass(frozen=True)
@@ -1192,7 +1332,7 @@ class CorrelationEngine:
 
         roles = sorted({o.role for o in members if o.role})
         title_entities = _rank_title_entities(members)
-        title = build_case_title(theme, title_entities)
+        title = build_case_title(theme, title_entities, _dominant_rule_names(members))
 
         # A short, readable summary — not the observation dump.
         #
@@ -1224,6 +1364,8 @@ class CorrelationEngine:
 
         anchor = f" on {primary}" if primary else ""
         narrative = [
+            f"{title}.",
+            "",
             f"Graph correlation grouped {len(ordered)} observation(s) from {alert_total} alert(s)"
             f"{anchor} into one campaign, {_short_window(first_seen, last_seen)}.",
             "",

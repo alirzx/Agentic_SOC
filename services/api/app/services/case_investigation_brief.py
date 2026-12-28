@@ -134,6 +134,20 @@ class BriefInputs:
     has_external_ref: bool = False
 
 
+def _analyst_evidence_text(alert: BriefAlertRow) -> str:
+    """Prefer the triage finding over a provisional risk-score line."""
+    fallback = ""
+    for blob in (alert.explanation_meaning, alert.ai_summary, alert.narrative):
+        text = (blob or "").strip()
+        if not text:
+            continue
+        if text.lower().startswith("unified risk"):
+            fallback = fallback or text
+            continue
+        return text
+    return fallback
+
+
 def derive_case_outcome(
     *,
     dispositions: list[str],
@@ -169,6 +183,13 @@ def derive_case_outcome(
     escalate = counts.get("escalate", 0)
     needs = counts.get("needs_review", 0)
 
+    if not any((d or "").strip() for d in dispositions):
+        if weak_correlation:
+            return (
+                "needs_review",
+                "No linked alert dispositions remain — membership or correlation evidence needs review.",
+            )
+        return "unknown", "No linked alerts or dispositions yet."
     if "false_positive" in tag_set and tp == 0 and escalate == 0:
         return "false_positive", "Case tagged false_positive and no true-positive alerts remain."
     if weak_correlation and (tp > 0 or escalate > 0):
@@ -178,7 +199,7 @@ def derive_case_outcome(
             f"(tp={tp}, escalate={escalate}) — re-score with /correlation-audit before "
             "treating as a single incident.",
         )
-    if tp > 0 or escalate > 0 or "reportable" in tag_set:
+    if tp > 0 or escalate > 0:
         return (
             "incident",
             f"Linked alerts include true_positive/escalate (tp={tp}, escalate={escalate}).",
@@ -275,6 +296,8 @@ def build_brief_from_rows(inputs: BriefInputs, *, now: datetime | None = None) -
     for note in inputs.investigation_notes[:4]:
         text = note.strip()
         if text:
+            if text.startswith(("Correlated by the graph", "Extended by the graph")):
+                text = text.splitlines()[0]
             actions.append(ActionItem(kind="investigate", label="Finding / report note", detail=text[:240]))
     linked_titles = {str(a.title or "").strip().lower() for a in inputs.alerts if a.title}
     for title in inputs.task_titles[:8]:
@@ -336,27 +359,30 @@ def build_brief_from_rows(inputs: BriefInputs, *, now: datetime | None = None) -
         actions.append(ActionItem(kind="itsm", label="Pushed to ITSM / Jira", detail="External ticket reference exists."))
 
     evidence: list[EvidenceHighlight] = []
+    seen_evidence: set[tuple[str, str]] = set()
     for item in case.evidence_chain or []:
         if isinstance(item, dict):
             kind = str(item.get("kind") or item.get("type") or "evidence")
             body = str(item.get("summary") or item.get("description") or item.get("text") or item.get("title") or "")
             if body.strip():
-                evidence.append(EvidenceHighlight(kind=kind, text=body.strip()[:280], source="evidence_chain"))
+                highlight = EvidenceHighlight(kind=kind, text=body.strip()[:280], source="evidence_chain")
+                key = (highlight.source or "", highlight.text[:80])
+                if key not in seen_evidence:
+                    seen_evidence.add(key)
+                    evidence.append(highlight)
     for alert in inputs.alerts:
-        blob = (
-            alert.explanation_meaning
-            or alert.ai_summary
-            or alert.narrative
-            or ""
-        ).strip()
+        blob = _analyst_evidence_text(alert)
         if blob:
-            evidence.append(
-                EvidenceHighlight(
-                    kind="alert_explanation" if alert.explanation_meaning else "alert_report",
-                    text=blob[:280],
-                    source=alert.title[:80],
-                )
+            highlight = EvidenceHighlight(
+                kind="alert_explanation" if alert.explanation_meaning else "alert_report",
+                text=blob[:280],
+                source=alert.title[:80],
             )
+            key = (highlight.source or "", highlight.text[:80])
+            if key in seen_evidence:
+                continue
+            seen_evidence.add(key)
+            evidence.append(highlight)
     evidence = evidence[:12]
 
     mitre: list[str] = []
@@ -380,15 +406,7 @@ def build_brief_from_rows(inputs: BriefInputs, *, now: datetime | None = None) -
             severity=a.severity,
             disposition=a.disposition,
             funnel_stage=a.funnel_stage,
-            summary=(
-                (
-                    a.explanation_meaning
-                    or a.ai_summary
-                    or a.narrative
-                    or ""
-                )[:220]
-                or None
-            ),
+            summary=(_analyst_evidence_text(a)[:220] or None),
             confidence=a.confidence,
             explanation_markdown=a.explanation_markdown,
             suggested_next_steps=list(a.suggested_next_steps or [])[:12],
@@ -468,6 +486,39 @@ def _as_str_list(value: Any) -> list[str]:
     return out
 
 
+def _case_assessment(brief: CaseInvestigationBrief) -> str:
+    """One analyst paragraph: what fired, where, and how sure we are."""
+    if not brief.alerts:
+        return (
+            f"{brief.title}. No linked alerts remain on this case, so the "
+            "report cannot confirm scope until membership is restored."
+        )
+    titles = []
+    seen: set[str] = set()
+    hosts: list[str] = []
+    for alert in brief.alerts:
+        title = (alert.title or "").strip()
+        if title and title.lower() not in seen:
+            seen.add(title.lower())
+            titles.append(title)
+    for entity in brief.entity_rollup:
+        value = (entity.display_value or "").strip()
+        kind = (entity.entity_type or "").strip().lower()
+        if kind in {"host", "ip", "user", "domain"} and value and " " not in value:
+            if value not in hosts:
+                hosts.append(value)
+        if len(hosts) >= 4:
+            break
+    rule = titles[0] if titles else brief.title
+    where = f" on {', '.join(hosts)}" if hosts else ""
+    extra = f" and {len(titles) - 1} related detection(s)" if len(titles) > 1 else ""
+    counted = sum(brief.disposition_counts.values()) if brief.disposition_counts else len(brief.alerts)
+    return (
+        f"{rule}{extra}{where}. {brief.outcome_label}: {brief.outcome_rationale} "
+        f"{counted} dispositioned alert(s) are summarized in this report."
+    )
+
+
 def render_case_report_markdown(brief: CaseInvestigationBrief) -> str:
     """Deterministic analyst-facing incident report (Markdown).
 
@@ -507,6 +558,9 @@ def render_case_report_markdown(brief: CaseInvestigationBrief) -> str:
         flags.append("Jira pushed")
     if flags:
         lines.extend([f"**ITSM:** {', '.join(flags)}", ""])
+    assessment = _case_assessment(brief)
+    if assessment:
+        lines.extend(["## Assessment", "", assessment, ""])
     lines.extend(["## What we did", ""])
     if brief.what_we_did:
         for action in brief.what_we_did:

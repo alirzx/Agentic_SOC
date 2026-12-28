@@ -83,6 +83,44 @@ def test_title_uses_at_most_three_entities_and_filters_ambient_users():
     assert "administrator" not in title
 
 
+def test_title_drops_username_dictionaries_and_leads_with_the_rule():
+    dump = (
+        "0 1 a acer admin admin1 adminadmin administrator administrator1 "
+        "adminit asus backend backup"
+    )
+    title = build_case_title(
+        "credential-access",
+        ["ip:185.123.194.29", "host:eccairs", f"user:{dump}"],
+        ["ESCU - Windows Multiple Users Remotely Failed To Authenticate From Host - Rule"],
+    )
+    assert "adminadmin" not in title
+    assert "eccairs" in title
+    assert "185.123.194.29" in title
+    assert "Failed To Authenticate" in title
+    assert len(title) < 180
+
+
+def test_title_collapses_host_aliases_and_shortens_hashes():
+    title = build_case_title(
+        "execution",
+        [
+            "host:cao01vw067",
+            "host:cao01vw067.cao.ir",
+            "hash:119235b47881be0de766875123cfa6dc8bf07366a73ee03467e0e88ce294917e",
+        ],
+        ["Soorin-Endpoint-Malicious File Detect"],
+    )
+    assert title.count("cao01vw067") == 1
+    assert "119235b47881be0de766875123cfa6dc8bf07366a73ee03467e0e88ce294917e" not in title
+    assert "Malicious File Detect" in title
+
+
+def test_unclassified_failed_auth_rule_becomes_credential_access():
+    obs = observation(role="general:intrusion")
+    obs.rule_names = ["ESCU - Windows Multiple Users Remotely Failed To Authenticate From Host - Rule"]
+    assert derive_case_theme([obs], None) == "credential-access"
+
+
 def reason(*, canonical, claimed, min_alerts=2, time_quality="first_event"):
     return case_skip_reason(
         canonical=canonical,

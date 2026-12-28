@@ -85,6 +85,22 @@ describe('summariseCaseDescription', () => {
     expect(summariseCaseDescription('   ').headline).toBe('');
   });
 
+  it('uses the SOC lead sentence when the engine wrote one', () => {
+    const summary = summariseCaseDescription(
+      [
+        'Windows Multiple Users Remotely Failed To Authenticate From Host on eccairs, 185.123.194.29.',
+        '',
+        CURRENT,
+      ].join('\n'),
+    );
+
+    expect(summary.headline).toBe(
+      'Windows Multiple Users Remotely Failed To Authenticate From Host on eccairs, 185.123.194.29.',
+    );
+    expect(summary.facts).toEqual(['2026-11-12 14:48 → 14:52']);
+    expect(summary.isEngine).toBe(true);
+  });
+
   it('clips a single run-on line instead of dumping it into the header', () => {
     const summary = summariseCaseDescription(`Graph correlation ${'x'.repeat(2000)}`);
     expect(summary.headline.length).toBeLessThanOrEqual(301);

@@ -412,9 +412,9 @@ export function CasesView() {
   const [searchQuery, setSearchQuery] = useState('');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const [sortField, setSortField] = useState<'created_at' | 'updated_at'>('updated_at');
+  const [sortField, setSortField] = useState<'created_at' | 'updated_at'>('created_at');
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('desc');
-  const [dateField, setDateField] = useState<CaseDateField>('updated_at');
+  const [dateField, setDateField] = useState<CaseDateField>('created_at');
   const [datePreset, setDatePreset] = useState<CaseDatePreset>('all');
   const [dateFrom, setDateFrom] = useState<string | null>(null);
   const [dateTo, setDateTo] = useState<string | null>(null);
@@ -1048,7 +1048,7 @@ export function CasesView() {
           setSeverityFilter(applied.severity ?? 'all');
           setCreationFilter(applied.creationMethod ?? 'all');
           setSearch(applied.search ?? '');
-          setDateField(applied.dateField ?? 'updated_at');
+          setDateField(applied.dateField ?? 'created_at');
           setDatePreset(applied.datePreset ?? 'all');
           setDateFrom(applied.dateFrom ?? null);
           setDateTo(applied.dateTo ?? null);
@@ -1120,8 +1120,8 @@ export function CasesView() {
           aria-label="Filter cases by date field"
           className="bg-dark-60 border border-[#374151] rounded-lg text-sm text-gray-400 px-3 py-2 focus:outline-none focus:border-brand-500/50"
         >
-          <option value="updated_at">Updated at</option>
           <option value="created_at">Created at</option>
+          <option value="updated_at">Updated at</option>
         </select>
 
         <select
@@ -1208,7 +1208,9 @@ export function CasesView() {
                   setSeverityFilter('all');
                   setCreationFilter('all');
                   setSearch('');
-                  setDateField('updated_at');
+                  setDateField('created_at');
+                  setSortField('created_at');
+                  setSortDirection('desc');
                   setDatePreset('all');
                   setDateFrom(null);
                   setDateTo(null);
@@ -1242,7 +1244,9 @@ export function CasesView() {
                     <button
                       type="button"
                       onClick={() => toggleSort('created_at')}
-                      className="inline-flex cursor-pointer items-center gap-1 hover:text-gray-300"
+                      className={`inline-flex cursor-pointer items-center gap-1 ${
+                        sortField === 'created_at' ? 'text-brand-300 hover:text-brand-200' : 'hover:text-gray-300'
+                      }`}
                     >
                       Created
                       {sortField === 'created_at' && (sortDirection === 'desc' ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
@@ -1252,7 +1256,9 @@ export function CasesView() {
                     <button
                       type="button"
                       onClick={() => toggleSort('updated_at')}
-                      className="inline-flex cursor-pointer items-center gap-1 text-brand-300 hover:text-brand-200"
+                      className={`inline-flex cursor-pointer items-center gap-1 ${
+                        sortField === 'updated_at' ? 'text-brand-300 hover:text-brand-200' : 'hover:text-gray-300'
+                      }`}
                     >
                       Updated
                       {sortField === 'updated_at' && (sortDirection === 'desc' ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}

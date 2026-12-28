@@ -1810,6 +1810,37 @@ async def get_candidate_detail(
     )
 
 
+def _engine_generated_title(title: str | None) -> bool:
+    text_value = str(title or "").strip()
+    return text_value.startswith(
+        (
+            "Correlated security activity",
+            "Correlated campaign ",
+            "Suspected ",
+        )
+    ) or " involving " in text_value
+
+
+def _refreshed_engine_title(existing: Any, incoming: str | None) -> str | None:
+    """Replace an untouched engine title; leave an analyst rename alone."""
+    candidate = str(incoming or "").strip()
+    if not candidate:
+        return None
+    if str(getattr(existing, "creation_method", "") or "") not in {
+        "graph_correlation",
+        "",
+    }:
+        return None
+    current = str(getattr(existing, "title", "") or "").strip()
+    tags = existing.tags if isinstance(getattr(existing, "tags", None), dict) else {}
+    stored = str(tags.get("engine_title") or "").strip()
+    if current and stored and current != stored and not _engine_generated_title(current):
+        return None
+    if current and not stored and not _engine_generated_title(current):
+        return None
+    return candidate[:500]
+
+
 def refresh_case_projection_description(
     description: str | None,
     *,
@@ -2450,7 +2481,7 @@ async def list_cases(
     date_to: datetime | None = Query(None),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
-    sort_field: str = Query("updated_at", alias="sort_field", pattern="^(created_at|updated_at)$"),
+    sort_field: str = Query("created_at", alias="sort_field", pattern="^(created_at|updated_at)$"),
     sort_direction: str = Query("desc", alias="sort_direction", pattern="^(asc|desc)$"),
 ) -> CaseListResponse:
     # Tenant scoping is non-optional. The aisoc_cases table has carried a
@@ -2465,7 +2496,7 @@ async def list_cases(
     if not isinstance(entity_value, str):
         entity_value = None
     if not isinstance(sort_field, str):
-        sort_field = "updated_at"
+        sort_field = "created_at"
     if not isinstance(sort_direction, str):
         sort_direction = "desc"
     if date_field not in (None, "created_at", "updated_at"):
@@ -3071,17 +3102,19 @@ async def create_case_from_correlation(
                 observation_count=observation_count,
                 alert_count=alert_count,
             )
+            existing_tags = existing.tags if isinstance(existing.tags, dict) else {}
+            refreshed_title = _refreshed_engine_title(existing, body.title)
             refreshed_tags = {
                 "observation_count": observation_count,
                 "correlation_score": max(
-                    int((existing.tags or {}).get("correlation_score") or 0)
-                    if isinstance(existing.tags, dict)
-                    else 0,
+                    int(existing_tags.get("correlation_score") or 0),
                     body.score,
                 ),
                 "normalizer_version": body.normalizer_version,
                 "entity_matches": [m.model_dump() for m in body.entity_matches][:50],
             }
+            if refreshed_title:
+                refreshed_tags["engine_title"] = refreshed_title
             row = (
                 await db.execute(
                     text(
@@ -3090,6 +3123,7 @@ async def create_case_from_correlation(
                            SET alert_ids = array(
                                  SELECT DISTINCT unnest(alert_ids || CAST(:new_ids AS UUID[]))
                                ),
+                               title = COALESCE(:title, title),
                                severity = :severity,
                                description = :description,
                                tags = COALESCE(tags, '{}'::jsonb) || CAST(:new_tags AS JSONB),
@@ -3107,6 +3141,7 @@ async def create_case_from_correlation(
                         id=existing.id,
                         tenant_id=user.tenant_id,
                         new_ids=eligible_ids,
+                        title=refreshed_title,
                         severity=severity,
                         description=refreshed_description,
                         new_tags=_json.dumps(refreshed_tags),
@@ -3132,6 +3167,7 @@ async def create_case_from_correlation(
                 "reportable": True,
             }
             title = body.title or f"Correlated campaign {body.campaign_key}"[:500]
+            tags["engine_title"] = title
             description = body.description or (
                 f"Created from externally correlated evidence.\n"
                 f"campaign_key: {body.campaign_key}\n"

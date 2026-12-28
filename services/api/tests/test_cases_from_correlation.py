@@ -342,8 +342,29 @@ def test_existing_correlation_case_extension_does_not_overwrite_title():
     update_end = source.index("RETURNING *", update_start)
     existing_case_update = source[update_start:update_end]
 
-    assert "title = :title" not in existing_case_update
+    assert "title = COALESCE(:title, title)" in existing_case_update
     assert "title = :description" not in existing_case_update
+    assert "_refreshed_engine_title" in source
+
+
+def test_engine_title_refresh_leaves_analyst_rename_alone():
+    from types import SimpleNamespace
+
+    from app.api.v1.endpoints.cases import _refreshed_engine_title
+
+    renamed = SimpleNamespace(
+        title="Confirmed spray against eccairs",
+        creation_method="graph_correlation",
+        tags={"engine_title": "Correlated security activity involving eccairs"},
+    )
+    untouched = SimpleNamespace(
+        title="Correlated security activity involving eccairs",
+        creation_method="graph_correlation",
+        tags={},
+    )
+    incoming = "Failed remote authentication on eccairs"
+    assert _refreshed_engine_title(renamed, incoming) is None
+    assert _refreshed_engine_title(untouched, incoming) == incoming
 
 
 def test_manual_attach_update_is_tenant_scoped():
