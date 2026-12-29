@@ -1,6 +1,7 @@
 export type AgentEvent = {
   type: 'agent.event';
   run_id: string;
+  generation?: number;
   kind: string;
   agent: string;
   summary?: string;
@@ -11,6 +12,7 @@ export type AgentEvent = {
 export type AgentEventInput = {
   tenant_id?: string;
   run_id: string;
+  generation?: number;
   kind: string;
   agent: string;
   summary?: string;
@@ -21,6 +23,9 @@ export function buildAgentEvent(input: AgentEventInput): AgentEvent {
   return {
     type: 'agent.event',
     run_id: input.run_id,
+    ...(typeof input.generation === 'number' && Number.isSafeInteger(input.generation) && input.generation >= 0
+      ? { generation: input.generation }
+      : {}),
     kind: input.kind,
     agent: input.agent,
     summary: input.summary,

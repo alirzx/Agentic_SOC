@@ -258,8 +258,14 @@ class CostTracker:
         usage_reported: bool = True,
         priced_usage: bool = True,
         unsplit_tokens: int = 0,
+        call_id: uuid.UUID | None = None,
     ) -> CallRecord:
+        if call_id:
+            for previous in self._records:
+                if previous.call_id == call_id:
+                    return previous
         rec = CallRecord(
+            call_id=call_id or uuid.uuid4(),
             model=model,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
@@ -273,6 +279,7 @@ class CostTracker:
         self._records.append(rec)
         logger.info(
             "cost_telemetry.call",
+            call_id=str(rec.call_id), profile=step,
             run_id=self.run_id,
             tenant_id=self.tenant_id,
             model=model,
@@ -311,6 +318,8 @@ class CostTracker:
             "run_id": self.run_id,
             "tenant_id": self.tenant_id,
             "total_cost_usd": self.total_cost_usd,
+            "cost_basis": "estimated_standard_or_fallback_rates",
+            "billed_cost_usd": None,
             "total_tokens": self.total_tokens,
             "total_latency_ms": self.total_latency_ms,
             "prompt_tokens": sum(r.prompt_tokens for r in self._records),
@@ -356,11 +365,11 @@ def _extract_token_usage(response: Any) -> tuple[int, int, bool, bool]:
         completion = usage.get("output_tokens", usage.get("completion_tokens"))
         total = usage.get("total_tokens")
         if all(type(value) is int and value >= 0 for value in (prompt, completion)):
-            if total is None or total == prompt + completion:
+            if total is None or (type(total) is int and total == prompt + completion):
                 return prompt, completion, True, True
         # Length is still useful when the provider does not split input/output.
         # Keep rollup out of charge estimation because the two rates differ.
-        if type(total) is int and total >= 0:
+        if prompt is None and completion is None and type(total) is int and total >= 0:
             return total, 0, True, False
     return 0, 0, False, False
 
@@ -372,6 +381,7 @@ def record_llm_call(
     latency_ms: float,
     step: str | None = None,
     tool: str | None = None,
+    call_id: uuid.UUID | None = None,
 ) -> CallRecord | None:
     """Record an LLM call against the currently active CostTracker, if any.
 
@@ -385,6 +395,7 @@ def record_llm_call(
         return None
     prompt_tokens, completion_tokens, reported, priced = _extract_token_usage(response)
     record = tracker.record(
+        call_id=call_id,
         model=model,
         prompt_tokens=prompt_tokens if priced else 0,
         completion_tokens=completion_tokens,

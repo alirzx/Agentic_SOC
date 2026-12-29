@@ -169,6 +169,7 @@ SCHEMAS = {
     "get_timeline": Timeline,
     "get_neighbors": Neighbors,
 }
+_search_deadline = ContextVar("tkg_search_deadline", default=None)
 active = ContextVar("tkg_recon_session", default=None)
 grant = ContextVar("tkg_verified_alert_scope", default=None)
 case_grant = ContextVar("tkg_verified_case_scope", default=None)
@@ -285,6 +286,12 @@ class Session:
         if self.requests >= self.limits.max_transport_requests:
             raise ReadError("transport_budget")
         await self.require_enabled(b)
+        if path == "search" and (end := _search_deadline.get()) is not None:
+            # Leave 10% for transport and validation. Only SOC supplies this hint.
+            remaining = int((end - time.monotonic()) * 900)
+            if remaining <= 0:
+                raise TimeoutError
+            body = {**body, "budget_ms": remaining}
         self.requests += 1
         async with self.http.stream(
             "POST", f"{b.origin()}/api/v1/kbs/{b.kb_id}/{path}", json=body, headers={"Authorization": "Bearer " + b.credential("reader")}
@@ -482,6 +489,8 @@ class Session:
         ):
             return [{"tool": "tkg." + name, "status": "unauthorized_seed"}]
         deadline = time.monotonic() + self.limits.tool_deadline(name)
+        if self.exploration_deadline is not None:
+            deadline = min(deadline, self.exploration_deadline)
         results = []
         seed_id = args.get("seed_id", "seed-1")
         candidate_id = args.get("candidate_id") if name == "resolve_entity" else None
@@ -528,7 +537,11 @@ class Session:
                     raise ReadError("visited_or_depth_limit")
                 self.seen.add(key)
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
-                    doc = await self.lookup(b, name, args)
+                    token = _search_deadline.set(deadline if name == "search_history" else None)
+                    try:
+                        doc = await self.lookup(b, name, args)
+                    finally:
+                        _search_deadline.reset(token)
                 discovered = {}
                 if name == "search_history" and args.get("as_of") is None:
                     for result in doc["results"]:
@@ -569,7 +582,13 @@ class Session:
                     self.seen.discard(key)
             except BindingError:
                 item["status"] = "binding_credential_unavailable"
-            except (TimeoutError, httpx.TransportError):
+            except (TimeoutError, httpx.TransportError) as exc:
+                item["failure_category"] = (
+                    "deadline" if isinstance(exc, TimeoutError) else
+                    "pool_timeout" if isinstance(exc, httpx.PoolTimeout) else
+                    "connect_timeout" if isinstance(exc, httpx.ConnectTimeout) else
+                    "transport_timeout" if isinstance(exc, httpx.TimeoutException) else "transport_error"
+                )
                 item["status"] = "unavailable"
                 if key not in self.memory.retryable_queries:
                     self.memory.retryable_queries.add(key)
@@ -583,7 +602,7 @@ class Session:
                 investigation_id=self.investigation_id,
                 binding_id=str(b.id),
                 tool=name,
-                status=item["status"],
+                status=item["status"], failure_category=item.get("failure_category"),
                 elapsed_ms=item["duration_ms"],
             )
             results.append(item)

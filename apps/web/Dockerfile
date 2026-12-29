@@ -6,7 +6,7 @@ FROM node:20-alpine AS base
 ARG NPM_CONFIG_REGISTRY=https://package-mirror.liara.ir/repository/npm/
 ENV NPM_CONFIG_REGISTRY=${NPM_CONFIG_REGISTRY}
 RUN apk add --no-cache libc6-compat
-RUN npm install -g pnpm@8
+RUN npm install -g pnpm@8.15.1
 
 # ─── Builder ──────────────────────────────────────────────────────────────────
 # Single-stage install + build keeps pnpm's symlinked workspace layout
@@ -16,7 +16,7 @@ FROM base AS builder
 WORKDIR /app
 
 COPY package.json pnpm-workspace.yaml ./
-COPY pnpm-lock.yaml* ./
+COPY pnpm-lock.yaml ./
 COPY turbo.json ./
 COPY tsconfig.base.json ./
 COPY packages ./packages
@@ -84,7 +84,7 @@ ENV NEXT_PUBLIC_DEMO_AUTOLOGIN_PASSWORD=${NEXT_PUBLIC_DEMO_AUTOLOGIN_PASSWORD}
 # Use pnpm's default symlinked node_modules — same layout as local dev,
 # so tsup/tsc bin shims resolve correctly inside each workspace package.
 RUN pnpm config set registry "${NPM_CONFIG_REGISTRY}" \
- && pnpm install --no-frozen-lockfile
+ && pnpm install --frozen-lockfile
 
 # Build workspace packages then the Next.js app. @aisoc/report-card must be
 # built here too — the /tools/coverage page imports it, and without its dist the

@@ -115,6 +115,7 @@ class ToolOutcome(BaseModel):
     status: Short
     seed_id: Short | None = None
     duration_ms: int | None = None
+    failure_category: Short | None = None
     fact_count: int
     truncated: bool
 
@@ -136,6 +137,7 @@ class History(BaseModel):
     llm_calls: int | None = None
     provider_calls: int | None = None
     planner_attempts: int | None = None
+    planner_failure: Short | None = None
     preflight_tool_calls: int | None = None
     assessment_status: Short | None = None
     admitted_tokens: int | None = None

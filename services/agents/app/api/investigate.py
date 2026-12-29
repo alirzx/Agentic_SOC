@@ -139,6 +139,9 @@ async def _emit_event(run_id: str, tenant_id: str, event: dict[str, Any]) -> Non
         "summary": event.get("summary", ""),
         "data": event.get("data"),
     }
+    generation = event.get("generation")
+    if type(generation) is int and 0 <= generation <= 2**53 - 1:
+        payload["generation"] = generation
     try:
         async with httpx.AsyncClient(timeout=investigation_settings().realtime_timeout_seconds) as client:
             response = await client.post(url, json=payload, headers=headers)

@@ -16,9 +16,7 @@ Telemetry source resolution — in priority order:
   each line as a discrete event. This is what the substrate eval uses and
   is what the public benchmark scoreboard scores against.
 * ``ingest`` is a placeholder for the live event warehouse path; it
-  returns an empty stream until the federated-search layer (Wave 3 —
-  w3-fed) lands. This keeps the scheduler safe to leave running in
-  production: it records an empty run rather than crashing.
+  returns no telemetry. Skip scheduling and publication until a supported source is available.
 
 The scheduler is feature-flagged via ``AISOC_FEATURE_HUNT_AS_CODE``. The
 caller (``app/main.py``) wires it into the FastAPI lifespan so it starts
@@ -85,9 +83,18 @@ class HuntScheduler:
         try:
             count = self._corpus.reload()
             logger.info("hunt.scheduler.corpus_loaded", count=count)
+            if not count:
+                logger.warning("hunt.scheduler.disabled", reason="empty_corpus")
+                return
             await sync_catalog(self._corpus.list(), tenant_ref=self._tenant_ref)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("hunt.scheduler.corpus_load_failed", error=str(exc))
+            logger.warning("hunt.scheduler.corpus_load_failed", error_type=type(exc).__name__)
+            if not self._corpus.list():
+                return
+
+        if not _telemetry_available():
+            logger.warning("hunt.scheduler.disabled", reason="telemetry_unavailable")
+            return
 
         self._scheduler.add_job(
             func=self._tick,
@@ -116,6 +123,8 @@ class HuntScheduler:
         now = time.time()
         events = _load_telemetry()  # one shared snapshot per tick
 
+        if not events:
+            return
         for hunt in self._corpus.list():
             if not hunt.schedule.enabled:
                 continue
@@ -155,7 +164,10 @@ class HuntScheduler:
         hunt = self._corpus.get(hunt_id)
         if hunt is None:
             return {"ok": False, "error": f"hunt {hunt_id} not found"}
-        result = self._engine.run(hunt, _load_telemetry())
+        events = _load_telemetry()
+        if not events:
+            return {"ok": False, "error": "telemetry_unavailable"}
+        result = self._engine.run(hunt, events)
         await record_run(
             hunt,
             result,
@@ -177,23 +189,19 @@ class HuntScheduler:
 # ---------------------------------------------------------------------------
 
 
-def _load_telemetry() -> list[dict[str, Any]]:
-    """Resolve and load events according to ``HUNT_TELEMETRY_PROVIDER``.
+def _telemetry_available() -> bool:
+    from app.privacy.context import production_environment
 
-    Defaults to ``synthetic`` so the scheduler is useful out of the box —
-    that's also what the public benchmark scoreboard scores hunts against.
-    """
-    provider = os.environ.get("HUNT_TELEMETRY_PROVIDER", "synthetic").strip().lower()
-    if provider == "synthetic":
-        return _load_synthetic_events()
-    if provider == "ingest":
-        # Live event-warehouse path is wired up by the federated search work
-        # in Wave 3 (w3-fed). Until then the scheduler records empty runs
-        # rather than crashing — that's deliberate, it lets ops watch the
-        # job heartbeat without faking findings.
-        return []
-    logger.warning("hunt.telemetry.unknown_provider", provider=provider)
-    return []
+    return (
+        not production_environment()
+        and os.environ.get("HUNT_TELEMETRY_PROVIDER", "synthetic").strip().lower() == "synthetic"
+        and _resolve_synthetic_path() is not None
+    )
+
+
+def _load_telemetry() -> list[dict[str, Any]]:
+    """Only non-production fixtures are implemented today."""
+    return _load_synthetic_events() if _telemetry_available() else []
 
 
 _SYNTHETIC_PATH_OVERRIDE = "HUNT_SYNTHETIC_TELEMETRY_PATH"

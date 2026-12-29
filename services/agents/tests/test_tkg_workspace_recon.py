@@ -661,3 +661,63 @@ def test_conflicting_or_stale_link_cannot_support_a_claim(flag):
     assert "citation_ref" not in recon.prompt_evidence([row])[0]["facts"][0]
     del data["facts"][0][flag]
     assert recon.prompt_evidence([row])[0]["facts"][0]["citation_ref"] == f"{uid(23)}/{fact}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("payload", "failure"), [
+    ("{", "malformed_json"),
+    ("{}", "invalid_reasoning_schema"),
+    ('{"action":"other"}', "invalid_action"),
+    ('{"action":"conclude","arguments":{}}', "unexpected_arguments"),
+    ('{"action":"call_tool","tool":"unknown"}', "unknown_tool"),
+    ('{"action":"call_tool","tool":"search_history","arguments":{"q":"a","kb":"b"}}', "unexpected_arguments"),
+    ('{"action":"call_tool","tool":"get_neighbors","arguments":{}}', "invalid_tool_arguments"),
+    ('{"action":"call_tool","tool":"resolve_entity","arguments":{"seed_id":"seed-9"}}', "unauthorized_request"),
+    (None, "planner_output_truncated"),
+    ('{"action":"conclude"}', None),
+])
+async def test_single_planner_finalizes(binding, payload, failure):
+    limits = Limits(loop_enabled=True, preflight_enabled=False, max_iterations=1, max_llm_calls=2,
+                    planner_repair_attempts=0, max_model_tokens=40000, max_planner_output_tokens=640,
+                    max_assessment_output_tokens=1280, history_context_tokens=3000)
+    session = Session(Live(), None, binding.tenant_id, uid(6), binding.connector_id, [binding], limits)
+    state = InvestigatorState(tenant_id=str(binding.tenant_id), case_id="synthetic")
+    calls = []
+
+    async def plan(*_):
+        calls.append("planner")
+        if payload is None:
+            raise recon.PlannerTruncated()
+        return payload
+
+    async def assess(*_):
+        calls.append("assessment")
+        return {"summary": "limited evidence"}
+
+    await recon.reason(state, session, build_tool_registry(), assess, planner=plan)
+    assert calls == ["planner", "assessment"]
+    assert session.requests == 0
+    assert state.recon.history["planner_failure"] == failure
+    assert state.recon.history["historical_status"] != "complete"
+    assert state.recon.history["llm_calls"] == 2
+
+
+@pytest.mark.asyncio
+async def test_search_propagates_remaining_time(binding):
+    def delayed(request):
+        body = json.loads(request.content)
+        assert 0 < body["budget_ms"] <= 18000 and "as_of" not in body
+        raise httpx.ReadTimeout("private")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(delayed)) as client:
+        session = Session(Live(), client, binding.tenant_id, uid(6), binding.connector_id, [binding],
+                          Limits(search_timeout_seconds=20))
+        row, = await session.execute("search_history", {"q": "fixture", "top_k": 1})
+    assert row["failure_category"] == "transport_timeout"
+    assert row["status"] == "unavailable" and not session.candidates
+
+
+@pytest.mark.parametrize("metadata", [{"dense_fallback_reason": "embedding_timeout"}, {"reranker_status": "fallback"}])
+def test_degraded_search_is_not_a_complete_negative(metadata):
+    observations = [{"tool": "tkg.search_history", "status": "empty", "data": {"retrieval": metadata}}]
+    assert recon.history_status({"pending_seeds": 0}, observations, "conclude") == "partial"
