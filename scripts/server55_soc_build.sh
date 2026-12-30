@@ -157,13 +157,24 @@ else:
       dest="/run/secrets/tkg/"+role
       assert not mounts[dest].get("read_only")
       assert any(v["target"]==dest and v["source"]==mounts[dest]["source"] and v["read_only"] for v in services[consumer]["volumes"])
-    if enabled(env,"AISOC_TKG_PROVISION_ENABLED"):
-      assert env["AISOC_TKG_ORIGIN_SERVER55"].startswith("https://")
+    mode=env["AISOC_TKG_PROVISION_AUTH_MODE"]
+    assert mode in ("static","login")
+    if mode=="login" or env.get("AISOC_TKG_PROVISION_USER_ID"):
+      assert uuid.UUID(env["AISOC_TKG_PROVISION_USER_ID"]).int
+    if enabled(env,"AISOC_TKG_PROVISION_ENABLED") or env.get("AISOC_TKG_PROVISION_ORIGIN"):
+      url=urlsplit(env.get("AISOC_TKG_PROVISION_ORIGIN") or env["AISOC_TKG_ORIGIN_SERVER55"])
+      assert url.scheme=="https" and url.hostname and url.username is None and not url.path.strip("/") and not url.query and not url.fragment
+      assert url.port is None or url.port>0
+    roots=[admin]+[Path(mounts["/run/secrets/tkg/"+r]["source"]).resolve() for r in ("reader","ingest","diagnostics")]
+    assert all(not a.is_relative_to(b) for i,a in enumerate(roots) for j,b in enumerate(roots) if i!=j)
     for name,svc in services.items():
       if name!="tkg-provision":
-        assert not any(admin.is_relative_to(Path(v["source"]).resolve()) for v in svc.get("volumes",[]) if v.get("type")=="bind")
+        assert not any(admin.is_relative_to(Path(v["source"]).resolve()) or Path(v["source"]).resolve().is_relative_to(admin) for v in svc.get("volumes",[]) if v.get("type")=="bind")
     if sys.argv[2]=="runtime":
-      assert admin.is_file() and not admin.stat().st_mode & 0o007
+      if mode=="login":
+        assert admin.is_dir() and not admin.stat().st_mode & 0o027
+        admin=admin/"login.json"
+      assert not admin.is_symlink() and admin.is_file() and not admin.stat().st_mode & 0o027
       assert Path(mounts["/run/ca/tkg.pem"]["source"]).is_file()
       assert len({Path(mounts["/run/secrets/tkg/"+r]["source"]).resolve() for r in ("reader","ingest","diagnostics")})==3
   api_db=urlsplit(services["api"]["environment"].get("DATABASE_URL","")).username

@@ -23,12 +23,15 @@ services:
       AISOC_TKG_PROVISION_ENABLED: ${AISOC_TKG_PROVISION_ENABLED:-false}
       AISOC_TKG_PROVISION_DATABASE_URL: ${AISOC_TKG_PROVISION_DATABASE_URL:?dedicated role required}
       AISOC_TKG_PROVISION_WORKSPACE_ID: ${AISOC_TKG_PROVISION_WORKSPACE_ID:?TKG deployment workspace UUID required}
+      AISOC_TKG_PROVISION_AUTH_MODE: ${AISOC_TKG_PROVISION_AUTH_MODE:-static}
+      AISOC_TKG_PROVISION_USER_ID: ${AISOC_TKG_PROVISION_USER_ID:-}
+      AISOC_TKG_PROVISION_ORIGIN: ${AISOC_TKG_PROVISION_ORIGIN:-}
       AISOC_TKG_PROVISION_KEY_FILE: /run/secrets/tkg-admin
       AISOC_TKG_ORIGIN_SERVER55: ${AISOC_TKG_ORIGIN_SERVER55:-http://soorin-tkg:1516}
       AISOC_TKG_CA_FILE: /run/ca/tkg.pem
     volumes:
       - type: bind
-        source: ${AISOC_TKG_PROVISION_KEY_HOST:?private provisioning token file required}
+        source: ${AISOC_TKG_PROVISION_KEY_HOST:?private JWT file or login directory required}
         target: /run/secrets/tkg-admin
         read_only: true
         bind: {create_host_path: false}
