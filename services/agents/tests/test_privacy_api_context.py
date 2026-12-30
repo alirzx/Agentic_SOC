@@ -274,3 +274,42 @@ async def test_explain_uses_resolved_tenant_for_config_and_stream(privacy_api, m
     body = b"".join([chunk async for chunk in response.body_iterator])
     assert body == b'{"kind":"done"}\n'
     assert captured == {"resolver_tenant": TENANT, "privacy_tenant": TENANT}
+
+
+async def test_copilot_concurrent_stream_and_cancel(privacy_api, monkeypatch):
+    import asyncio
+
+    copilot._CONVERSATIONS.clear()
+    request = _tenant_request(TENANT)
+    reply = AsyncMock(return_value="initial")
+    monkeypatch.setattr(copilot, "_get_openai_reply", reply)
+    created = await copilot.chat(copilot.CopilotChatRequest(message="first"), request)
+    req = copilot.CopilotChatRequest(message="next", conversationId=created.conversationId)
+    started = asyncio.Event()
+
+    async def wait(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    reply.side_effect = wait
+    task = asyncio.create_task(copilot.chat(req, request))
+    await asyncio.wait_for(started.wait(), 2)
+    try:
+        with pytest.raises(HTTPException) as busy:
+            await copilot.chat_stream(req, request)
+        assert busy.value.status_code == 409
+        with pytest.raises(HTTPException) as missing:
+            await copilot.chat(req, _tenant_request("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"))
+        assert missing.value.status_code == 404
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    reply.side_effect = None
+    reply.return_value = "done"
+    stream = await copilot.chat_stream(req, request)
+    detail = await copilot.get_conversation(created.conversationId, request)
+    assert detail["messages"][-1]["content"] == "done"
+    chunks = [json.loads(chunk) async for chunk in stream.body_iterator]
+    assert chunks[-1]["messageId"] == detail["messages"][-1]["id"]
+    assert not copilot._IN_FLIGHT

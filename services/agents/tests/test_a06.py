@@ -293,3 +293,20 @@ async def test_offline_http_benchmark(name, monkeypatch, privacy_enabled, capsys
     await asyncio.wait_for(bench.run(name, backend, 150000, db), 330 if backend == "hermes" else 15)
     assert db.execute("SELECT sum(actual) FROM calls").fetchone()[0] == (25 if name != "investigation" else 150)
     assert "synthetic-only" not in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_failed_report_missing_requested_language(monkeypatch):
+    from fastapi import HTTPException
+
+    run = dict(status="failed", report_md=" ", report_md_fa="متن", _tenant_owner="owner")
+    monkeypatch.setattr(investigate, "_load_run_or_404", AsyncMock(return_value=run))
+    monkeypatch.setattr(investigate, "require_run_owner", AsyncMock())
+    with pytest.raises(HTTPException) as missing:
+        await investigate.get_report_md("id", None)
+    assert missing.value.status_code == 404
+    assert "ناقص" in await investigate.get_report_md("id", None, "both")
+    run["report_md_fa"] = ""
+    with pytest.raises(HTTPException) as failed:
+        await investigate.get_report_md("id", None)
+    assert failed.value.status_code == 409

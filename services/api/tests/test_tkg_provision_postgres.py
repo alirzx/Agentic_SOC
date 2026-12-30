@@ -8,8 +8,8 @@ from uuid import UUID, uuid4
 import asyncpg
 import httpx
 import pytest
-
-from app.services.tkg.provision import Provisioner, tick
+from app.services.tkg.provision import Provisioner, check_role, tick
+from app.services.tkg.provision_auth import Failure
 
 SOCKET = os.getenv("SOC_TEST_EMPTY_PG_SOCKET")
 pytestmark = pytest.mark.skipif(not SOCKET, reason="requires disposable PostgreSQL Unix socket")
@@ -51,6 +51,12 @@ async def test_provision_restart_and_source_lifecycle(tmp_path, monkeypatch):
     await conn.execute("BEGIN; INSERT INTO tenants(id,name) VALUES(gen_random_uuid(),'rollback'); ROLLBACK")
     assert await conn.fetchval("SELECT count(*) FROM workspace_tkg_provisioning") == 1
     await conn.execute("INSERT INTO tenants(id,name) VALUES($1,'same')", b)
+    with pytest.raises(Failure, match="database_role"):
+        await check_role(conn)
+    role = "fixture_" + uuid4().hex
+    await conn.execute(f"CREATE ROLE {role} LOGIN IN ROLE aisoc_tkg_provisioner; SET ROLE {role}")
+    await check_role(conn)
+    await conn.execute("RESET ROLE")
     key = tmp_path / "admin"
     key.write_text("test-only")
     owners, sources, active = {}, {}, {}

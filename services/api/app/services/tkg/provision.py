@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 from uuid import UUID
 
@@ -16,6 +17,7 @@ import asyncpg
 import httpx
 
 from app.services.tkg.binding import BindingError, tls_context
+from app.services.tkg.provision_auth import Failure, category, configured_session, login_body
 from app.services.tkg.shutdown import sleep_or_stop, worker_shutdown
 
 log = logging.getLogger(__name__)
@@ -31,14 +33,21 @@ def read_secret(path: Path) -> str:
         raise BindingError("invalid_credential_path")
     with path.open(encoding="ascii") as handle:
         token = handle.read(4097).strip()
-    if not token or any(c.isspace() for c in token) or len(token) > 4096:
+    if not token or not token.isprintable() or any(c.isspace() for c in token) or len(token) > 4096:
         raise BindingError("invalid_credential")
     return token
 
 
 def publish(path: Path, token: str) -> None:
     """Atomic replacement on the secret volume, including persistence across restart."""
-    if not token or not token.isascii() or any(c.isspace() for c in token) or len(token) > 4096:
+    if (
+        not isinstance(token, str)
+        or not token
+        or not token.isprintable()
+        or not token.isascii()
+        or any(c.isspace() for c in token)
+        or len(token) > 4096
+    ):
         raise BindingError("invalid_credential")
     path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
     if path.parent.is_symlink() or path.is_symlink():
@@ -68,13 +77,34 @@ class Provisioner:
         self.workspace = workspace
         self.key_file = key_file
         self.secrets = secrets
+        self.session = configured_session(self)
+        self.login = os.getenv("AISOC_TKG_PROVISION_AUTH_MODE") == "login"
 
     async def request(self, method, path, body=None, token=None):
-        async with self.http.stream(
-            method, "/api/v1" + path, json=body, headers={"Authorization": "Bearer " + (token or read_secret(self.key_file))}
-        ) as response:
-            if response.status_code in {404, 409}:
-                raise Conflict("remote_ownership_or_missing_resource")
+        admin = token is None
+        if admin:
+            token = await self.session.acquire() if self.login else read_secret(self.key_file)
+            if not self.login and self.session.principal:
+                await self.session.verify(token)
+        try:
+            return await self.send(method, path, body, token)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if admin and status == 401 and token == self.session.token:
+                self.session.token = None
+                self.session.retry = time.monotonic() + 60
+                self.session.reason = "authentication_unavailable"
+            if status in {404, 409}:
+                raise Conflict("remote_ownership_or_missing_resource") from None
+            raise
+
+    async def send(self, method, path, body, token):
+        headers = {"Authorization": "Bearer " + token} if token else {}
+        request = self.http.build_request(method, "/api/v1" + path, json=body, headers=headers)
+        request.headers.pop("cookie", None)
+        response = await self.http.send(request, stream=True, follow_redirects=False)
+        self.http.cookies.clear()
+        try:
             response.raise_for_status()
             payload = bytearray()
             async for chunk in response.aiter_bytes():
@@ -82,6 +112,9 @@ class Provisioner:
                     raise ValueError("response_limit")
                 payload.extend(chunk)
             return json.loads(payload) if payload else None
+
+        finally:
+            await response.aclose()
 
     def secret(self, role, tenant, binding):
         return self.secrets / role / str(tenant) / str(binding)
@@ -96,8 +129,10 @@ class Provisioner:
 
         try:
             token = read_secret(path)
-        except (OSError, BindingError, UnicodeError):
+        except FileNotFoundError:
             token = None
+        except (BindingError, UnicodeError):
+            raise Failure("invalid_credential") from None
         if token:
             try:
                 await verify(token)
@@ -236,7 +271,9 @@ class Provisioner:
                 publish(self.secret("reader", tenant, binding["id"]), reader)
             await conn.execute(
                 "UPDATE workspace_tkg_bindings SET reconciled_active=$2,credential_generation=$3 WHERE id=$1",
-                binding["id"], binding["active"], generation,
+                binding["id"],
+                binding["active"],
+                generation,
             )
         pending = len(connectors) > 1 or await conn.fetchval(
             """SELECT EXISTS(SELECT FROM workspace_tkg_bindings b
@@ -342,7 +379,7 @@ async def tick(conn, provisioner):
         state, error = "conflict", "ownership_conflict"
     except (OSError, TimeoutError, httpx.HTTPError, ValueError, TypeError, KeyError, asyncpg.PostgresError) as exc:
         log.warning("tkg_provision_failed category=%s", type(exc).__name__)
-        state, error = ("failed" if row["attempts"] >= 7 else "retry_scheduled"), "dependency_unavailable"
+        state, error = ("failed" if row["attempts"] >= 7 else "retry_scheduled"), category(exc)
     delay = {"ready": 60, "pending": 2, "disabled": 3600, "failed": 3600}.get(state, min(3600, 2 ** min(row["attempts"] + 1, 11)))
     await conn.execute(
         """UPDATE workspace_tkg_provisioning
@@ -360,40 +397,80 @@ async def tick(conn, provisioner):
     return True
 
 
-async def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--apply", action="store_true")
-    args = parser.parse_args()
-    conn = await asyncpg.connect(
-        os.environ["AISOC_TKG_PROVISION_DATABASE_URL"].replace("postgresql+asyncpg://", "postgresql://"), timeout=10, command_timeout=20
-    )
-    try:
-        if not await conn.fetchval("""SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole)
+async def check_role(conn):
+    if not await conn.fetchval("""SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
             AND pg_has_role(current_user,'aisoc_tkg_provisioner','USAGE')
             AND NOT pg_has_role(current_user,'aisoc_app','MEMBER')
             AND NOT pg_has_role(current_user,(SELECT relowner FROM pg_class
                 WHERE oid='workspace_tkg_bindings'::regclass),'MEMBER')
             FROM pg_roles WHERE rolname=current_user"""):
-            raise RuntimeError("unsafe provisioning login")
-        if not args.apply:
-            rows = await conn.fetch("SELECT state,count(*) FROM workspace_tkg_provisioning GROUP BY state ORDER BY state")
-            print(json.dumps({row["state"]: row["count"] for row in rows}))
-            return
-        if os.getenv("AISOC_TKG_PROVISION_ENABLED") != "true":
-            return
-        origin = os.environ["AISOC_TKG_ORIGIN_SERVER55"].rstrip("/")
+        raise Failure("database_role")
+
+
+async def preflight(conn, worker):
+    rows = await conn.fetch("SELECT state,count(*) FROM workspace_tkg_provisioning GROUP BY state ORDER BY state")
+    print(json.dumps({"states": [dict(row) for row in rows]}))
+    if any(row["state"] == "conflict" for row in rows):
+        raise Failure("ownership_conflict")
+    for role in ("reader", "ingest", "diagnostics"):
+        path = worker.secrets / role
+        if path.is_symlink() or not path.is_dir() or path.stat().st_mode & 0o007 or not os.access(path, os.R_OK | os.W_OK | os.X_OK):
+            raise Failure("secret_access")
+    key = worker.key_file
+    if worker.login:
+        login_body(key)
+        key = key / "probe.jwt"
+    if not key.exists():
+        raise Failure("authentication_unavailable")
+    if not key.is_file() or key.stat().st_mode & 0o027:
+        raise Failure("secret_access")
+    await worker.session.verify(read_secret(key))
+    print(json.dumps({"preflight": "ok", "identity_pinned": bool(worker.session.principal)}))
+
+
+async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    if args.apply and os.getenv("AISOC_TKG_PROVISION_ENABLED") != "true":
+        return
+    try:
+        conn = await asyncpg.connect(
+            os.environ["AISOC_TKG_PROVISION_DATABASE_URL"].replace("postgresql+asyncpg://", "postgresql://"), timeout=10, command_timeout=20
+        )
+    except (OSError, asyncpg.PostgresError) as exc:
+        raise Failure("database_role" if category(exc) == "database_role" else "database_connectivity") from None
+    try:
+        await check_role(conn)
+        origin = (os.getenv("AISOC_TKG_PROVISION_ORIGIN") or os.environ["AISOC_TKG_ORIGIN_SERVER55"]).rstrip("/")
         from urllib.parse import urlsplit
 
         url = urlsplit(origin)
-        if url.username or url.password or url.path or url.query or url.fragment or not url.hostname or url.scheme != "https":
-            raise ValueError("invalid provisioning origin")
-        async with httpx.AsyncClient(base_url=origin, verify=tls_context(), timeout=10, trust_env=False) as http:
+        if (
+            url.username is not None
+            or url.password is not None
+            or url.path
+            or url.query
+            or url.fragment
+            or not url.hostname
+            or url.scheme != "https"
+        ):
+            raise Failure("invalid_configuration")
+        try:
+            tls = tls_context()
+        except OSError:
+            raise Failure("tls_failure") from None
+        async with httpx.AsyncClient(base_url=origin, verify=tls, timeout=10, trust_env=False) as http:
             provisioner = Provisioner(
                 http,
                 UUID(os.environ["AISOC_TKG_PROVISION_WORKSPACE_ID"]),
                 Path(os.environ["AISOC_TKG_PROVISION_KEY_FILE"]),
                 Path("/run/secrets/tkg"),
             )
+            if not args.apply:
+                async with asyncio.timeout(30), conn.transaction(readonly=True):
+                    await preflight(conn, provisioner)
+                return
             with worker_shutdown() as stop:
                 while not stop.is_set():
                     worked = await tick(conn, provisioner)
@@ -406,5 +483,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except Exception as exc:
-        log.error("provisioner_stopped category=%s", type(exc).__name__)
+        print(json.dumps({"error": category(exc)}))
         raise SystemExit(1) from None
