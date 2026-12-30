@@ -40,7 +40,14 @@ def category(exc):
 
 def login_body(directory: Path):
     path = directory / "login.json"
-    if directory.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o027:
+    if (
+        directory.is_symlink()
+        or not directory.is_dir()
+        or directory.stat().st_mode & 0o027
+        or path.is_symlink()
+        or not path.is_file()
+        or path.stat().st_mode & 0o027
+    ):
         raise Failure("secret_access")
     with path.open(encoding="utf8") as handle:
         raw = handle.read(8193)
@@ -75,9 +82,8 @@ class Session:
         self.reason = "authentication_unavailable"
 
     async def verify(self, token):
-        if self.principal:
-            if lifetime(token) <= 0:
-                raise Failure("authentication_expired")
+        if lifetime(token) <= 0:
+            raise Failure("authentication_expired")
         me = await self.send("GET", "/auth/me", None, token)
         if self.principal and me["id"] != str(self.principal):
             raise Failure("identity_mismatch")

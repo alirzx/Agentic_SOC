@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 from uuid import UUID
 
@@ -91,7 +92,7 @@ class Provisioner:
             status = exc.response.status_code
             if admin and status == 401 and token == self.session.token:
                 self.session.token = None
-                self.session.retry = asyncio.get_running_loop().time() + 60
+                self.session.retry = time.monotonic() + 60
                 self.session.reason = "authentication_unavailable"
             if status in {404, 409}:
                 raise Conflict("remote_ownership_or_missing_resource") from None
@@ -130,6 +131,8 @@ class Provisioner:
             token = read_secret(path)
         except FileNotFoundError:
             token = None
+        except (BindingError, UnicodeError):
+            raise Failure("invalid_credential") from None
         if token:
             try:
                 await verify(token)
@@ -394,6 +397,16 @@ async def tick(conn, provisioner):
     return True
 
 
+async def check_role(conn):
+    if not await conn.fetchval("""SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
+            AND pg_has_role(current_user,'aisoc_tkg_provisioner','USAGE')
+            AND NOT pg_has_role(current_user,'aisoc_app','MEMBER')
+            AND NOT pg_has_role(current_user,(SELECT relowner FROM pg_class
+                WHERE oid='workspace_tkg_bindings'::regclass),'MEMBER')
+            FROM pg_roles WHERE rolname=current_user"""):
+        raise Failure("database_role")
+
+
 async def preflight(conn, worker):
     rows = await conn.fetch("SELECT state,count(*) FROM workspace_tkg_provisioning GROUP BY state ORDER BY state")
     print(json.dumps({"states": [dict(row) for row in rows]}))
@@ -401,7 +414,7 @@ async def preflight(conn, worker):
         raise Failure("ownership_conflict")
     for role in ("reader", "ingest", "diagnostics"):
         path = worker.secrets / role
-        if path.is_symlink() or not path.is_dir() or not os.access(path, os.R_OK | os.W_OK | os.X_OK):
+        if path.is_symlink() or not path.is_dir() or path.stat().st_mode & 0o007 or not os.access(path, os.R_OK | os.W_OK | os.X_OK):
             raise Failure("secret_access")
     key = worker.key_file
     if worker.login:
@@ -409,6 +422,8 @@ async def preflight(conn, worker):
         key = key / "probe.jwt"
     if not key.exists():
         raise Failure("authentication_unavailable")
+    if not key.is_file() or key.stat().st_mode & 0o027:
+        raise Failure("secret_access")
     await worker.session.verify(read_secret(key))
     print(json.dumps({"preflight": "ok", "identity_pinned": bool(worker.session.principal)}))
 
@@ -426,13 +441,7 @@ async def main():
     except (OSError, asyncpg.PostgresError) as exc:
         raise Failure("database_role" if category(exc) == "database_role" else "database_connectivity") from None
     try:
-        if not await conn.fetchval("""SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole)
-            AND pg_has_role(current_user,'aisoc_tkg_provisioner','USAGE')
-            AND NOT pg_has_role(current_user,'aisoc_app','MEMBER')
-            AND NOT pg_has_role(current_user,(SELECT relowner FROM pg_class
-                WHERE oid='workspace_tkg_bindings'::regclass),'MEMBER')
-            FROM pg_roles WHERE rolname=current_user"""):
-            raise Failure("database_role")
+        await check_role(conn)
         origin = (os.getenv("AISOC_TKG_PROVISION_ORIGIN") or os.environ["AISOC_TKG_ORIGIN_SERVER55"]).rstrip("/")
         from urllib.parse import urlsplit
 
@@ -446,7 +455,7 @@ async def main():
             or not url.hostname
             or url.scheme != "https"
         ):
-            raise ValueError("invalid provisioning origin")
+            raise Failure("invalid_configuration")
         try:
             tls = tls_context()
         except OSError:

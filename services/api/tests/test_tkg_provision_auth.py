@@ -24,7 +24,7 @@ def setup(tmp_path, monkeypatch):
     settings = {"now": 1000, "role": "owner", "user": user, "status": 200, "login": 200}
     monkeypatch.setattr(auth.time, "time", lambda: settings["now"])
     key = tmp_path / "private"
-    key.mkdir()
+    key.mkdir(mode=0o700)
     login = key / "login.json"
     login.write_text(json.dumps({"email": "fixture@example.invalid", "password": "fixture only"}))
     login.chmod(0o600)
@@ -95,7 +95,7 @@ async def test_read_only_probe(setup):
     conn = AsyncMock()
     conn.fetch.return_value = []
     for role in ("reader", "diagnostics", "ingest"):
-        (p.secrets / role).mkdir()
+        (p.secrets / role).mkdir(mode=0o750)
     async with p.http:
         with pytest.raises(auth.Failure, match="authentication_unavailable"):
             await preflight(conn, p)
@@ -139,3 +139,21 @@ def test_tls_classification():
     exc.__cause__ = ssl.SSLCertVerificationError()
     assert auth.category(exc) == "tls_failure"
     assert auth.category(httpx.ConnectError("fixture")) == "connectivity_failure"
+
+
+@pytest.mark.asyncio
+async def test_invalid_local_pat_and_unsafe_mount_fail_closed(setup):
+    p, _, calls = setup
+    tenant, kb = uuid4(), uuid4()
+    path = p.secret("reader", tenant, kb)
+    publish(path, "old")
+    path.write_text("invalid token")
+    async with p.http:
+        with pytest.raises(auth.Failure, match="invalid_credential"):
+            await p.reader(tenant, kb, kb)
+        (p.secrets / "reader").chmod(0o777)
+        conn = AsyncMock()
+        conn.fetch.return_value = []
+        with pytest.raises(auth.Failure, match="secret_access"):
+            await preflight(conn, p)
+        assert not calls
