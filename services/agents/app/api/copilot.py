@@ -74,7 +74,19 @@ class CopilotConversation(BaseModel):
 # In-memory store (demo: resets on restart; production would use Postgres)
 # ---------------------------------------------------------------------------
 
-_CONVERSATIONS: dict[str, dict[str, Any]] = {}
+_CONVERSATIONS: dict[tuple[str, str], dict[str, Any]] = {}
+_IN_FLIGHT: set[tuple[str, str]] = set()
+_CACHE_LIMIT = 256
+
+
+def _cache(conversation: dict[str, Any]) -> None:
+    key = (conversation["owner"], conversation["id"])
+    _CONVERSATIONS.pop(key, None)
+    if len(_CONVERSATIONS) >= _CACHE_LIMIT:
+        _CONVERSATIONS.pop(next(iter(_CONVERSATIONS)))
+    _CONVERSATIONS[key] = conversation
+
+
 _ANONYMOUS_DEVELOPMENT_OWNER = "anonymous-development"
 
 _SYNTHETIC_REPLIES = [
@@ -140,7 +152,7 @@ async def _remember(conversation: dict[str, Any]) -> None:
     await save_conversation(conversation)
 
 
-async def _open_conversation(owner: str, conversation_id: str, message: str) -> dict[str, Any]:
+async def _open_conversation(owner: str, conversation_id: str, message: str, *, create: bool) -> dict[str, Any]:
     """Return the caller's transcript, restoring it from Redis after a restart."""
     from app.api.copilot_store import load_conversation
 
@@ -149,9 +161,9 @@ async def _open_conversation(owner: str, conversation_id: str, message: str) -> 
         return existing
     loaded = await load_conversation(owner, conversation_id)
     if loaded is not None:
-        _CONVERSATIONS[conversation_id] = loaded
+        _cache(loaded)
         return loaded
-    if conversation_id in _CONVERSATIONS:
+    if not create:
         raise HTTPException(status_code=404, detail="Conversation not found")
     created = {
         "id": conversation_id,
@@ -160,12 +172,12 @@ async def _open_conversation(owner: str, conversation_id: str, message: str) -> 
         "messages": [],
         "updatedAt": datetime.now(UTC).isoformat(),
     }
-    _CONVERSATIONS[conversation_id] = created
+    _cache(created)
     return created
 
 
 def _owned_conversation(conversation_id: str, owner: str) -> dict[str, Any] | None:
-    conversation = _CONVERSATIONS.get(conversation_id)
+    conversation = _CONVERSATIONS.get((owner, conversation_id))
     if conversation is None or conversation.get("owner") != owner:
         return None
     return conversation
@@ -377,7 +389,7 @@ async def get_conversation(conversation_id: str, request: Request) -> dict[str, 
     if conv is None:
         conv = await load_conversation(owner, conversation_id)
         if conv is not None:
-            _CONVERSATIONS[conversation_id] = conv
+            _cache(conv)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     # Normalize timestamp → createdAt so the web CopilotView can hydrate
@@ -401,8 +413,20 @@ async def get_conversation(conversation_id: str, request: Request) -> dict[str, 
 async def chat(req: CopilotChatRequest, request: Request) -> CopilotChatResponse:
     owner, tenant_id = _conversation_owner(request)
     conv_id = req.conversationId or str(uuid.uuid4())
+    key = (owner, conv_id)
+    # No await between checking and claiming on this worker's event loop.
+    if key in _IN_FLIGHT:
+        raise HTTPException(status_code=409, detail="A turn is already running")
+    _IN_FLIGHT.add(key)
+    try:
+        return await _turn(req, owner, tenant_id, conv_id)
+    finally:
+        _IN_FLIGHT.remove(key)
+
+
+async def _turn(req: CopilotChatRequest, owner: str, tenant_id: str | None, conv_id: str) -> CopilotChatResponse:
     now = datetime.now(UTC).isoformat()
-    conv = await _open_conversation(owner, conv_id, req.message)
+    conv = await _open_conversation(owner, conv_id, req.message, create=not req.conversationId)
 
     user_msg: dict[str, Any] = {
         "id": str(uuid.uuid4()),
@@ -425,6 +449,7 @@ async def chat(req: CopilotChatRequest, request: Request) -> CopilotChatResponse
     }
     conv["messages"].append(assistant_msg)
     conv["updatedAt"] = assistant_msg["timestamp"]
+    _cache(conv)
     await _remember(conv)
 
     return CopilotChatResponse(
@@ -436,24 +461,12 @@ async def chat(req: CopilotChatRequest, request: Request) -> CopilotChatResponse
 @router.post("/chat/stream")
 async def chat_stream(req: CopilotChatRequest, request: Request) -> StreamingResponse:
     """Stream a chat reply as NDJSON deltas."""
-    owner, tenant_id = _conversation_owner(request)
-
-    conv_id = req.conversationId or str(uuid.uuid4())
-    now = datetime.now(UTC).isoformat()
-    conv = await _open_conversation(owner, conv_id, req.message)
-    user_msg: dict[str, Any] = {
-        "id": str(uuid.uuid4()),
-        "role": "user",
-        "content": req.message,
-        "timestamp": now,
-    }
-    conv["messages"].append(user_msg)
-    await _remember(conv)
-
-    reply_text = await _get_openai_reply(
-        conv, req.message, tenant_id, context=req.context
-    )
-    msg_id = str(uuid.uuid4())
+    # Generation already completes before streaming. Persist once, even if
+    # the client disconnects halfway through delivery.
+    result = await chat(req, request)
+    conv_id = result.conversationId
+    reply_text = result.reply.content
+    msg_id = result.reply.id
 
     async def _stream() -> AsyncIterator[bytes]:
         words = reply_text.split(" ")
@@ -464,16 +477,6 @@ async def chat_stream(req: CopilotChatRequest, request: Request) -> StreamingRes
             import asyncio
 
             await asyncio.sleep(0.01)
-
-        assistant_msg: dict[str, Any] = {
-            "id": msg_id,
-            "role": "assistant",
-            "content": reply_text,
-            "timestamp": datetime.now(UTC).isoformat(),
-        }
-        conv["messages"].append(assistant_msg)
-        conv["updatedAt"] = assistant_msg["timestamp"]
-        await _remember(conv)
 
         yield (
             json.dumps(
