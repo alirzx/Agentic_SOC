@@ -85,3 +85,36 @@ async def test_expired_pat_replaced_only_after_exact_scope_validation(tmp_path, 
         wrong = False
         assert await p.credential(tenant, kb, kb, role, scope) == "replacement"
         assert read_secret(path) == "replacement"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["Demo", "CAO"])
+async def test_adopt_then_disable_legacy_workspace(tmp_path, name):
+    tenant, kb, source = uuid4(), uuid4(), uuid4()
+    owner = dict(id=source, canonical=True, instance="server55", kb_id=kb, tkg_tenant="legacy")
+    legacy = dict(kb_id=kb, source_id=source, source_system="splunk", source_instance="existing", connector_id=None)
+    conn = AsyncMock()
+    conn.fetch.return_value = [owner]
+    conn.fetchrow.return_value = legacy
+    worker = Provisioner(AsyncMock(), uuid4(), tmp_path, tmp_path)
+    worker.request = AsyncMock(return_value=dict(workspace_id=str(tenant), kb_id=str(kb), tenant_id="legacy"))
+    # Stop at the first PAT request, after verifying the adoption response.
+    worker.reader = AsyncMock(side_effect=TimeoutError)
+    with pytest.raises(TimeoutError):
+        await worker.reconcile(conn, tenant, name)
+    body = worker.request.await_args.args[2]
+    assert body == {
+        "name": name,
+        "existing": {
+            "kb_id": str(kb),
+            "source_id": str(source),
+            "tenant_id": "legacy",
+            "source_system": "splunk",
+            "source_instance": "existing",
+        },
+    }
+    conn.execute.assert_not_awaited()
+    conn.fetchrow.return_value = owner
+    await worker.disable(conn, tenant, name)
+    assert worker.request.await_args.args[2]["active"] is False
+    assert "ready=false" in conn.execute.await_args.args[0]
