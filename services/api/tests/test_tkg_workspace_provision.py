@@ -118,3 +118,25 @@ async def test_adopt_then_disable_legacy_workspace(tmp_path, name):
     await worker.disable(conn, tenant, name)
     assert worker.request.await_args.args[2]["active"] is False
     assert "ready=false" in conn.execute.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "payload", "expected"),
+    [
+        (404, {"code": "kb_ontology_conflict"}, "remote_not_found"),
+        (409, {"code": "kb_ontology_conflict", "error": "private text"}, "kb_ontology_conflict"),
+        (409, {"code": "private text"}, "remote_conflict"),
+        (409, {"code": ["kb_ontology_conflict"]}, "remote_conflict"),
+        (409, {"error": "x" * 5000}, "remote_conflict"),
+    ],
+)
+async def test_remote_conflict_diagnostics(tmp_path, status, payload, expected):
+    def remote(_request):
+        return httpx.Response(status, json=payload)
+
+    async with httpx.AsyncClient(base_url="https://fixture.invalid", transport=httpx.MockTransport(remote)) as client:
+        worker = Provisioner(client, uuid4(), tmp_path, tmp_path)
+        with pytest.raises(Conflict) as exc:
+            await worker.request("PUT", "/fixture", token="synthetic")
+        assert str(exc.value) == expected
