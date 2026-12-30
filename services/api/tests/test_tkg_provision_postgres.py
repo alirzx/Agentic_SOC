@@ -62,6 +62,7 @@ async def test_provision_restart_and_source_lifecycle(tmp_path, monkeypatch):
     owners, sources, active = {}, {}, {}
     failed = False
     rotated = False
+    conflict = False
 
     def remote(req):
         nonlocal failed
@@ -76,6 +77,8 @@ async def test_provision_restart_and_source_lifecycle(tmp_path, monkeypatch):
             return httpx.Response(200, json={"kb_id": parts[-3], "scope": token.removesuffix("-new")})
         if parts[-2] == "kbs":
             tenant = UUID(parts[-1])
+            if conflict and tenant == b:
+                return httpx.Response(409, json={"code": "kb_ontology_conflict", "error": "private text"})
             kb = owners.setdefault(tenant, uuid4())
             if not failed:
                 failed = True
@@ -143,6 +146,23 @@ async def test_provision_restart_and_source_lifecycle(tmp_path, monkeypatch):
             assert (tmp_path / "reader" / str(a) / str(sources[connector])).read_text() == "read-new"
         for connector in [c, d, *extra]:
             assert (tmp_path / "diagnostics" / str(a) / str(sources[connector])).read_text() == "receipt_status-new"
+        conflict = True
+        assert await run(b) == "conflict"
+        row = await conn.fetchrow("SELECT * FROM workspace_tkg_provisioning WHERE tenant_id=$1", b)
+        assert row["error_code"] == "kb_ontology_conflict"
+        await conn.execute("UPDATE workspace_tkg_provisioning SET next_attempt='infinity' WHERE tenant_id=$1", a)
+        await conn.execute("UPDATE workspace_tkg_provisioning SET next_attempt='epoch' WHERE tenant_id=$1", b)
+        assert not await tick(conn, Provisioner(client, workspace, key, tmp_path))
+        conflict = False
+        reset = """UPDATE workspace_tkg_provisioning p
+            SET state='pending', error_code=NULL, attempts=0,
+                revision=p.revision+1, next_attempt=now(), updated_at=now()
+            FROM tenants t WHERE t.id=p.tenant_id AND t.is_active
+              AND p.tenant_id=$1 AND p.state='conflict' AND p.error_code=$2
+              AND p.revision=$3 AND p.lease_id IS NULL AND p.lease_until IS NULL"""
+        assert await conn.execute(reset, b, row["error_code"], row["revision"] + 1) == "UPDATE 0"
+        assert await conn.execute(reset, b, row["error_code"], row["revision"]) == "UPDATE 1"
+        assert await run(b) == "ready"
         await conn.execute("SET ROLE aisoc_tkg_provisioner")
         await conn.execute("SELECT set_config('app.current_tenant_id',$1,false)", str(b))
         assert await conn.fetchval("SELECT count(*) FROM workspace_tkg_kbs") == 1

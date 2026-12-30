@@ -24,6 +24,17 @@ log = logging.getLogger(__name__)
 INSTANCE = "server55"
 
 
+REMOTE_CONFLICT_CODES = frozenset(
+    {
+        "workspace_ownership_conflict",
+        "legacy_ownership_conflict",
+        "legacy_authority_conflict",
+        "kb_visibility_conflict",
+        "kb_ontology_conflict",
+    }
+)
+
+
 class Conflict(Exception):
     pass
 
@@ -71,6 +82,15 @@ def publish(path: Path, token: str) -> None:
             os.unlink(temp)
 
 
+async def read_response(response, limit):
+    payload = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(payload) + len(chunk) > limit:
+            raise ValueError("response_limit")
+        payload.extend(chunk)
+    return json.loads(payload) if payload else None
+
+
 class Provisioner:
     def __init__(self, http, workspace: UUID, key_file: Path, secrets: Path):
         self.http = http
@@ -87,31 +107,38 @@ class Provisioner:
             if not self.login and self.session.principal:
                 await self.session.verify(token)
         try:
-            return await self.send(method, path, body, token)
+            return await self.send(method, path, body, token, provisioning=True)
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             if admin and status == 401 and token == self.session.token:
                 self.session.token = None
                 self.session.retry = time.monotonic() + 60
                 self.session.reason = "authentication_unavailable"
-            if status in {404, 409}:
-                raise Conflict("remote_ownership_or_missing_resource") from None
             raise
 
-    async def send(self, method, path, body, token):
+    async def send(self, method, path, body, token, *, provisioning=False):
         headers = {"Authorization": "Bearer " + token} if token else {}
         request = self.http.build_request(method, "/api/v1" + path, json=body, headers=headers)
         request.headers.pop("cookie", None)
         response = await self.http.send(request, stream=True, follow_redirects=False)
         self.http.cookies.clear()
         try:
+            if provisioning and response.status_code == 404:
+                raise Conflict("remote_not_found")
+            if provisioning and response.status_code == 409:
+                code = "remote_conflict"
+                if response.headers.get("content-encoding", "identity") == "identity":
+                    try:
+                        async with asyncio.timeout(1):
+                            data = await read_response(response, 4096)
+                        candidate = data.get("code") if isinstance(data, dict) else None
+                        if isinstance(candidate, str) and candidate in REMOTE_CONFLICT_CODES:
+                            code = candidate
+                    except (TimeoutError, ValueError, httpx.HTTPError):
+                        pass
+                raise Conflict(code)
             response.raise_for_status()
-            payload = bytearray()
-            async for chunk in response.aiter_bytes():
-                if len(payload) + len(chunk) > 1024 * 1024:
-                    raise ValueError("response_limit")
-                payload.extend(chunk)
-            return json.loads(payload) if payload else None
+            return await read_response(response, 1024 * 1024)
 
         finally:
             await response.aclose()
@@ -375,8 +402,8 @@ async def tick(conn, provisioner):
             ):
                 raise ValueError("stale_lease")
         error = None
-    except Conflict:
-        state, error = "conflict", "ownership_conflict"
+    except Conflict as exc:
+        state, error = "conflict", str(exc)
     except (OSError, TimeoutError, httpx.HTTPError, ValueError, TypeError, KeyError, asyncpg.PostgresError) as exc:
         log.warning("tkg_provision_failed category=%s", type(exc).__name__)
         state, error = ("failed" if row["attempts"] >= 7 else "retry_scheduled"), category(exc)
