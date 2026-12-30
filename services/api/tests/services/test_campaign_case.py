@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.services.campaign_case import (
     campaign_case_title,
+    campaign_entities,
     infer_attack_theme,
     primary_campaign_key,
 )
@@ -32,3 +33,10 @@ def test_solo_title_is_incident():
 
 def test_primary_key_stable():
     assert primary_campaign_key("impact", [("host", "FILE-01")]) == "impact|host:FILE-01"
+
+
+def test_campaign_ip_display_and_key_are_canonical():
+    entities = campaign_entities({"src_ip": "::ffff:0a01:0203", "affected_ips": "10.1.2.3/32", "dst_ip": "unknown"})
+    assert entities == [("ip", "10.1.2.3")]
+    assert primary_campaign_key("theme", entities) == "theme|ip:10.1.2.3"
+    assert campaign_entities({"affected_ips": [{"ip": "127.0.0.1"}, "not-an-address"]}) == []

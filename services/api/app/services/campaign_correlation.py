@@ -42,7 +42,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from app.services.campaign_case import campaign_entities, infer_attack_theme
+from app.services.campaign_case import campaign_entities, infer_attack_theme, normalize_ip
 from app.services.dedup.alert_identity import extract_identity_entities
 
 CORRELATION_VERSION = "campaign-corr:v2"
@@ -700,48 +700,6 @@ def summarize_correlation_decisions(decisions: list[dict[str, Any]]) -> dict[str
 # ---------------------------------------------------------------------------
 # Entity extraction & IP hygiene
 # ---------------------------------------------------------------------------
-
-
-def _is_non_identity_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Reject IPs that must never count as endpoint identity evidence.
-
-    Private RFC1918 addresses are intentionally allowed — SOC hosts are often
-    internal. NAT/proxy/LB classification requires explicit metadata
-    (see ``_explicit_infrastructure_ips``); we do not invent it here.
-    """
-    if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast:
-        return True
-    if ip.is_reserved:
-        return True
-    # Documentation / example nets (RFC 5737 / 3849)
-    for net in (
-        "192.0.2.0/24",
-        "198.51.100.0/24",
-        "203.0.113.0/24",
-        "2001:db8::/32",
-    ):
-        if ip in ipaddress.ip_network(net):
-            return True
-    return False
-
-
-def normalize_ip(value: Any) -> str | None:
-    text = str(value or "").strip().strip("[]").lower()
-    if not text or text in _NONE_TOKENS:
-        return None
-    if "/" in text:
-        text = text.split("/", 1)[0]
-    # Collapse IPv4-mapped IPv6
-    if text.startswith("::ffff:"):
-        text = text[7:]
-    try:
-        ip = ipaddress.ip_address(text)
-    except ValueError:
-        return None
-    if _is_non_identity_ip(ip):
-        return None
-    # Canonical form (IPv6 compressed lower-case; IPv4 dotted)
-    return str(ip)
 
 
 def _explicit_infrastructure_ips(alert: dict[str, Any]) -> set[str]:

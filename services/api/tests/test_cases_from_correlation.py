@@ -364,6 +364,8 @@ def test_engine_title_refresh_leaves_analyst_rename_alone():
     )
     incoming = "Failed remote authentication on eccairs"
     assert _refreshed_engine_title(renamed, incoming) is None
+    renamed.title = "Suspected compromise involving finance"
+    assert _refreshed_engine_title(renamed, incoming) is None
     assert _refreshed_engine_title(untouched, incoming) == incoming
 
 

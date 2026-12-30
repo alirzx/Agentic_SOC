@@ -1834,7 +1834,7 @@ def _refreshed_engine_title(existing: Any, incoming: str | None) -> str | None:
     current = str(getattr(existing, "title", "") or "").strip()
     tags = existing.tags if isinstance(getattr(existing, "tags", None), dict) else {}
     stored = str(tags.get("engine_title") or "").strip()
-    if current and stored and current != stored and not _engine_generated_title(current):
+    if current and stored and current != stored:
         return None
     if current and not stored and not _engine_generated_title(current):
         return None
